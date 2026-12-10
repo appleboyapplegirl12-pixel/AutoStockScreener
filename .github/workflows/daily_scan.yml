@@ -1,0 +1,59 @@
+name: Daily Stock Resonance Screener
+
+on:
+  schedule:
+    # 排程一（港股收市後）：UTC 週一至週五 08:20 ＝ 香港時間 週一至週五 16:20
+    - cron: "20 8 * * 1-5"
+    # 排程二（美股收市後）：UTC 週一至週五 21:30 ＝ 香港時間 週二至週六 05:30（涵蓋冬夏令時間後穩定數據）
+    - cron: "30 21 * * 1-5"
+
+  # 允許在 GitHub 網頁隨時手動點擊一鍵測試執行
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "選擇要手動掃描的市場 (HK / US / BOTH)"
+        required: true
+        default: "US"
+        type: choice
+        options:
+          - US
+          - HK
+          - BOTH
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run HK Market Screener
+        if: >
+          (github.event_name == 'schedule' && github.event.schedule == '20 8 * * 1-5') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.market == 'HK' || inputs.market == 'BOTH'))
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python screener.py --market HK
+
+      - name: Run US Market Screener
+        if: >
+          (github.event_name == 'schedule' && github.event.schedule == '30 21 * * 1-5') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.market == 'US' || inputs.market == 'BOTH'))
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python screener.py --market US
