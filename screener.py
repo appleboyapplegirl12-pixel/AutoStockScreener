@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 import html
 import logging
 import os
@@ -417,6 +418,27 @@ EXCHANGE_TO_TV: Dict[str, str] = {
 # Data Models
 # ---------------------------------------------------------------------------
 @dataclass
+class UnusualCallContract:
+    expiry: str
+    strike: float
+    last_price: float
+    volume: int
+    open_interest: int
+    vol_oi_ratio: float
+    est_notional: float
+    dte: int
+
+
+@dataclass
+class SwingCallSuggestion:
+    expiry: str
+    strike: float
+    last_price: float
+    iv_pct: Optional[float]
+    dte: int
+
+
+@dataclass
 class StockCandidate:
     ticker: str
     display_code: str
@@ -426,6 +448,20 @@ class StockCandidate:
     vol_ratio: float
     tv_url: str
     trade_date: str
+    unusual_call: Optional[UnusualCallContract] = None
+    swing_call: Optional[SwingCallSuggestion] = None
+
+
+@dataclass
+class UnusualCallRadarItem:
+    ticker: str
+    display_code: str
+    name: str
+    close: float
+    pct_change: float
+    vol_ratio: float
+    contract: UnusualCallContract
+    tv_url: str
 
 
 # ---------------------------------------------------------------------------
@@ -814,12 +850,390 @@ def enrich_candidate_metadata(
     return name, tv_url
 
 
+# ---------------------------------------------------------------------------
+# US Options Analytics & Unusual Call Radar (US Market Only)
+# ---------------------------------------------------------------------------
+UNUSUAL_MIN_VOL_OI = 1.5
+UNUSUAL_MIN_NOTIONAL_USD = 100_000.0
+US_RADAR_TOP_N = 5
+US_RADAR_MAX_WORKERS = 6
+US_RADAR_TIME_BUDGET_SEC = 100.0
+
+
+def _format_strike(strike: float) -> str:
+    """格式化期權行使價（如 $40 或 $42.5）。"""
+    if abs(strike - round(strike)) < 1e-6:
+        return f"${int(round(strike))}"
+    return f"${strike:.2f}".rstrip("0").rstrip(".")
+
+
+def _format_usd(amount: float) -> str:
+    """格式化美元估算成交總金額。"""
+    return f"${amount:,.0f}"
+
+
+def _fetch_call_chains_in_window(
+    ticker: str,
+    ref_date: date,
+    min_dte: int,
+    max_dte: int,
+    max_retries: int = 2,
+) -> List[Tuple[str, int, pd.DataFrame]]:
+    """
+    安全抓取指定股票於 [min_dte, max_dte] 到期區間內的 Call 期權鏈。
+    內建請求延遲與錯誤重試，避免觸發 Yahoo Finance 封鎖。
+    """
+    ticker_obj = yf.Ticker(ticker)
+    expirations: Tuple[str, ...] = ()
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            expirations = ticker_obj.options or ()
+            break
+        except Exception as exc:
+            logger.debug("讀取 %s 期權到期日失敗 (第 %d/%d 次)：%s", ticker, attempt, max_retries, exc)
+            if attempt < max_retries:
+                time.sleep(0.5 * attempt + random.uniform(0.1, 0.3))
+            else:
+                return []
+
+    if not expirations:
+        return []
+
+    target_exps: List[Tuple[str, int]] = []
+    for exp_str in expirations:
+        try:
+            exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        dte = (exp_date - ref_date).days
+        if min_dte <= dte <= max_dte:
+            target_exps.append((exp_str, dte))
+
+    if not target_exps:
+        return []
+
+    chains: List[Tuple[str, int, pd.DataFrame]] = []
+    for idx, (exp_str, dte) in enumerate(target_exps):
+        if idx > 0:
+            time.sleep(random.uniform(0.08, 0.18))
+        for attempt in range(1, max_retries + 1):
+            try:
+                chain = ticker_obj.option_chain(exp_str)
+                if chain is not None and chain.calls is not None and not chain.calls.empty:
+                    chains.append((exp_str, dte, chain.calls.copy()))
+                break
+            except Exception as exc:
+                logger.debug(
+                    "讀取 %s (%s) Call 期權鏈失敗 (第 %d/%d 次)：%s",
+                    ticker,
+                    exp_str,
+                    attempt,
+                    max_retries,
+                    exc,
+                )
+                if attempt < max_retries:
+                    time.sleep(0.6 * attempt + random.uniform(0.1, 0.3))
+
+    return chains
+
+
+def _find_top_unusual_call(
+    chains: List[Tuple[str, int, pd.DataFrame]],
+    spot_price: Optional[float] = None,
+    min_vol_oi: float = UNUSUAL_MIN_VOL_OI,
+    min_notional: float = UNUSUAL_MIN_NOTIONAL_USD,
+) -> Optional[UnusualCallContract]:
+    """
+    從多組 Call 期權鏈中挑出符合機構大單標準且估算成交總金額最大的一張合約。
+    若提供 spot_price，將自動排除拆股遺留的異常行使價及深度價內套利單（保留正股價 0.75x ~ 1.50x 區間與標準合約）。
+    """
+    best: Optional[UnusualCallContract] = None
+
+    for exp_str, dte, calls_df in chains:
+        required = {"strike", "lastPrice", "volume", "openInterest"}
+        if not required.issubset(calls_df.columns):
+            continue
+
+        df = calls_df.copy()
+        if "contractSize" in df.columns:
+            df = df[df["contractSize"].astype(str).str.upper() == "REGULAR"]
+            if df.empty:
+                continue
+
+        df["strike_num"] = pd.to_numeric(df["strike"], errors="coerce")
+        df["last_num"] = pd.to_numeric(df["lastPrice"], errors="coerce")
+        df["vol_num"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
+        df["oi_num"] = pd.to_numeric(df["openInterest"], errors="coerce").fillna(0.0)
+
+        mask = (
+            (df["strike_num"] > 0)
+            & (df["last_num"] > 0)
+            & (df["vol_num"] > 0)
+            & (df["oi_num"] > 0)
+        )
+        if spot_price is not None and spot_price > 0:
+            mask = mask & (df["strike_num"] >= spot_price * 0.75) & (df["strike_num"] <= spot_price * 1.50)
+
+        valid = df[mask]
+        if valid.empty:
+            continue
+
+        valid = valid.copy()
+        valid["vol_oi"] = valid["vol_num"] / valid["oi_num"]
+        valid["notional"] = valid["vol_num"] * valid["last_num"] * 100.0
+
+        hits = valid[
+            (valid["vol_oi"] >= min_vol_oi)
+            & (valid["notional"] >= min_notional)
+        ]
+        if hits.empty:
+            continue
+
+        top_row = hits.sort_values(by="notional", ascending=False).iloc[0]
+        cand = UnusualCallContract(
+            expiry=exp_str,
+            strike=float(top_row["strike_num"]),
+            last_price=float(top_row["last_num"]),
+            volume=int(round(float(top_row["vol_num"]))),
+            open_interest=int(round(float(top_row["oi_num"]))),
+            vol_oi_ratio=float(top_row["vol_oi"]),
+            est_notional=float(top_row["notional"]),
+            dte=dte,
+        )
+        if best is None or cand.est_notional > best.est_notional:
+            best = cand
+
+    return best
+
+
+def _find_swing_itm_call(
+    chains: List[Tuple[str, int, pd.DataFrame]],
+    spot_price: float,
+    min_dte: int = 21,
+    max_dte: int = 45,
+) -> Optional[SwingCallSuggestion]:
+    """
+    從 21–45 天到期的 Call 期權鏈中挑出 1 張適合波段跟進的微價內（Slightly ITM）Call 合約。
+    目標行使價約為正股收市價的 96.5%（微價內 2%–5%），到期天數偏好約 30–35 天，並優先兼顧有效 IV 與流動性。
+    """
+    if spot_price <= 0:
+        return None
+
+    rows: List[Tuple[float, SwingCallSuggestion]] = []
+    fallback_rows: List[Tuple[float, SwingCallSuggestion]] = []
+
+    for exp_str, dte, calls_df in chains:
+        if not (min_dte <= dte <= max_dte):
+            continue
+        if not {"strike", "lastPrice"}.issubset(calls_df.columns):
+            continue
+
+        df = calls_df.copy()
+        if "contractSize" in df.columns:
+            df = df[df["contractSize"].astype(str).str.upper() == "REGULAR"]
+            if df.empty:
+                continue
+
+        df["strike_num"] = pd.to_numeric(df["strike"], errors="coerce")
+        df["last_num"] = pd.to_numeric(df["lastPrice"], errors="coerce")
+        df["vol_num"] = pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0.0)
+        df["oi_num"] = pd.to_numeric(df.get("openInterest", 0), errors="coerce").fillna(0.0)
+        df["iv_num"] = pd.to_numeric(df.get("impliedVolatility", np.nan), errors="coerce")
+
+        # 篩選微價內（strike < spot_price）且具合法報價之合約
+        itm = df[
+            (df["strike_num"] > 0)
+            & (df["strike_num"] < spot_price)
+            & (df["last_num"] > 0)
+        ]
+        if itm.empty:
+            continue
+
+        # 優先範圍：微價內（正股價 88% ~ 99.9%）
+        near_itm = itm[itm["strike_num"] >= spot_price * 0.88]
+        pool = near_itm if not near_itm.empty else itm
+
+        for _, row in pool.iterrows():
+            strike = float(row["strike_num"])
+            last_price = float(row["last_num"])
+            vol = float(row["vol_num"])
+            oi = float(row["oi_num"])
+            iv_raw = float(row["iv_num"]) if pd.notna(row["iv_num"]) else float("nan")
+            iv_pct = (iv_raw * 100.0) if (not np.isnan(iv_raw) and iv_raw > 0.01) else None
+
+            # 評分越低越理想：微價內約 3.5%（strike / spot ≈ 0.965），到期日貼近 33 天，強烈偏好具完整 IV 報價
+            strike_dev = abs((strike / spot_price) - 0.965) * 100.0
+            dte_dev = abs(dte - 33) * 0.08
+            iv_penalty = 0.0 if iv_pct is not None else 25.0
+            score = strike_dev + dte_dev + iv_penalty
+
+            suggestion = SwingCallSuggestion(
+                expiry=exp_str,
+                strike=strike,
+                last_price=last_price,
+                iv_pct=iv_pct,
+                dte=dte,
+            )
+
+            if oi >= 10 or vol >= 5:
+                rows.append((score, suggestion))
+            else:
+                fallback_rows.append((score, suggestion))
+
+    candidates = rows if rows else fallback_rows
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def enrich_us_breakout_options(
+    candidates: List[StockCandidate],
+    ref_date: date,
+) -> None:
+    """為第一部分（五維量價共振）美股中選股補充 7–60 天 Call 大單資訊及 21–45 天微價內波段 Call 建議。"""
+    if not candidates:
+        return
+
+    logger.info("正在為 %d 隻五維共振美股抓取 7–60 天 Call 期權鏈...", len(candidates))
+    for idx, stock in enumerate(candidates):
+        if idx > 0:
+            time.sleep(random.uniform(0.15, 0.30))
+        chains = _fetch_call_chains_in_window(stock.ticker, ref_date, min_dte=7, max_dte=60)
+        if not chains:
+            continue
+        stock.unusual_call = _find_top_unusual_call(chains, spot_price=stock.close)
+        stock.swing_call = _find_swing_itm_call(chains, stock.close, min_dte=21, max_dte=45)
+
+
+def run_us_unusual_call_radar(
+    data_map: Dict[str, pd.DataFrame],
+    universe: Dict[str, Tuple[str, str]],
+    exclude_tickers: set[str],
+    latest_date: Optional[pd.Timestamp],
+    ref_date: date,
+) -> Tuple[List[UnusualCallRadarItem], int, int]:
+    """
+    第二部分：全市場期權大單異動雷達（Unusual Call Radar，僅限美股）。
+    1. 複用 data_map 前置初篩：漲幅 >= 1.5% 或（量比 >= 1.1 且收陽燭），排除第一部分股票。
+    2. 抓取 7–45 天 Call 期權鏈，篩選 Vol/OI >= 1.5 且估算成交額 >= $100,000 美元之合約。
+    3. 每股取估算成交總金額最大一張，最後回傳前 5 隻異動股。
+    回傳：(top_items, prefiltered_count, scanned_options_count)
+    """
+    active_stocks: List[Tuple[float, str, float, float, float]] = []
+
+    for ticker, df in data_map.items():
+        if ticker in exclude_tickers:
+            continue
+        if len(df) < 21:
+            continue
+        if latest_date is not None and pd.Timestamp(df.index[-1]).normalize() < latest_date:
+            continue
+
+        close_t = float(df["Close"].iloc[-1])
+        open_t = float(df["Open"].iloc[-1])
+        close_prev = float(df["Close"].iloc[-2])
+        vol_t = float(df["Volume"].iloc[-1])
+        prev_20_vol_avg = float(df["Volume"].iloc[-21:-1].mean())
+
+        if (
+            close_prev <= 0
+            or prev_20_vol_avg <= 0
+            or vol_t <= 0
+            or any(np.isnan(v) or np.isinf(v) for v in (close_t, open_t, close_prev, vol_t, prev_20_vol_avg))
+        ):
+            continue
+
+        pct_change = ((close_t - close_prev) / close_prev) * 100.0
+        vol_ratio = vol_t / prev_20_vol_avg
+
+        # 前置初篩：漲幅 >= 1.5% 或（量比 >= 1.1 倍且當日收陽燭）
+        if (pct_change >= 1.5) or (vol_ratio >= 1.1 and close_t > open_t):
+            # 依活躍強度排序，確保極端普漲日亦優先掃描動能與量能最強的標的
+            activity_score = max(pct_change, 0.0) + max(vol_ratio - 1.0, 0.0) * 4.0
+            active_stocks.append((activity_score, ticker, close_t, pct_change, vol_ratio))
+
+    active_stocks.sort(key=lambda item: item[0], reverse=True)
+    prefiltered_count = len(active_stocks)
+    logger.info(
+        "【雷達二】前置初篩完成：%d 隻活躍美股（已排除五維共振股），開始深度掃描 7–45 天 Call 期權鏈...",
+        prefiltered_count,
+    )
+
+    if not active_stocks:
+        return [], 0, 0
+
+    radar_start = time.monotonic()
+    raw_hits: List[Tuple[str, float, float, float, UnusualCallContract]] = []
+    scanned_count = 0
+
+    def _scan_one(item: Tuple[float, str, float, float, float]) -> Optional[Tuple[str, float, float, float, UnusualCallContract]]:
+        _, ticker, close_t, pct_change, vol_ratio = item
+        if time.monotonic() - radar_start > US_RADAR_TIME_BUDGET_SEC:
+            return None
+        time.sleep(random.uniform(0.05, 0.15))
+        chains = _fetch_call_chains_in_window(ticker, ref_date, min_dte=7, max_dte=45)
+        if not chains:
+            return None
+        top_contract = _find_top_unusual_call(chains, spot_price=close_t)
+        if top_contract is None:
+            return None
+        return ticker, close_t, pct_change, vol_ratio, top_contract
+
+    with ThreadPoolExecutor(max_workers=US_RADAR_MAX_WORKERS) as executor:
+        futures = [executor.submit(_scan_one, item) for item in active_stocks]
+        for fut in as_completed(futures):
+            try:
+                res = fut.result()
+                scanned_count += 1
+                if res is not None:
+                    raw_hits.append(res)
+            except Exception as exc:
+                logger.debug("期權雷達掃描單股時發生非致命錯誤：%s", exc)
+
+    radar_elapsed = time.monotonic() - radar_start
+    raw_hits.sort(key=lambda item: item[4].est_notional, reverse=True)
+    top_raw = raw_hits[:US_RADAR_TOP_N]
+
+    logger.info(
+        "【雷達二】深度期權掃描完成：耗時 %.1f 秒，共檢出 %d 隻符合機構大單異動，取成交額前 %d 名。",
+        radar_elapsed,
+        len(raw_hits),
+        len(top_raw),
+    )
+
+    # 僅針對最終前 5 名補齊公司名稱與精準 TradingView 交易所前綴
+    top_items: List[UnusualCallRadarItem] = []
+    for ticker, close_t, pct_change, vol_ratio, contract in top_raw:
+        fallback_name, exchange_hint = universe.get(ticker, (ticker, ""))
+        name, tv_url = enrich_candidate_metadata(ticker, "US", fallback_name, exchange_hint)
+        top_items.append(
+            UnusualCallRadarItem(
+                ticker=ticker,
+                display_code=ticker.replace("-", "."),
+                name=name,
+                close=close_t,
+                pct_change=pct_change,
+                vol_ratio=vol_ratio,
+                contract=contract,
+                tv_url=tv_url,
+            )
+        )
+
+    return top_items, prefiltered_count, scanned_count
+
+
 def run_screen(
     market: str,
     batch_size: int = 50,
     delay: float = 1.2,
-) -> Tuple[List[StockCandidate], int, str]:
-    """執行指定市場的完整五維選股掃描。"""
+) -> Tuple[List[StockCandidate], int, str, List[UnusualCallRadarItem], int]:
+    """
+    執行指定市場的選股掃描。
+    - HK：嚴格維持原有五維量價共振邏輯不變。
+    - US：升級為「雙雷達」系統（第一部分五維共振 + 期權分析；第二部分全市場 Call 大單異動雷達）。
+    """
     universe = get_hk_universe() if market == "HK" else get_us_universe()
     tickers = list(universe.keys())
 
@@ -859,8 +1273,26 @@ def run_screen(
 
     # 按量比倍數由高至低排序，優先展示機構放量最顯著的突破股
     matches.sort(key=lambda item: item.vol_ratio, reverse=True)
-    logger.info("篩選完成：共掃描 %d 隻有效股票，命中 %d 隻符合五維共振。", len(data_map), len(matches))
-    return matches, len(data_map), latest_date_str
+    logger.info("五維篩選完成：共掃描 %d 隻有效股票，命中 %d 隻符合五維共振。", len(data_map), len(matches))
+
+    # 港股模式完全維持原樣，不執行任何期權雷達邏輯
+    if market == "HK":
+        return matches, len(data_map), latest_date_str, [], 0
+
+    # 美股模式：啟動雙雷達（期權鏈分析 + 全市場期權大單異動雷達）
+    ref_date = latest_date.date() if latest_date is not None else datetime.now(timezone.utc).date()
+    enrich_us_breakout_options(matches, ref_date=ref_date)
+
+    exclude_tickers = {stock.ticker for stock in matches}
+    radar_items, radar_prefiltered, _ = run_us_unusual_call_radar(
+        data_map=data_map,
+        universe=universe,
+        exclude_tickers=exclude_tickers,
+        latest_date=latest_date,
+        ref_date=ref_date,
+    )
+
+    return matches, len(data_map), latest_date_str, radar_items, radar_prefiltered
 
 
 # ---------------------------------------------------------------------------
@@ -954,6 +1386,165 @@ def format_plain_report(
     return "\n".join(lines)
 
 
+def build_us_dual_radar_telegram_messages(
+    candidates: List[StockCandidate],
+    radar_items: List[UnusualCallRadarItem],
+    scanned_count: int,
+    radar_prefiltered: int,
+    trade_date: str,
+) -> List[str]:
+    """將美股雙雷達結果格式化為清晰易讀的 Telegram HTML 訊息（自動處理 4096 字元分頁上限）。"""
+    header = (
+        f"<b>🇺🇸 美股雙雷達選股快報 (US Dual Radar)</b>\n"
+        f"📅 交易日期：<code>{html.escape(trade_date)}</code>\n"
+        f"🔍 掃描股數：{scanned_count} 隻｜活躍初篩：{radar_prefiltered} 隻\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+    )
+    footer = (
+        "<i>📌 雷達一：五維量價共振＋7–60天Call大單與21–45天微價內Call參考\n"
+        "📌 雷達二：活躍股 7–45天 Call 異動（Vol/OI≥1.5x 且成交額≥$100K）</i>"
+    )
+
+    blocks: List[str] = []
+
+    # --- 第一部分：五維量價共振突破名單 ---
+    blocks.append(f"<b>【雷達一】🚀 五維量價共振突破名單（命中 {len(candidates)} 隻）</b>\n\n")
+    if not candidates:
+        blocks.append("📭 今日無符合五維共振條件股份\n\n")
+    else:
+        for idx, stock in enumerate(candidates, start=1):
+            if stock.unusual_call is not None:
+                uc = stock.unusual_call
+                unusual_line = (
+                    f"   ⚡ Call 大單：<b>{html.escape(uc.expiry)} {_format_strike(uc.strike)}C</b> ｜ "
+                    f"Vol/OI <b>{uc.vol_oi_ratio:.2f} 倍</b> ｜ "
+                    f"估算 <b>{_format_usd(uc.est_notional)}</b>\n"
+                )
+            else:
+                unusual_line = "   ⚡ Call 大單：<i>暫無顯著期權大單異動</i>\n"
+
+            if stock.swing_call is not None:
+                sc = stock.swing_call
+                iv_text = f"{sc.iv_pct:.1f}%" if sc.iv_pct is not None else "N/A"
+                swing_line = (
+                    f"   🎯 波段參考(21-45天微價內)：<b>{html.escape(sc.expiry)} {_format_strike(sc.strike)}C</b> ｜ "
+                    f"報價 <b>${sc.last_price:,.2f}</b> ｜ IV <b>{iv_text}</b>\n"
+                )
+            else:
+                swing_line = "   🎯 波段參考(21-45天微價內)：<i>暫無合適微價內 Call 合約</i>\n"
+
+            blocks.append(
+                f"{idx}. <b>{html.escape(stock.display_code)}</b> {html.escape(stock.name)}\n"
+                f"   💰 收市價：<b>${stock.close:,.2f}</b> ｜ "
+                f"📈 漲幅：<b>+{stock.pct_change:.2f}%</b> ｜ "
+                f"🔥 量比：<b>{stock.vol_ratio:.2f} 倍</b>\n"
+                f"{unusual_line}"
+                f"{swing_line}"
+                f"   📊 <a href=\"{html.escape(stock.tv_url, quote=True)}\">TradingView 圖表</a>\n\n"
+            )
+
+    # --- 第二部分：全市場期權大單異動雷達 ---
+    blocks.append(
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"<b>【雷達二】⚡ 全市場機構大單搶籌異動股（Top {len(radar_items)}）</b>\n\n"
+    )
+    if not radar_items:
+        blocks.append("📭 今日暫無符合機構大單標準之獨立異動股\n\n")
+    else:
+        for idx, item in enumerate(radar_items, start=1):
+            c = item.contract
+            pct_str = f"{item.pct_change:+.2f}%"
+            blocks.append(
+                f"{idx}. <b>{html.escape(item.display_code)}</b> {html.escape(item.name)}（正股 <b>{pct_str}</b>）\n"
+                f"   📜 異動合約：<b>{html.escape(c.expiry)} {_format_strike(c.strike)}C</b>\n"
+                f"   🔥 Vol/OI：<b>{c.vol_oi_ratio:.2f} 倍</b> ｜ "
+                f"💵 估算成交額：<b>{_format_usd(c.est_notional)}</b>\n"
+                f"   📊 <a href=\"{html.escape(item.tv_url, quote=True)}\">TradingView 圖表</a>\n\n"
+            )
+
+    messages: List[str] = []
+    current = header
+    for block in blocks:
+        if len(current) + len(block) + len(footer) > 3900:
+            messages.append(current.rstrip())
+            current = "<b>🇺🇸 美股雙雷達選股快報（續）</b>\n━━━━━━━━━━━━━━━━━━\n"
+        current += block
+
+    current = current.rstrip() + "\n\n" + footer
+    messages.append(current)
+    return messages
+
+
+def format_us_dual_radar_plain_report(
+    candidates: List[StockCandidate],
+    radar_items: List[UnusualCallRadarItem],
+    scanned_count: int,
+    radar_prefiltered: int,
+    trade_date: str,
+) -> str:
+    """產生美股雙雷達終端機純文字報告。"""
+    lines = [
+        "=" * 74,
+        "美股雙雷達選股快報 | US Dual Radar",
+        f"交易日期：{trade_date} | 掃描有效股數：{scanned_count} 隻 | 雷達二初篩活躍股：{radar_prefiltered} 隻",
+        "=" * 74,
+        f"【第一部分】五維量價共振突破名單（命中 {len(candidates)} 隻）",
+        "-" * 74,
+    ]
+
+    if not candidates:
+        lines.append("今日無符合五維共振條件股份。")
+    else:
+        for idx, stock in enumerate(candidates, start=1):
+            lines.append(
+                f"{idx:>2}. {stock.display_code:<8} {stock.name}\n"
+                f"    收市價：${stock.close:,.2f} | 漲幅：+{stock.pct_change:.2f}% | 量比：{stock.vol_ratio:.2f} 倍"
+            )
+            if stock.unusual_call is not None:
+                uc = stock.unusual_call
+                lines.append(
+                    f"    Call 大單：{uc.expiry} {_format_strike(uc.strike)}C | "
+                    f"Vol/OI：{uc.vol_oi_ratio:.2f} 倍 | 估算成交額：{_format_usd(uc.est_notional)}"
+                )
+            else:
+                lines.append("    Call 大單：暫無顯著期權大單異動")
+
+            if stock.swing_call is not None:
+                sc = stock.swing_call
+                iv_text = f"{sc.iv_pct:.1f}%" if sc.iv_pct is not None else "N/A"
+                lines.append(
+                    f"    波段參考(21-45天微價內)：{sc.expiry} {_format_strike(sc.strike)}C | "
+                    f"報價：${sc.last_price:,.2f} | IV：{iv_text}"
+                )
+            else:
+                lines.append("    波段參考(21-45天微價內)：暫無合適微價內 Call 合約")
+
+            lines.append(f"    TradingView：{stock.tv_url}")
+
+    lines.extend(
+        [
+            "-" * 74,
+            f"【第二部分】全市場期權大單異動雷達 — 機構大單搶籌異動股（Top {len(radar_items)}）",
+            "-" * 74,
+        ]
+    )
+
+    if not radar_items:
+        lines.append("今日暫無符合機構大單標準（Vol/OI >= 1.5 倍且成交額 >= $100,000）之異動股。")
+    else:
+        for idx, item in enumerate(radar_items, start=1):
+            c = item.contract
+            lines.append(
+                f"{idx:>2}. {item.display_code:<8} {item.name}（正股 {item.pct_change:+.2f}%）\n"
+                f"    異動合約：{c.expiry} {_format_strike(c.strike)}C | "
+                f"Vol/OI：{c.vol_oi_ratio:.2f} 倍 | 估算成交額：{_format_usd(c.est_notional)}\n"
+                f"    TradingView：{item.tv_url}"
+            )
+
+    lines.append("=" * 74)
+    return "\n".join(lines)
+
+
 def send_telegram_messages(bot_token: str, chat_id: str, messages: List[str]) -> None:
     """透過 Telegram Bot API 發送 HTML 訊息，內含重試機制。"""
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -1029,15 +1620,28 @@ def main() -> int:
             pass
 
     args = parse_args()
+    start_time = time.monotonic()
     logger.info("啟動五維量價共振選股機械人（目標市場：%s）", args.market)
 
-    candidates, scanned_count, trade_date = run_screen(
+    candidates, scanned_count, trade_date, radar_items, radar_prefiltered = run_screen(
         market=args.market,
         batch_size=args.batch_size,
         delay=args.delay,
     )
 
-    plain_report = format_plain_report(args.market, candidates, scanned_count, trade_date)
+    if args.market == "HK":
+        plain_report = format_plain_report(args.market, candidates, scanned_count, trade_date)
+    else:
+        plain_report = format_us_dual_radar_plain_report(
+            candidates=candidates,
+            radar_items=radar_items,
+            scanned_count=scanned_count,
+            radar_prefiltered=radar_prefiltered,
+            trade_date=trade_date,
+        )
+
+    elapsed = time.monotonic() - start_time
+    logger.info("本次掃描總耗時：%.1f 秒", elapsed)
     print("\n" + plain_report + "\n")
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1050,7 +1654,16 @@ def main() -> int:
             logger.info("Dry-run 模式：略過 Telegram 推送。")
         return 0
 
-    tg_messages = build_telegram_messages(args.market, candidates, scanned_count, trade_date)
+    if args.market == "HK":
+        tg_messages = build_telegram_messages(args.market, candidates, scanned_count, trade_date)
+    else:
+        tg_messages = build_us_dual_radar_telegram_messages(
+            candidates=candidates,
+            radar_items=radar_items,
+            scanned_count=scanned_count,
+            radar_prefiltered=radar_prefiltered,
+            trade_date=trade_date,
+        )
     send_telegram_messages(bot_token, chat_id, tg_messages)
     return 0
 
