@@ -2,10 +2,10 @@ name: Daily Stock Resonance Screener
 
 on:
   schedule:
-    # 排程一（港股收市後）：UTC 週一至週五 08:20 ＝ 香港時間 週一至週五 16:20
-    - cron: "20 8 * * 1-5"
-    # 排程二（美股收市後）：UTC 週一至週五 21:30 ＝ 香港時間 週二至週六 05:30（涵蓋冬夏令時間後穩定數據）
-    - cron: "30 21 * * 1-5"
+    # 排程一（港股收市後）：UTC 週一至週五 08:23 ＝ 香港時間 週一至週五 16:23（避開整十尖峰降低丟包）
+    - cron: "23 8 * * 1-5"
+    # 排程二（美股收市後）：UTC 週一至週五 21:37 ＝ 香港時間 週二至週六 05:37（避開半點尖峰且涵蓋冬夏令時間）
+    - cron: "37 21 * * 1-5"
 
   # 允許在 GitHub 網頁隨時手動點擊一鍵測試執行
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
 
       - name: Run HK Market Screener
         if: >
-          (github.event_name == 'schedule' && github.event.schedule == '20 8 * * 1-5') ||
+          (github.event_name == 'schedule' && github.event.schedule == '23 8 * * 1-5') ||
           (github.event_name == 'workflow_dispatch' && (inputs.market == 'HK' || inputs.market == 'BOTH'))
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -51,7 +51,7 @@ jobs:
 
       - name: Run US Market Screener
         if: >
-          (github.event_name == 'schedule' && github.event.schedule == '30 21 * * 1-5') ||
+          (github.event_name == 'schedule' && github.event.schedule == '37 21 * * 1-5') ||
           (github.event_name == 'workflow_dispatch' && (inputs.market == 'US' || inputs.market == 'BOTH'))
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
