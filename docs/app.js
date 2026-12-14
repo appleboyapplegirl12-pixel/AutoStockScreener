@@ -23,6 +23,7 @@
   const WORKFLOW_FILE = "daily_scan.yml";
 
   let uiInitialized = false;
+  let refreshBound = false;
   let refreshInFlight = false;
   let refreshTimerInterval = null;
   let refreshPollTimeout = null;
@@ -133,6 +134,12 @@
   // Data Loading (Dual Mode: JS Global + HTTP JSON Fresh Fetch)
   // -------------------------------------------------------------------------
   async function loadDashboardData() {
+    // 立即綁定分頁與雲端刷新按鈕，確保未等完數據載入前點擊都會即時彈出視窗
+    if (!refreshBound) {
+      setupCloudRefresh();
+      refreshBound = true;
+    }
+
     if (window.__OPTIONS_DASHBOARD_DATA__) {
       DATA = window.__OPTIONS_DASHBOARD_DATA__;
     }
@@ -181,7 +188,10 @@
       setupSideSwitches();
       setupRadarFilters();
       setupSimulator();
-      setupCloudRefresh();
+      if (!refreshBound) {
+        setupCloudRefresh();
+        refreshBound = true;
+      }
       uiInitialized = true;
     }
 
@@ -1060,7 +1070,7 @@
   function getSavedRepo() {
     try {
       return (localStorage.getItem(STORAGE_REPO_KEY) || DEFAULT_REPO).trim() || DEFAULT_REPO;
-    } catch {
+    } catch (_e) {
       return DEFAULT_REPO;
     }
   }
@@ -1068,7 +1078,7 @@
   function getSavedToken() {
     try {
       return (localStorage.getItem(STORAGE_TOKEN_KEY) || "").trim();
-    } catch {
+    } catch (_e) {
       return "";
     }
   }
@@ -1178,7 +1188,7 @@
     $("modalClearBtn").addEventListener("click", () => {
       try {
         localStorage.removeItem(STORAGE_TOKEN_KEY);
-      } catch {}
+      } catch (_e) {}
       $("ghTokenInput").value = "";
       const fb = $("modalFeedback");
       fb.textContent = "已從本機瀏覽器清除 Token。";
