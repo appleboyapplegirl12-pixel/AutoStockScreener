@@ -1195,6 +1195,196 @@ body {
   flex-wrap: wrap;
 }
 
+/* Cloud One-Click Refresh Controls, Banner & Modal */
+.refresh-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-refresh {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(56, 189, 248, 0.24));
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #ecfdf5;
+}
+
+.btn-refresh:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.34), rgba(56, 189, 248, 0.34));
+  border-color: var(--bull-bright);
+  transform: translateY(-1px);
+}
+
+.btn-refresh:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.btn-icon {
+  padding: 6px 9px;
+}
+
+.refresh-banner {
+  background: rgba(11, 20, 38, 0.96);
+  border-top: 1px solid rgba(56, 189, 248, 0.25);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.refresh-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.rb-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rb-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid rgba(56, 189, 248, 0.25);
+  border-top-color: var(--cyan);
+  animation: spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+.rb-spinner.done {
+  border-color: var(--bull-bright);
+  background: var(--bull-bright);
+  animation: none;
+}
+
+.rb-spinner.err {
+  border-color: var(--bear-bright);
+  background: var(--bear-bright);
+  animation: none;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.rb-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.rb-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rb-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rb-timer {
+  font-size: 12px;
+  color: var(--cyan);
+  font-weight: 700;
+}
+
+.rb-progress-track {
+  height: 3px;
+  width: 100%;
+  background: rgba(148, 163, 184, 0.12);
+  overflow: hidden;
+}
+
+.rb-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 0.45s ease;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 7, 15, 0.78);
+  backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  z-index: 100;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 500px;
+  background: #0d1629;
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius);
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.modal-head h3 {
+  font-size: 17px;
+  margin-bottom: 3px;
+}
+
+.modal-steps {
+  background: rgba(6, 10, 19, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 14px;
+  line-height: 1.65;
+}
+
+.modal-steps code {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--cyan);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: "JetBrains Mono", monospace;
+}
+
+.modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.modal-feedback {
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin-bottom: 12px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  color: var(--bear-bright);
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Responsive */
 @media (max-width: 1040px) {
   .analyzer-grid {

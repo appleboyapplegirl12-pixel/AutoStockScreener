@@ -28,7 +28,30 @@
       <div class="meta-pills" id="metaPills">
         <span class="pill pill-live"><span class="dot"></span><span id="metaDate">載入數據中...</span></span>
         <span class="pill pill-muted" id="metaCount">-- 隻深度期權庫</span>
+        <div class="refresh-controls">
+          <button id="cloudRefreshBtn" class="btn btn-sm btn-refresh" title="觸發 GitHub Actions 即時重掃最新期權數據">🔄 刷新數據</button>
+          <button id="tokenSettingsBtn" class="btn btn-sm btn-outline btn-icon" title="設定手機一鍵刷新 Token">⚙️</button>
+        </div>
       </div>
+    </div>
+
+    <!-- Live Cloud Refresh Progress Banner -->
+    <div id="refreshBanner" class="refresh-banner hidden">
+      <div class="container refresh-banner-inner">
+        <div class="rb-left">
+          <span class="rb-spinner" id="rbSpinner"></span>
+          <div>
+            <div id="rbTitle" class="rb-title">正在通知 GitHub 雲端啟動掃描...</div>
+            <div id="rbSub" class="rb-sub mono">請保持頁面開啟或稍後回來刷新（約需 2 分鐘）</div>
+          </div>
+        </div>
+        <div class="rb-right">
+          <span id="rbTimer" class="rb-timer mono">00:00</span>
+          <a id="rbLogLink" href="https://github.com/appleboyapplegirl12-pixel/AutoStockScreener/actions" target="_blank" rel="noopener" class="btn btn-sm btn-outline hidden">查看日誌 ↗</a>
+          <button id="rbCloseBtn" class="btn btn-sm btn-outline">收起</button>
+        </div>
+      </div>
+      <div class="rb-progress-track"><div id="rbProgressBar" class="rb-progress-fill" style="width: 12%"></div></div>
     </div>
 
     <div class="container nav-tabs-wrap">
@@ -353,6 +376,49 @@
       <span class="muted">免責聲明：本系統僅供量化數據研究與教學參考，不構成任何投資建議。期權具高槓桿風險，請做好資金管理。</span>
     </div>
   </footer>
+
+  <!-- GitHub One-Click Refresh Token Modal -->
+  <div id="tokenModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>🔑 設定手機一鍵雲端刷新</h3>
+          <p class="muted">Token 僅儲存在你目前這部手機／電腦瀏覽器內，絕不會上傳或寫入程式碼。</p>
+        </div>
+        <button id="modalCloseBtn" class="btn btn-sm btn-outline">✕</button>
+      </div>
+
+      <div class="modal-steps">
+        <div class="step-line"><b>步驟 1：</b>點下方按鈕開啟 GitHub，建立一個 Fine-grained Token。</div>
+        <div class="step-line"><b>步驟 2：</b>Repository access 選 <code>Only select repositories</code> → 選 <code>AutoStockScreener</code>。</div>
+        <div class="step-line"><b>步驟 3：</b>Permissions → Repository permissions → 將 <b>Actions</b> 設為 <b>Read and write</b> → 產生並貼上 Token。</div>
+        <div style="margin-top:8px">
+          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" class="btn btn-sm btn-outline">🔗 前往 GitHub 申請專用 Token ↗</a>
+        </div>
+      </div>
+
+      <div class="modal-form">
+        <label class="field">
+          <span>GitHub 倉庫（帳號/倉庫名）</span>
+          <input type="text" id="ghRepoInput" value="appleboyapplegirl12-pixel/AutoStockScreener" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>GitHub Fine-grained Token</span>
+          <input type="password" id="ghTokenInput" placeholder="github_pat_xxxxxxxxxxxxxxxx..." autocomplete="off" spellcheck="false" />
+        </label>
+      </div>
+
+      <div id="modalFeedback" class="modal-feedback hidden"></div>
+
+      <div class="modal-actions">
+        <button id="modalClearBtn" class="btn btn-sm btn-outline text-bear">清除 Token</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="modalSaveOnlyBtn" class="btn btn-sm btn-outline">僅儲存</button>
+          <button id="modalSaveAndRunBtn" class="btn btn-sm btn-primary">💾 儲存並立即刷新</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
   <script src="data/us_options_data.js"></script>

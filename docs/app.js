@@ -17,6 +17,15 @@
   let simStrategy = "LONG_CALL";
 
   const HOT_PRIORITY = ["NVDA", "TSLA", "AAPL", "META", "AMD", "MU", "AVGO", "PLTR", "SPY", "QQQ", "GS", "MSFT"];
+  const STORAGE_TOKEN_KEY = "owr_gh_pat_v1";
+  const STORAGE_REPO_KEY = "owr_gh_repo_v1";
+  const DEFAULT_REPO = "appleboyapplegirl12-pixel/AutoStockScreener";
+  const WORKFLOW_FILE = "daily_scan.yml";
+
+  let uiInitialized = false;
+  let refreshInFlight = false;
+  let refreshTimerInterval = null;
+  let refreshPollTimeout = null;
 
   // -------------------------------------------------------------------------
   // Formatting Helpers
@@ -166,17 +175,22 @@
     $("kpiR3").textContent = (DATA.radar3 || []).length;
     $("kpiPut").textContent = (DATA.putRadar || []).length;
 
-    setupTabs();
-    setupSearch();
-    setupHotChips();
-    setupSideSwitches();
-    setupRadarFilters();
-    setupSimulator();
+    if (!uiInitialized) {
+      setupTabs();
+      setupSearch();
+      setupSideSwitches();
+      setupRadarFilters();
+      setupSimulator();
+      setupCloudRefresh();
+      uiInitialized = true;
+    }
 
-    // Select best initial stock
-    const initialTicker = pickDefaultTicker();
-    if (initialTicker) {
-      selectTicker(initialTicker);
+    setupHotChips();
+
+    // Keep current ticker if still present, otherwise pick best default
+    const targetTicker = (currentTicker && DATA.tickers[currentTicker]) ? currentTicker : pickDefaultTicker();
+    if (targetTicker) {
+      selectTicker(targetTicker);
     }
 
     renderRadarBoard(currentBoard);
@@ -1038,6 +1052,331 @@
         `;
       })
       .join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // Mobile One-Click Cloud Refresh (GitHub Actions workflow_dispatch API)
+  // -------------------------------------------------------------------------
+  function getSavedRepo() {
+    try {
+      return (localStorage.getItem(STORAGE_REPO_KEY) || DEFAULT_REPO).trim() || DEFAULT_REPO;
+    } catch {
+      return DEFAULT_REPO;
+    }
+  }
+
+  function getSavedToken() {
+    try {
+      return (localStorage.getItem(STORAGE_TOKEN_KEY) || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  function openTokenModal(errorMsg = "") {
+    $("ghRepoInput").value = getSavedRepo();
+    $("ghTokenInput").value = getSavedToken();
+    const fb = $("modalFeedback");
+    if (errorMsg) {
+      fb.textContent = errorMsg;
+      fb.classList.remove("hidden");
+    } else {
+      fb.classList.add("hidden");
+    }
+    $("tokenModal").classList.remove("hidden");
+  }
+
+  function closeTokenModal() {
+    $("tokenModal").classList.add("hidden");
+  }
+
+  function saveTokenFromModal() {
+    const repo = $("ghRepoInput").value.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\/+$/, "");
+    const token = $("ghTokenInput").value.trim();
+    const fb = $("modalFeedback");
+
+    if (!repo || !repo.includes("/")) {
+      fb.textContent = "倉庫格式不正確，請填寫如：帳號/AutoStockScreener";
+      fb.classList.remove("hidden");
+      return false;
+    }
+    if (!token) {
+      fb.textContent = "請先貼上 GitHub Fine-grained Token。";
+      fb.classList.remove("hidden");
+      return false;
+    }
+    try {
+      localStorage.setItem(STORAGE_REPO_KEY, repo);
+      localStorage.setItem(STORAGE_TOKEN_KEY, token);
+    } catch (err) {
+      fb.textContent = "無法儲存至瀏覽器（可能處於無痕限制模式）。";
+      fb.classList.remove("hidden");
+      return false;
+    }
+    fb.classList.add("hidden");
+    closeTokenModal();
+    return true;
+  }
+
+  function setBannerState(mode, title, sub, progressPct, logUrl = "") {
+    const banner = $("refreshBanner");
+    const spinner = $("rbSpinner");
+    banner.classList.remove("hidden");
+    $("rbTitle").textContent = title;
+    $("rbSub").textContent = sub;
+    $("rbProgressBar").style.width = `${Math.max(4, Math.min(100, progressPct))}%`;
+
+    spinner.classList.remove("done", "err");
+    if (mode === "done") spinner.classList.add("done");
+    if (mode === "err") spinner.classList.add("err");
+
+    const link = $("rbLogLink");
+    if (logUrl) {
+      link.href = logUrl;
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+  }
+
+  function stopRefreshTimers() {
+    if (refreshTimerInterval) {
+      clearInterval(refreshTimerInterval);
+      refreshTimerInterval = null;
+    }
+    if (refreshPollTimeout) {
+      clearTimeout(refreshPollTimeout);
+      refreshPollTimeout = null;
+    }
+    refreshInFlight = false;
+    const btn = $("cloudRefreshBtn");
+    btn.disabled = false;
+    btn.textContent = "🔄 刷新數據";
+  }
+
+  function setupCloudRefresh() {
+    $("cloudRefreshBtn").addEventListener("click", () => {
+      if (refreshInFlight) {
+        $("refreshBanner").classList.remove("hidden");
+        return;
+      }
+      if (!getSavedToken()) {
+        openTokenModal();
+      } else {
+        triggerCloudRefresh();
+      }
+    });
+
+    $("tokenSettingsBtn").addEventListener("click", () => openTokenModal());
+    $("modalCloseBtn").addEventListener("click", closeTokenModal);
+    $("rbCloseBtn").addEventListener("click", () => $("refreshBanner").classList.add("hidden"));
+
+    $("tokenModal").addEventListener("click", (e) => {
+      if (e.target === $("tokenModal")) closeTokenModal();
+    });
+
+    $("modalClearBtn").addEventListener("click", () => {
+      try {
+        localStorage.removeItem(STORAGE_TOKEN_KEY);
+      } catch {}
+      $("ghTokenInput").value = "";
+      const fb = $("modalFeedback");
+      fb.textContent = "已從本機瀏覽器清除 Token。";
+      fb.classList.remove("hidden");
+    });
+
+    $("modalSaveOnlyBtn").addEventListener("click", () => {
+      saveTokenFromModal();
+    });
+
+    $("modalSaveAndRunBtn").addEventListener("click", () => {
+      if (saveTokenFromModal()) {
+        triggerCloudRefresh();
+      }
+    });
+  }
+
+  async function triggerCloudRefresh() {
+    const token = getSavedToken();
+    const repo = getSavedRepo();
+    if (!token) {
+      openTokenModal();
+      return;
+    }
+
+    refreshInFlight = true;
+    const btn = $("cloudRefreshBtn");
+    btn.disabled = true;
+    btn.textContent = "⏳ 掃描中...";
+
+    const startedAt = Date.now();
+    const prevGeneratedAt = (DATA && DATA.meta && DATA.meta.generatedAtHKT) || "";
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+
+    const updateElapsed = () => {
+      const sec = Math.floor((Date.now() - startedAt) / 1000);
+      const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+      const ss = String(sec % 60).padStart(2, "0");
+      $("rbTimer").textContent = `${mm}:${ss}`;
+    };
+    updateElapsed();
+    refreshTimerInterval = setInterval(updateElapsed, 1000);
+
+    setBannerState("loading", "正在通知 GitHub 雲端啟動美股期權掃描...", `目標倉庫：${repo}（--market US）`, 12);
+
+    try {
+      const dispatchResp = await fetch(
+        `https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ ref: "main", inputs: { market: "US" } }),
+        }
+      );
+
+      if (!dispatchResp.ok) {
+        stopRefreshTimers();
+        if (dispatchResp.status === 401) {
+          openTokenModal("Token 無效或已過期（401），請重新貼上有效 Token。");
+          setBannerState("err", "驗證失敗（401）", "請檢查 GitHub Token 是否有效", 100);
+        } else if (dispatchResp.status === 403) {
+          openTokenModal("Token 權限不足（403），請確認已開啟 Actions: Read and write。");
+          setBannerState("err", "權限不足（403）", "請確認 Token 已開啟 Actions: Read and write 權限", 100);
+        } else if (dispatchResp.status === 404) {
+          openTokenModal(`找不到倉庫或 ${WORKFLOW_FILE}（404），請檢查倉庫名稱與 main 分支。`);
+          setBannerState("err", "找不到排程檔（404）", `請確認 ${repo} 已上傳 .github/workflows/${WORKFLOW_FILE}`, 100);
+        } else {
+          setBannerState("err", `觸發失敗（HTTP ${dispatchResp.status}）`, "請稍後再試或檢查 GitHub Actions 狀態", 100);
+        }
+        return;
+      }
+
+      setBannerState(
+        "loading",
+        "已成功觸發雲端美股掃描！正在等待伺服器啟動...",
+        "通常需 1.5–2.5 分鐘抓取 518 隻美股＋完整 Call/Put 期權鏈",
+        24,
+        `https://github.com/${repo}/actions`
+      );
+
+      let trackedRunId = null;
+      const pollWorkflow = async () => {
+        if (!refreshInFlight) return;
+        const elapsedSec = (Date.now() - startedAt) / 1000;
+        if (elapsedSec > 420) {
+          stopRefreshTimers();
+          setBannerState("err", "輪詢逾時", "雲端任務可能仍在背景運行，請稍後直接重新整理網頁", 100, `https://github.com/${repo}/actions`);
+          return;
+        }
+
+        try {
+          const runsResp = await fetch(
+            `https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=5&ts=${Date.now()}`,
+            { headers }
+          );
+          if (runsResp.ok) {
+            const runsData = await runsResp.json();
+            const runs = runsData.workflow_runs || [];
+            let run = trackedRunId
+              ? runs.find((r) => r.id === trackedRunId)
+              : runs.find((r) => new Date(r.created_at).getTime() >= startedAt - 20000);
+
+            if (run) {
+              trackedRunId = run.id;
+              const runUrl = run.html_url || `https://github.com/${repo}/actions`;
+
+              if (run.status === "queued" || run.status === "waiting") {
+                setBannerState("loading", "GitHub 雲端伺服器排隊中...", `Run #${run.run_number} 已排入佇列`, 34, runUrl);
+              } else if (run.status === "in_progress") {
+                const prog = Math.min(82, 42 + Math.round((elapsedSec / 140) * 40));
+                setBannerState(
+                  "loading",
+                  "⚡ 雲端正在掃描 518 隻美股與 Call/Put 期權鏈...",
+                  `Run #${run.run_number} 執行中（完成後將自動推送最新數據至本頁）`,
+                  prog,
+                  runUrl
+                );
+              } else if (run.status === "completed") {
+                if (run.conclusion === "success") {
+                  setBannerState(
+                    "loading",
+                    "🚀 掃描完成！正在等待 GitHub Pages 同步最新期權數據...",
+                    "約需 20–50 秒生效，同步後畫面將自動刷新",
+                    90,
+                    runUrl
+                  );
+                  pollFreshJson(prevGeneratedAt, runUrl, 0);
+                  return;
+                } else {
+                  stopRefreshTimers();
+                  setBannerState(
+                    "err",
+                    `雲端任務結束（狀態：${run.conclusion || "failed"}）`,
+                    "請點擊右側「查看日誌」了解詳情",
+                    100,
+                    runUrl
+                  );
+                  return;
+                }
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("Polling GitHub Actions error:", err);
+        }
+
+        refreshPollTimeout = setTimeout(pollWorkflow, 6000);
+      };
+
+      const pollFreshJson = async (oldGenAt, runUrl, attempt) => {
+        if (!refreshInFlight) return;
+        if (!window.location.protocol.startsWith("http")) {
+          stopRefreshTimers();
+          setBannerState(
+            "done",
+            "✅ 雲端掃描與發布已完成！",
+            "你目前係以本機檔案開啟，請前往 GitHub Pages 網址睇最新雲端數據",
+            100,
+            runUrl
+          );
+          return;
+        }
+
+        try {
+          const resp = await fetch(`data/us_options_data.json?ts=${Date.now()}`, { cache: "no-store" });
+          if (resp.ok) {
+            const fresh = await resp.json();
+            const newGenAt = (fresh && fresh.meta && fresh.meta.generatedAtHKT) || "";
+            if ((newGenAt && newGenAt !== oldGenAt) || attempt >= 14) {
+              DATA = fresh;
+              initUI();
+              stopRefreshTimers();
+              setBannerState(
+                "done",
+                `✅ 期權戰情數據已更新！（${newGenAt || "最新"}）`,
+                `已即時載入 ${(fresh.meta && fresh.meta.analyzedTickerCount) || Object.keys(fresh.tickers || {}).length} 隻美股最新 Call/Put 剖析`,
+                100,
+                runUrl
+              );
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn("Polling fresh JSON error:", err);
+        }
+
+        refreshPollTimeout = setTimeout(() => pollFreshJson(oldGenAt, runUrl, attempt + 1), 5000);
+      };
+
+      refreshPollTimeout = setTimeout(pollWorkflow, 5000);
+    } catch (err) {
+      stopRefreshTimers();
+      setBannerState("err", "網路連線失敗", "請確認網路連線正常後再試一次", 100);
+    }
   }
 
   // Boot
