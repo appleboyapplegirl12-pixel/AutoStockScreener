@@ -160,6 +160,7 @@
         radar1: [],
         radar2: [],
         radar3: [],
+        smallOtmPutRadar: [],
         putRadar: [],
         tickers: {},
       };
@@ -180,6 +181,7 @@
     $("kpiR1").textContent = (DATA.radar1 || []).length;
     $("kpiR2").textContent = (DATA.radar2 || []).length;
     $("kpiR3").textContent = (DATA.radar3 || []).length;
+    if ($("kpiR4Put")) $("kpiR4Put").textContent = (DATA.smallOtmPutRadar || []).length;
     $("kpiPut").textContent = (DATA.putRadar || []).length;
 
     if (!uiInitialized) {
@@ -640,7 +642,8 @@
       const emptyLabel = {
         radar1: "今日暫無符合【五維量價共振】突破條件之美股。",
         radar2: "今日暫無符合【機構大額異動】條件之美股。",
-        radar3: "今日暫無符合【小資金高爆發 OTM】嚴格門檻（單價≤$3.5、張數≥500、Vol/OI≥2x）之美股。",
+        radar3: "今日暫無符合【小資金高爆發 OTM Call】嚴格門檻（現價+2~8%、單價≤$3.5、張數≥500、Vol/OI≥2x）之美股。",
+        smallOtmPutRadar: "今日暫無符合【小資金高爆發 OTM Put】嚴格門檻（現價-2~8%、單價≤$3.5、張數≥500、Vol/OI≥2x）之美股。",
         putRadar: "今日暫無符合【Put 大單看跌異動】標準之美股。",
       }[board];
       grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">${emptyLabel}</div>`;
@@ -675,7 +678,7 @@
           }
         } else {
           const c = item.contract;
-          const isPut = board === "putRadar";
+          const isPut = board === "putRadar" || board === "smallOtmPutRadar";
           const suffix = isPut ? "P" : "C";
           const lastP = c.last_price != null ? c.last_price : c.lastPrice;
           const voi = c.vol_oi_ratio != null ? c.vol_oi_ratio : c.volOiRatio;

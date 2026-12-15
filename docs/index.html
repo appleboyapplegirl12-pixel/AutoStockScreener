@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261214" />
+  <link rel="stylesheet" href="styles.css?v=20261215" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -219,16 +219,18 @@
           <div class="radar-kpi-row">
             <div class="kpi-mini"><span class="kpi-label">五維共振</span><strong id="kpiR1" class="mono">0</strong></div>
             <div class="kpi-mini"><span class="kpi-label">機構大單</span><strong id="kpiR2" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">小資OTM</span><strong id="kpiR3" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">Put異動</span><strong id="kpiPut" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">小資Call</span><strong id="kpiR3" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">小資Put</span><strong id="kpiR4Put" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">Put大單</span><strong id="kpiPut" class="mono">0</strong></div>
           </div>
         </div>
 
         <div class="filter-pills" id="radarFilterPills">
           <button class="filter-pill active" data-board="radar2">⚡ 雷達二：機構大額異動榜</button>
-          <button class="filter-pill" data-board="radar3">🔥 雷達三：小資金 OTM 爆發榜</button>
+          <button class="filter-pill" data-board="radar3">🔥 雷達三：小資金 OTM Call 榜</button>
+          <button class="filter-pill" data-board="smallOtmPutRadar">🐻 雷達四：小資金 OTM Put 榜</button>
           <button class="filter-pill" data-board="radar1">🚀 雷達一：五維量價共振</button>
-          <button class="filter-pill" data-board="putRadar">🐻 Put 大單看跌異動</button>
+          <button class="filter-pill" data-board="putRadar">📉 Put 機構大單榜</button>
           <button class="filter-pill" data-board="allTickers">📋 全庫爆發評分排行</button>
         </div>
       </div>
@@ -421,7 +423,7 @@
   </div>
 
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
-  <script src="data/us_options_data.js?v=20261214"></script>
-  <script src="app.js?v=20261214"></script>
+  <script src="data/us_options_data.js?v=20261215"></script>
+  <script src="app.js?v=20261215"></script>
 </body>
 </html>
