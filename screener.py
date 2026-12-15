@@ -990,6 +990,8 @@ UNUSUAL_MIN_VOL_OI = 1.5
 UNUSUAL_MIN_NOTIONAL_USD = 100_000.0
 SMALL_OTM_MIN_MONEYNESS = 1.02
 SMALL_OTM_MAX_MONEYNESS = 1.08
+SMALL_OTM_PUT_MIN_MONEYNESS = 0.92
+SMALL_OTM_PUT_MAX_MONEYNESS = 0.98
 SMALL_OTM_MIN_DTE = 14
 SMALL_OTM_MAX_DTE = 35
 SMALL_OTM_MAX_PRICE_USD = 3.50
@@ -998,7 +1000,7 @@ SMALL_OTM_MIN_VOL_OI = 2.0
 SMALL_OTM_MIN_NOTIONAL_USD = 50_000.0
 US_RADAR_TOP_N = 5
 US_RADAR_MAX_WORKERS = 6
-US_RADAR_TIME_BUDGET_SEC = 100.0
+US_RADAR_TIME_BUDGET_SEC = 115.0
 
 # 網站即時查股核心必收美股與大盤 ETF（確保每日快照皆能直接搜尋分析）
 US_CORE_DASHBOARD_TICKERS: List[str] = [
@@ -1258,13 +1260,15 @@ def _find_swing_itm_call(
     return candidates[0][1]
 
 
-def _find_top_small_otm_call(
+def _find_top_small_otm_option(
     chains: List[Tuple[str, int, pd.DataFrame]],
     spot_price: float,
+    side: str = "CALL",
 ) -> Optional[UnusualCallContract]:
     """
-    雷達三（小資金高爆發 OTM 異動榜）專用篩選器：
-    - Call 合約且輕微價外：1.02 <= strike / spot_price <= 1.08
+    小資金高爆發輕微價外 OTM 異動榜專用篩選器（支援 CALL 與 PUT 雙向）：
+    - CALL 輕微價外：1.02 <= strike / spot_price <= 1.08（現價上方 2%–8%）
+    - PUT  輕微價外：0.92 <= strike / spot_price <= 0.98（現價下方 2%–8%）
     - 到期日 DTE：14 至 35 天
     - 單張合約成本上限：lastPrice 或 ask <= $3.50（每張 <= $350 美元）
     - 活躍度底線：Volume >= 500 張、Vol/OI >= 2.0 倍、估算成交額 >= $50,000
@@ -1273,16 +1277,20 @@ def _find_top_small_otm_call(
     if spot_price <= 0:
         return None
 
+    is_call = side.upper() == "CALL"
+    min_m = SMALL_OTM_MIN_MONEYNESS if is_call else SMALL_OTM_PUT_MIN_MONEYNESS
+    max_m = SMALL_OTM_MAX_MONEYNESS if is_call else SMALL_OTM_PUT_MAX_MONEYNESS
+
     best: Optional[UnusualCallContract] = None
 
-    for exp_str, dte, calls_df in chains:
-        if not (SMALL_OTM_MIN_DTE <= dte <= SMALL_OTM_MAX_DTE):
+    for exp_str, dte, opt_df in chains:
+        if opt_df is None or opt_df.empty or not (SMALL_OTM_MIN_DTE <= dte <= SMALL_OTM_MAX_DTE):
             continue
         required = {"strike", "lastPrice", "volume", "openInterest"}
-        if not required.issubset(calls_df.columns):
+        if not required.issubset(opt_df.columns):
             continue
 
-        df = calls_df.copy()
+        df = opt_df.copy()
         if "contractSize" in df.columns:
             df = df[df["contractSize"].astype(str).str.upper() == "REGULAR"]
             if df.empty:
@@ -1307,8 +1315,8 @@ def _find_top_small_otm_call(
             (df["strike_num"] > 0)
             & (df["unit_price"] > 0)
             & price_ok
-            & (df["moneyness"] >= SMALL_OTM_MIN_MONEYNESS)
-            & (df["moneyness"] <= SMALL_OTM_MAX_MONEYNESS)
+            & (df["moneyness"] >= min_m)
+            & (df["moneyness"] <= max_m)
             & (df["vol_num"] >= SMALL_OTM_MIN_VOLUME)
             & (df["oi_num"] > 0)
         ]
@@ -1328,7 +1336,6 @@ def _find_top_small_otm_call(
 
         # 按成交張數由高至低（同張數則比估算成交額）
         top_row = hits.sort_values(by=["vol_num", "notional"], ascending=[False, False]).iloc[0]
-        # 展示單價：若 lastPrice > 0 且 <= 3.50 優先顯示 lastPrice，否則顯示 ask
         display_price = (
             float(top_row["last_num"])
             if (float(top_row["last_num"]) > 0 and float(top_row["last_num"]) <= SMALL_OTM_MAX_PRICE_USD)
@@ -1348,6 +1355,22 @@ def _find_top_small_otm_call(
             best = cand
 
     return best
+
+
+def _find_top_small_otm_call(
+    chains: List[Tuple[str, int, pd.DataFrame]],
+    spot_price: float,
+) -> Optional[UnusualCallContract]:
+    """向下相容包裝：雷達三（小資金高爆發 OTM Call 異動榜）。"""
+    return _find_top_small_otm_option(chains, spot_price, side="CALL")
+
+
+def _find_top_small_otm_put(
+    chains: List[Tuple[str, int, pd.DataFrame]],
+    spot_price: float,
+) -> Optional[UnusualCallContract]:
+    """雷達四（小資金高爆發 OTM Put 異動榜）。"""
+    return _find_top_small_otm_option(chains, spot_price, side="PUT")
 
 
 def _extract_side_unusual_blocks(
@@ -1720,6 +1743,7 @@ def export_us_dashboard_snapshot(
     part1_candidates: List[StockCandidate],
     radar2_items: List[UnusualCallRadarItem],
     radar3_items: List[UnusualCallRadarItem],
+    radar4_put_items: List[UnusualCallRadarItem],
     ticker_profiles: Dict[str, Dict[str, object]],
 ) -> None:
     """輸出美股戰情室靜態網站數據檔（同時寫入 JSON 與 JS，支援 GitHub Pages 及本機雙擊開啟）。"""
@@ -1791,6 +1815,19 @@ def export_us_dashboard_snapshot(
             }
             for item in radar3_items
         ],
+        "smallOtmPutRadar": [
+            {
+                "ticker": item.display_code,
+                "name": item.name,
+                "close": round(item.close, 2),
+                "pctChange": round(item.pct_change, 2),
+                "volRatio": round(item.vol_ratio, 2),
+                "tvUrl": item.tv_url,
+                "burstScore": ticker_profiles.get(item.display_code, {}).get("burstScore", 65),
+                "contract": asdict(item.contract),
+            }
+            for item in radar4_put_items
+        ],
         "putRadar": put_blocks_board[:10],
         "tickers": ticker_profiles,
     }
@@ -1852,14 +1889,16 @@ def run_us_unusual_call_radar(
     ref_date: date,
     part1_candidates: Optional[List[StockCandidate]] = None,
     part1_chains: Optional[Dict[str, List[Tuple[str, int, pd.DataFrame, pd.DataFrame]]]] = None,
-) -> Tuple[List[UnusualCallRadarItem], List[UnusualCallRadarItem], int, int, Dict[str, Dict[str, object]]]:
+) -> Tuple[List[UnusualCallRadarItem], List[UnusualCallRadarItem], List[UnusualCallRadarItem], int, int, Dict[str, Dict[str, object]]]:
     """
-    同時驅動美股雷達二、雷達三與戰情室網站 Call/Put 個股資料庫（單次抓取期權鏈、零額外請求）：
-    - 雷達二（機構大額資金異動 Top 5）：活躍股（排除雷達一），7–45 天 Call，Vol/OI >= 1.5 倍且成交額 >= $100,000，按成交額排序。
-    - 雷達三（小資金高爆發 OTM 異動榜 Top 5）：14–35 天輕微價外 Call（現價 +2% 至 +8%），單價 <= $3.50，Volume >= 500、Vol/OI >= 2.0、成交額 >= $50,000，按成交張數排序。
-    - 戰情室資料庫：自動涵蓋所有活躍股＋核心熱門美股／ETF（SPY, QQQ, NVDA, TSLA 等）之 Call/Put 剖析。
+    同時驅動美股雷達二、雷達三、雷達四與戰情室網站 Call/Put 個股資料庫（單次抓取期權鏈、零額外請求）：
+    - 雷達二（機構大額資金異動 Top 5）：看漲活躍股（排除雷達一），7–45 天 Call，Vol/OI >= 1.5 倍且成交額 >= $100,000，按成交額排序。
+    - 雷達三（小資金高爆發 OTM Call 異動榜 Top 5）：14–35 天輕微價外 Call（現價 +2% 至 +8%），單價 <= $3.50，Volume >= 500、Vol/OI >= 2.0、成交額 >= $50,000，按成交張數排序。
+    - 雷達四（小資金高爆發 OTM Put  異動榜 Top 5）：14–35 天輕微價外 Put（現價 -2% 至 -8%），單價 <= $3.50，Volume >= 500、Vol/OI >= 2.0、成交額 >= $50,000，按成交張數排序。
+    - 戰情室資料庫：自動涵蓋所有多空活躍股＋核心熱門美股／ETF（SPY, QQQ, NVDA, TSLA 等）之 Call/Put 剖析。
     """
-    active_stocks: List[Tuple[float, str, float, float, float, bool]] = []
+    # tuple: (activity_score, ticker, close_t, pct_change, vol_ratio, is_bull_active, is_bear_active)
+    active_stocks: List[Tuple[float, str, float, float, float, bool, bool]] = []
     active_set: set[str] = set()
 
     for ticker, df in data_map.items():
@@ -1887,18 +1926,20 @@ def run_us_unusual_call_radar(
         pct_change = ((close_t - close_prev) / close_prev) * 100.0
         vol_ratio = vol_t / prev_20_vol_avg
 
-        # 前置初篩：漲幅 >= 1.5% 或（量比 >= 1.1 倍且當日收陽燭）
-        if (pct_change >= 1.5) or (vol_ratio >= 1.1 and close_t > open_t):
-            activity_score = max(pct_change, 0.0) + max(vol_ratio - 1.0, 0.0) * 4.0
-            active_stocks.append((activity_score, ticker, close_t, pct_change, vol_ratio, True))
+        # 多空雙向活躍股初篩
+        is_bull_active = (pct_change >= 1.5) or (vol_ratio >= 1.1 and close_t > open_t)
+        is_bear_active = (pct_change <= -1.5) or (vol_ratio >= 1.1 and close_t < open_t)
+        if is_bull_active or is_bear_active:
+            activity_score = abs(pct_change) + max(vol_ratio - 1.0, 0.0) * 4.0
+            active_stocks.append((activity_score, ticker, close_t, pct_change, vol_ratio, is_bull_active, is_bear_active))
             active_set.add(ticker)
 
     core_set = set(US_CORE_DASHBOARD_TICKERS)
     active_stocks.sort(key=lambda item: (1 if item[1] in core_set else 0, item[0]), reverse=True)
     prefiltered_count = len(active_stocks)
 
-    # 補充核心必收熱門股／ETF（僅供網站即時查股使用，優先排隊確保熱門標的穩定收錄）
-    extra_core_items: List[Tuple[float, str, float, float, float, bool]] = []
+    # 補充核心必收熱門股／ETF（優先排隊確保熱門標的穩定收錄）
+    extra_core_items: List[Tuple[float, str, float, float, float, bool, bool]] = []
     missing_etfs = [t for t in US_CORE_DASHBOARD_TICKERS if t not in data_map]
     if missing_etfs:
         etf_data = download_market_data(missing_etfs, batch_size=20, delay=0.4, max_retries=2)
@@ -1918,11 +1959,11 @@ def run_us_unusual_call_radar(
             continue
         pct_change = ((close_t - close_prev) / close_prev) * 100.0
         vol_ratio = vol_t / prev_20_vol_avg
-        extra_core_items.append((-1.0, core_t, close_t, pct_change, vol_ratio, False))
+        extra_core_items.append((-1.0, core_t, close_t, pct_change, vol_ratio, False, False))
 
     scan_queue = extra_core_items + active_stocks
     logger.info(
-        "【雷達二／三】前置初篩完成：%d 隻活躍美股（另附 %d 隻核心熱門股供網站查詢），開始深度掃描 7–45 天 Call/Put 期權鏈...",
+        "【雷達二／三／四】前置初篩完成：%d 隻多空活躍美股（另附 %d 隻核心熱門股），開始深度掃描 7–45 天 Call/Put 期權鏈...",
         prefiltered_count,
         len(extra_core_items),
     )
@@ -1930,6 +1971,7 @@ def run_us_unusual_call_radar(
     radar_start = time.monotonic()
     radar2_raw: List[Tuple[str, float, float, float, UnusualCallContract]] = []
     radar3_raw: List[Tuple[str, float, float, float, UnusualCallContract]] = []
+    radar4_put_raw: List[Tuple[str, float, float, float, UnusualCallContract]] = []
     ticker_profiles: Dict[str, Dict[str, object]] = {}
     scanned_count = 0
 
@@ -1940,9 +1982,13 @@ def run_us_unusual_call_radar(
             if not full_chains:
                 continue
             call_chains = [(e, d, c) for e, d, c, _ in full_chains if not c.empty]
+            put_chains = [(e, d, p) for e, d, _, p in full_chains if not p.empty]
             small_otm = _find_top_small_otm_call(call_chains, spot_price=stock.close)
             if small_otm is not None:
                 radar3_raw.append((stock.ticker, stock.close, stock.pct_change, stock.vol_ratio, small_otm))
+            small_otm_p = _find_top_small_otm_put(put_chains, spot_price=stock.close)
+            if small_otm_p is not None:
+                radar4_put_raw.append((stock.ticker, stock.close, stock.pct_change, stock.vol_ratio, small_otm_p))
             df = data_map.get(stock.ticker)
             if df is not None:
                 prof = _build_ticker_dashboard_profile(
@@ -1952,20 +1998,20 @@ def run_us_unusual_call_radar(
                     ticker_profiles[str(prof["ticker"])] = prof
 
     def _scan_one(
-        item: Tuple[float, str, float, float, float, bool],
+        item: Tuple[float, str, float, float, float, bool, bool],
     ) -> Optional[
         Tuple[
             str,
             float,
             float,
             float,
-            bool,
+            Optional[UnusualCallContract],
             Optional[UnusualCallContract],
             Optional[UnusualCallContract],
             Optional[Dict[str, object]],
         ]
     ]:
-        _, ticker, close_t, pct_change, vol_ratio, is_radar_eligible = item
+        _, ticker, close_t, pct_change, vol_ratio, is_bull_active, is_bear_active = item
         if time.monotonic() - radar_start > US_RADAR_TIME_BUDGET_SEC:
             return None
         time.sleep(random.uniform(0.05, 0.14))
@@ -1974,8 +2020,12 @@ def run_us_unusual_call_radar(
             return None
 
         call_chains = [(e, d, c) for e, d, c, _ in full_chains if not c.empty]
-        top_big = _find_top_unusual_call(call_chains, spot_price=close_t) if is_radar_eligible else None
-        top_small_otm = _find_top_small_otm_call(call_chains, spot_price=close_t) if is_radar_eligible else None
+        put_chains = [(e, d, p) for e, d, _, p in full_chains if not p.empty]
+
+        top_big = _find_top_unusual_call(call_chains, spot_price=close_t) if is_bull_active else None
+        top_small_otm_call = _find_top_small_otm_call(call_chains, spot_price=close_t) if is_bull_active else None
+        # Put 輕微價外雷達：涵蓋下跌活躍股及所有掃描到的高異動標的（不含核心 ETF 重複干擾則依股票自然排序）
+        top_small_otm_put = _find_top_small_otm_put(put_chains, spot_price=close_t) if (is_bear_active or is_bull_active) else None
 
         fallback_name, exchange_hint = universe.get(
             ticker, US_CORE_TICKER_NAMES.get(ticker, (ticker, ""))
@@ -1987,7 +2037,7 @@ def run_us_unusual_call_radar(
             if df is not None
             else None
         )
-        return ticker, close_t, pct_change, vol_ratio, is_radar_eligible, top_big, top_small_otm, profile
+        return ticker, close_t, pct_change, vol_ratio, top_big, top_small_otm_call, top_small_otm_put, profile
 
     if scan_queue:
         with ThreadPoolExecutor(max_workers=US_RADAR_MAX_WORKERS) as executor:
@@ -1997,11 +2047,13 @@ def run_us_unusual_call_radar(
                     res = fut.result()
                     scanned_count += 1
                     if res is not None:
-                        ticker, close_t, pct_change, vol_ratio, _, top_big, top_small_otm, profile = res
+                        ticker, close_t, pct_change, vol_ratio, top_big, top_small_c, top_small_p, profile = res
                         if top_big is not None:
                             radar2_raw.append((ticker, close_t, pct_change, vol_ratio, top_big))
-                        if top_small_otm is not None:
-                            radar3_raw.append((ticker, close_t, pct_change, vol_ratio, top_small_otm))
+                        if top_small_c is not None:
+                            radar3_raw.append((ticker, close_t, pct_change, vol_ratio, top_small_c))
+                        if top_small_p is not None:
+                            radar4_put_raw.append((ticker, close_t, pct_change, vol_ratio, top_small_p))
                         if profile is not None:
                             ticker_profiles[str(profile["ticker"])] = profile
                 except Exception as exc:
@@ -2013,17 +2065,20 @@ def run_us_unusual_call_radar(
     radar2_raw.sort(key=lambda item: item[4].est_notional, reverse=True)
     radar2_top_raw = radar2_raw[:US_RADAR_TOP_N]
 
-    # 雷達三：按成交量（Volume 張數）由高至低取 Top 5（同張數則比成交額）
+    # 雷達三（Call OTM）：按成交量（Volume 張數）由高至低取 Top 5
     radar3_raw.sort(key=lambda item: (item[4].volume, item[4].est_notional), reverse=True)
     radar3_top_raw = radar3_raw[:US_RADAR_TOP_N]
 
+    # 雷達四（Put OTM）：按成交量（Volume 張數）由高至低取 Top 5
+    radar4_put_raw.sort(key=lambda item: (item[4].volume, item[4].est_notional), reverse=True)
+    radar4_top_raw = radar4_put_raw[:US_RADAR_TOP_N]
+
     logger.info(
-        "【雷達二／三】深度期權掃描完成：耗時 %.1f 秒｜雷達二檢出 %d 隻（取前 %d）｜雷達三檢出 %d 隻（取前 %d）｜網站收錄 %d 隻。",
+        "【雷達二／三／四】深度期權掃描完成：耗時 %.1f 秒｜雷達二 %d 隻｜小資OTM Call %d 隻｜小資OTM Put %d 隻｜網站收錄 %d 隻。",
         radar_elapsed,
         len(radar2_raw),
-        len(radar2_top_raw),
         len(radar3_raw),
-        len(radar3_top_raw),
+        len(radar4_put_raw),
         len(ticker_profiles),
     )
 
@@ -2060,6 +2115,7 @@ def run_us_unusual_call_radar(
     return (
         _to_radar_items(radar2_top_raw),
         _to_radar_items(radar3_top_raw),
+        _to_radar_items(radar4_top_raw),
         prefiltered_count,
         scanned_count,
         ticker_profiles,
@@ -2070,11 +2126,19 @@ def run_screen(
     market: str,
     batch_size: int = 50,
     delay: float = 1.2,
-) -> Tuple[List[StockCandidate], int, str, List[UnusualCallRadarItem], List[UnusualCallRadarItem], int]:
+) -> Tuple[
+    List[StockCandidate],
+    int,
+    str,
+    List[UnusualCallRadarItem],
+    List[UnusualCallRadarItem],
+    List[UnusualCallRadarItem],
+    int,
+]:
     """
     執行指定市場的選股掃描。
     - HK：五維量價共振 + 港交所 Top 30 高流動性期權白名單輕微價外參考位。
-    - US：三雷達系統 + 自動輸出戰情室網站期權數據檔（docs/data/us_options_data.json & .js）。
+    - US：四雷達系統（五維共振 + 機構大單 + 小資 OTM Call + 小資 OTM Put）+ 自動輸出戰情室網站數據檔。
     """
     universe = get_hk_universe() if market == "HK" else get_us_universe()
     tickers = list(universe.keys())
@@ -2122,13 +2186,13 @@ def run_screen(
 
     # 港股模式：不執行美股期權鏈掃描，直接回傳含白名單輕微價外參考位之結果
     if market == "HK":
-        return matches, len(data_map), latest_date_str, [], [], 0
+        return matches, len(data_map), latest_date_str, [], [], [], 0
 
-    # 美股模式：啟動三雷達（雷達一期權分析 + 雷達二機構大額異動 + 雷達三小資金 OTM 異動榜）
+    # 美股模式：啟動四雷達（五維共振 + 機構大單 + 小資 OTM Call + 小資 OTM Put）
     part1_chains = enrich_us_breakout_options(matches, ref_date=ref_date)
 
     exclude_tickers = {stock.ticker for stock in matches}
-    radar2_items, radar3_items, radar_prefiltered, _, ticker_profiles = run_us_unusual_call_radar(
+    radar2_items, radar3_items, radar4_put_items, radar_prefiltered, _, ticker_profiles = run_us_unusual_call_radar(
         data_map=data_map,
         universe=universe,
         exclude_tickers=exclude_tickers,
@@ -2146,12 +2210,13 @@ def run_screen(
             part1_candidates=matches,
             radar2_items=radar2_items,
             radar3_items=radar3_items,
+            radar4_put_items=radar4_put_items,
             ticker_profiles=ticker_profiles,
         )
     except Exception as exc:
         logger.warning("輸出戰情室網站數據檔時發生非致命錯誤：%s", exc)
 
-    return matches, len(data_map), latest_date_str, radar2_items, radar3_items, radar_prefiltered
+    return matches, len(data_map), latest_date_str, radar2_items, radar3_items, radar4_put_items, radar_prefiltered
 
 
 # ---------------------------------------------------------------------------
@@ -2282,21 +2347,22 @@ def build_us_dual_radar_telegram_messages(
     candidates: List[StockCandidate],
     radar_items: List[UnusualCallRadarItem],
     small_otm_items: List[UnusualCallRadarItem],
+    small_otm_put_items: List[UnusualCallRadarItem],
     scanned_count: int,
     radar_prefiltered: int,
     trade_date: str,
 ) -> List[str]:
-    """將美股三雷達結果格式化為清晰易讀的 Telegram HTML 訊息（自動處理 4096 字元分頁上限）。"""
+    """將美股四雷達（含小資金 Call/Put 輕微價外 OTM）結果格式化為清晰易讀的 Telegram HTML 訊息。"""
     header = (
-        f"<b>🇺🇸 美股三雷達選股快報 (US Triple Radar)</b>\n"
+        f"<b>🇺🇸 美股全維期權雷達快報 (US Quad Radar)</b>\n"
         f"📅 交易日期：<code>{html.escape(trade_date)}</code>\n"
         f"🔍 掃描股數：{scanned_count} 隻｜活躍初篩：{radar_prefiltered} 隻\n"
         f"━━━━━━━━━━━━━━━━━━\n"
     )
     footer = (
-        "<i>📌 雷達一：五維量價共振＋7–60天Call大單與21–45天微價內Call參考\n"
-        "📌 雷達二：機構大額資金異動（7–45天｜Vol/OI≥1.5x｜金額≥$100K）\n"
-        "📌 雷達三：小資金高爆發OTM（14–35天｜現價+2%~8%｜單價≤$3.5｜張數≥500｜Vol/OI≥2x）</i>"
+        "<i>📌 雷達一：五維量價共振＋Call大單與21–45天微價內Call\n"
+        "📌 雷達二：機構大額Call（7–45天｜Vol/OI≥1.5x｜≥$100K）\n"
+        "📌 雷達三/四：小資金輕微價外Call/Put（14–35天｜±2%~8%｜≤$3.5｜張數≥500｜Vol/OI≥2x）</i>"
     )
 
     blocks: List[str] = []
@@ -2356,20 +2422,40 @@ def build_us_dual_radar_telegram_messages(
                 f"   📊 <a href=\"{html.escape(item.tv_url, quote=True)}\">TradingView 圖表</a>\n\n"
             )
 
-    # --- 第三部分：小資金高爆發 OTM 異動榜 (Top 5) ---
+    # --- 第三部分：小資金高爆發 OTM Call 異動榜 (Top 5) ---
     blocks.append(
         "━━━━━━━━━━━━━━━━━━\n"
-        f"<b>【雷達三】🔥 小資金高爆發 OTM 異動榜（Top {len(small_otm_items)}）</b>\n\n"
+        f"<b>【雷達三】🔥 小資金高爆發 OTM Call 異動榜（Top {len(small_otm_items)}）</b>\n\n"
     )
     if not small_otm_items:
-        blocks.append("📭 今日暫無符合小資金輕微價外 OTM 標準之異動合約\n\n")
+        blocks.append("📭 今日暫無符合小資金輕微價外 OTM Call 標準之異動合約\n\n")
     else:
         for idx, item in enumerate(small_otm_items, start=1):
             c = item.contract
             pct_str = f"{item.pct_change:+.2f}%"
             blocks.append(
                 f"{idx}. <b>{html.escape(item.display_code)}</b> {html.escape(item.name)}（正股 <b>{pct_str}</b>）\n"
-                f"   🎯 輕微價外合約：<b>{html.escape(c.expiry)} {_format_strike(c.strike)}C</b>（單價 <b>${c.last_price:.2f}</b>）\n"
+                f"   🎯 輕微價外 Call：<b>{html.escape(c.expiry)} {_format_strike(c.strike)}C</b>（單價 <b>${c.last_price:.2f}</b>）\n"
+                f"   📦 成交張數：<b>{c.volume:,} 張</b> ｜ "
+                f"🔥 Vol/OI：<b>{c.vol_oi_ratio:.2f} 倍</b> ｜ "
+                f"💵 <b>{_format_usd(c.est_notional)}</b>\n"
+                f"   📊 <a href=\"{html.escape(item.tv_url, quote=True)}\">TradingView 圖表</a>\n\n"
+            )
+
+    # --- 第四部分：小資金高爆發 OTM Put 異動榜 (Top 5) ---
+    blocks.append(
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"<b>【雷達四】🐻 小資金高爆發 OTM Put 異動榜（Top {len(small_otm_put_items)}）</b>\n\n"
+    )
+    if not small_otm_put_items:
+        blocks.append("📭 今日暫無符合小資金輕微價外 OTM Put 標準之異動合約\n\n")
+    else:
+        for idx, item in enumerate(small_otm_put_items, start=1):
+            c = item.contract
+            pct_str = f"{item.pct_change:+.2f}%"
+            blocks.append(
+                f"{idx}. <b>{html.escape(item.display_code)}</b> {html.escape(item.name)}（正股 <b>{pct_str}</b>）\n"
+                f"   🎯 輕微價外 Put：<b>{html.escape(c.expiry)} {_format_strike(c.strike)}P</b>（單價 <b>${c.last_price:.2f}</b>）\n"
                 f"   📦 成交張數：<b>{c.volume:,} 張</b> ｜ "
                 f"🔥 Vol/OI：<b>{c.vol_oi_ratio:.2f} 倍</b> ｜ "
                 f"💵 <b>{_format_usd(c.est_notional)}</b>\n"
@@ -2381,7 +2467,7 @@ def build_us_dual_radar_telegram_messages(
     for block in blocks:
         if len(current) + len(block) + len(footer) > 3900:
             messages.append(current.rstrip())
-            current = "<b>🇺🇸 美股三雷達選股快報（續）</b>\n━━━━━━━━━━━━━━━━━━\n"
+            current = "<b>🇺🇸 美股全維期權雷達快報（續）</b>\n━━━━━━━━━━━━━━━━━━\n"
         current += block
 
     current = current.rstrip() + "\n\n" + footer
@@ -2393,15 +2479,16 @@ def format_us_dual_radar_plain_report(
     candidates: List[StockCandidate],
     radar_items: List[UnusualCallRadarItem],
     small_otm_items: List[UnusualCallRadarItem],
+    small_otm_put_items: List[UnusualCallRadarItem],
     scanned_count: int,
     radar_prefiltered: int,
     trade_date: str,
 ) -> str:
-    """產生美股三雷達終端機純文字報告。"""
+    """產生美股四雷達終端機純文字報告。"""
     lines = [
         "=" * 74,
-        "美股三雷達選股快報 | US Triple Radar",
-        f"交易日期：{trade_date} | 掃描有效股數：{scanned_count} 隻 | 活躍初篩：{radar_prefiltered} 隻",
+        "美股全維期權雷達快報 | US Quad Radar (Call + Put)",
+        f"交易日期：{trade_date} | 掃描有效股數：{scanned_count} 隻 | 多空活躍初篩：{radar_prefiltered} 隻",
         "=" * 74,
         f"【雷達一】五維量價共振突破名單（命中 {len(candidates)} 隻）",
         "-" * 74,
@@ -2459,19 +2546,39 @@ def format_us_dual_radar_plain_report(
     lines.extend(
         [
             "-" * 74,
-            f"【雷達三】小資金高爆發 OTM 異動榜（Top {len(small_otm_items)}）",
+            f"【雷達三】小資金高爆發 OTM Call 異動榜（Top {len(small_otm_items)}）",
             "-" * 74,
         ]
     )
 
     if not small_otm_items:
-        lines.append("今日暫無符合小資金輕微價外 OTM 標準（單價 <= $3.50、張數 >= 500、Vol/OI >= 2.0）之合約。")
+        lines.append("今日暫無符合小資金輕微價外 OTM Call 標準（單價 <= $3.50、張數 >= 500、Vol/OI >= 2.0）之合約。")
     else:
         for idx, item in enumerate(small_otm_items, start=1):
             c = item.contract
             lines.append(
                 f"{idx:>2}. {item.display_code:<8} {item.name}（正股 {item.pct_change:+.2f}%）\n"
-                f"    輕微價外合約：{c.expiry} {_format_strike(c.strike)}C | 合約單價：${c.last_price:.2f} | "
+                f"    輕微價外 Call：{c.expiry} {_format_strike(c.strike)}C | 合約單價：${c.last_price:.2f} | "
+                f"成交張數：{c.volume:,} 張 | Vol/OI：{c.vol_oi_ratio:.2f} 倍 | 估算成交額：{_format_usd(c.est_notional)}\n"
+                f"    TradingView：{item.tv_url}"
+            )
+
+    lines.extend(
+        [
+            "-" * 74,
+            f"【雷達四】小資金高爆發 OTM Put 異動榜（Top {len(small_otm_put_items)}）",
+            "-" * 74,
+        ]
+    )
+
+    if not small_otm_put_items:
+        lines.append("今日暫無符合小資金輕微價外 OTM Put 標準（現價下方 2–8%、單價 <= $3.50、張數 >= 500、Vol/OI >= 2.0）之合約。")
+    else:
+        for idx, item in enumerate(small_otm_put_items, start=1):
+            c = item.contract
+            lines.append(
+                f"{idx:>2}. {item.display_code:<8} {item.name}（正股 {item.pct_change:+.2f}%）\n"
+                f"    輕微價外 Put：{c.expiry} {_format_strike(c.strike)}P | 合約單價：${c.last_price:.2f} | "
                 f"成交張數：{c.volume:,} 張 | Vol/OI：{c.vol_oi_ratio:.2f} 倍 | 估算成交額：{_format_usd(c.est_notional)}\n"
                 f"    TradingView：{item.tv_url}"
             )
@@ -2558,7 +2665,7 @@ def main() -> int:
     start_time = time.monotonic()
     logger.info("啟動五維量價共振選股機械人（目標市場：%s）", args.market)
 
-    candidates, scanned_count, trade_date, radar_items, small_otm_items, radar_prefiltered = run_screen(
+    candidates, scanned_count, trade_date, radar_items, small_otm_items, small_otm_put_items, radar_prefiltered = run_screen(
         market=args.market,
         batch_size=args.batch_size,
         delay=args.delay,
@@ -2571,6 +2678,7 @@ def main() -> int:
             candidates=candidates,
             radar_items=radar_items,
             small_otm_items=small_otm_items,
+            small_otm_put_items=small_otm_put_items,
             scanned_count=scanned_count,
             radar_prefiltered=radar_prefiltered,
             trade_date=trade_date,
@@ -2597,6 +2705,7 @@ def main() -> int:
             candidates=candidates,
             radar_items=radar_items,
             small_otm_items=small_otm_items,
+            small_otm_put_items=small_otm_put_items,
             scanned_count=scanned_count,
             radar_prefiltered=radar_prefiltered,
             trade_date=trade_date,
