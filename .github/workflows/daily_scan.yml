@@ -1,12 +1,17 @@
 name: Daily Stock Resonance Screener
 
 on:
-  # 由外部 cron-job.org 準點觸發（港股 16:23 HKT / 美股 05:37 HKT），並支援手機網站與網頁手動一鍵執行
-  # 已移除 GitHub 原生 schedule 以避免免費版排程遲到十多小時造成重複與非收市時間誤報
+  schedule:
+    # 排程一（港股收市後）：UTC 週一至週五 08:23 ＝ 香港時間 週一至週五 16:23（避開整十尖峰降低丟包）
+    - cron: "23 8 * * 1-5"
+    # 排程二（美股收市後）：UTC 週一至週五 22:15 ＝ 香港時間 週二至週六 06:15（冬夏令皆確保美股收市及期權 OI 結算完成）
+    - cron: "15 22 * * 1-5"
+
+  # 允許在 GitHub 網頁隨時手動點擊一鍵測試執行
   workflow_dispatch:
     inputs:
       market:
-        description: "選擇要掃描的市場 (HK / US / BOTH)"
+        description: "選擇要手動掃描的市場 (HK / US / BOTH)"
         required: true
         default: "US"
         type: choice
@@ -14,11 +19,20 @@ on:
           - US
           - HK
           - BOTH
+      force_notify:
+        description: "即使為休市重複交易日，仍強制推送 Telegram 測試通知"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-stock-screener
+  cancel-in-progress: false
 
 jobs:
   screen:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: write
 
@@ -38,28 +52,44 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run HK Market Screener
-        if: inputs.market == 'HK' || inputs.market == 'BOTH'
+        if: >
+          (github.event_name == 'schedule' && github.event.schedule == '23 8 * * 1-5') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.market == 'HK' || inputs.market == 'BOTH'))
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python screener.py --market HK
+        run: |
+          EXTRA_FLAG=""
+          if [ "${{ inputs.force_notify }}" = "true" ]; then
+            EXTRA_FLAG="--force-notify"
+          fi
+          python screener.py --market HK $EXTRA_FLAG
 
       - name: Run US Market Screener
-        if: inputs.market == 'US' || inputs.market == 'BOTH'
+        if: >
+          (github.event_name == 'schedule' && github.event.schedule == '15 22 * * 1-5') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.market == 'US' || inputs.market == 'BOTH'))
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python screener.py --market US
-
-      - name: Publish Updated Options Dashboard Data
-        if: inputs.market == 'US' || inputs.market == 'BOTH'
         run: |
-          if [ -f docs/data/us_options_data.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add docs/data/us_options_data.json docs/data/us_options_data.js
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(data): update US options war-room snapshot [skip ci]"
-              git push
+          EXTRA_FLAG=""
+          if [ "${{ inputs.force_notify }}" = "true" ]; then
+            EXTRA_FLAG="--force-notify"
+          fi
+          python screener.py --market US $EXTRA_FLAG
+
+      - name: Publish Updated War Room Data (US + HK)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in docs/data/us_options_data.json docs/data/us_options_data.js docs/data/hk_breakouts_data.json docs/data/hk_breakouts_data.js; do
+            if [ -f "$f" ]; then
+              git add "$f"
             fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(data): update HK/US quant war-room snapshot [skip ci]"
+            git pull --rebase origin main || true
+            git push
           fi
