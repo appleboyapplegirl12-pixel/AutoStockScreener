@@ -1,5 +1,5 @@
 /**
- * Options War Room — 美股期權異動分析與 Black-Scholes 損益模擬器
+ * Quant War Room v2 — 港美股五維共振 ＋ 美股期權防雷、垂直價差與回測戰情室
  * 純前端零框架，支援 GitHub Pages 免費託管與本機 file:// 雙擊開啟。
  */
 
@@ -10,33 +10,25 @@
   // State
   // -------------------------------------------------------------------------
   let DATA = null;
+  let HK_DATA = null;
   let currentTicker = null;
   let unusualSide = "CALL";
   let smallOtmSide = "CALL";
   let currentBoard = "radar2";
+  let currentHistMarket = "ALL";
   let simStrategy = "LONG_CALL";
 
   const HOT_PRIORITY = ["NVDA", "TSLA", "AAPL", "META", "AMD", "MU", "AVGO", "PLTR", "SPY", "QQQ", "GS", "MSFT"];
-  const STORAGE_TOKEN_KEY = "owr_gh_pat_v1";
-  const STORAGE_REPO_KEY = "owr_gh_repo_v1";
-  const DEFAULT_REPO = "appleboyapplegirl12-pixel/AutoStockScreener";
-  const WORKFLOW_FILE = "daily_scan.yml";
-
-  let uiInitialized = false;
-  let refreshBound = false;
-  let refreshInFlight = false;
-  let refreshTimerInterval = null;
-  let refreshPollTimeout = null;
 
   // -------------------------------------------------------------------------
   // Formatting Helpers
   // -------------------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
 
-  function fmtStrike(v) {
+  function fmtStrike(v, prefix = "$") {
     const n = Number(v);
     if (!Number.isFinite(n)) return "--";
-    return Math.abs(n - Math.round(n)) < 1e-6 ? `$${Math.round(n)}` : `$${Number(n.toFixed(2))}`;
+    return Math.abs(n - Math.round(n)) < 1e-6 ? `${prefix}${Math.round(n)}` : `${prefix}${Number(n.toFixed(2))}`;
   }
 
   function fmtMoney(v, decimals = 0) {
@@ -63,10 +55,10 @@
     })}`;
   }
 
-  function fmtPct(v) {
+  function fmtPct(v, decimals = 2) {
     const n = Number(v);
     if (!Number.isFinite(n)) return "--";
-    return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+    return `${n >= 0 ? "+" : ""}${n.toFixed(decimals)}%`;
   }
 
   function esc(str) {
@@ -77,8 +69,12 @@
       .replace(/"/g, "&quot;");
   }
 
+  function isSpreadStrategy(strat) {
+    return strat === "BULL_CALL_SPREAD" || strat === "BEAR_PUT_SPREAD";
+  }
+
   // -------------------------------------------------------------------------
-  // Black-Scholes Pricing & Greeks (Pure JS)
+  // Black-Scholes Pricing, Greeks, Expected Move & PoP (Pure JS)
   // -------------------------------------------------------------------------
   function normCdf(x) {
     const a1 = 0.254829592;
@@ -125,44 +121,127 @@
       thetaAnnual = -(S * pdfD1 * sigma) / (2 * sqrtT) + r * K * Math.exp(-r * T) * normCdf(-d2);
     }
     const gamma = pdfD1 / (S * sigma * sqrtT);
-    const vega = (S * pdfD1 * sqrtT) / 100.0; // per 1% IV move
-    const theta = thetaAnnual / 365.0; // per calendar day
+    const vega = (S * pdfD1 * sqrtT) / 100.0;
+    const theta = thetaAnnual / 365.0;
     return { price, delta, gamma, theta, vega };
   }
 
+  /** Risk-neutral probability that S_T > targetPrice under Black-Scholes log-normal model. */
+  function probAbove(S, targetPrice, T, r, sigma) {
+    if (targetPrice <= 0) return 1.0;
+    if (T <= 1e-6 || sigma <= 1e-6 || S <= 0) return S > targetPrice ? 1.0 : 0.0;
+    const d2 = (Math.log(S / targetPrice) + (r - 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
+    return normCdf(d2);
+  }
+
+  function calcExpectedMove(spot, sigma, T) {
+    const move = spot * sigma * Math.sqrt(Math.max(0, T));
+    return {
+      move,
+      low: Math.max(0.01, spot - move),
+      high: spot + move,
+      pct: spot > 0 ? (move / spot) * 100 : 0,
+    };
+  }
+
+  function calcStrategyPnL(S, p, T_rem) {
+    const mult = 100 * p.qty;
+    if (p.strategy === "BULL_CALL_SPREAD") {
+      const longLeg = bsPriceAndGreeks(true, S, p.strike, T_rem, p.r, p.sigma).price;
+      const shortLeg = bsPriceAndGreeks(true, S, p.strike2, T_rem, p.r, p.sigma).price;
+      const netDebit = p.prem - p.prem2;
+      return ((longLeg - shortLeg) - netDebit) * mult;
+    }
+    if (p.strategy === "BEAR_PUT_SPREAD") {
+      const longLeg = bsPriceAndGreeks(false, S, p.strike, T_rem, p.r, p.sigma).price;
+      const shortLeg = bsPriceAndGreeks(false, S, p.strike2, T_rem, p.r, p.sigma).price;
+      const netDebit = p.prem - p.prem2;
+      return ((longLeg - shortLeg) - netDebit) * mult;
+    }
+    const isCall = p.strategy.includes("CALL");
+    const isLong = p.strategy.startsWith("LONG");
+    const val = bsPriceAndGreeks(isCall, S, p.strike, T_rem, p.r, p.sigma).price;
+    return isLong ? (val - p.prem) * mult : (p.prem - val) * mult;
+  }
+
+  function calcStrategyGreeks(p, T_now) {
+    if (p.strategy === "BULL_CALL_SPREAD") {
+      const g1 = bsPriceAndGreeks(true, p.spot, p.strike, T_now, p.r, p.sigma);
+      const g2 = bsPriceAndGreeks(true, p.spot, p.strike2, T_now, p.r, p.sigma);
+      return {
+        delta: (g1.delta - g2.delta) * p.qty,
+        gamma: (g1.gamma - g2.gamma) * p.qty,
+        theta: (g1.theta - g2.theta) * p.qty,
+        vega: (g1.vega - g2.vega) * p.qty,
+      };
+    }
+    if (p.strategy === "BEAR_PUT_SPREAD") {
+      const g1 = bsPriceAndGreeks(false, p.spot, p.strike, T_now, p.r, p.sigma);
+      const g2 = bsPriceAndGreeks(false, p.spot, p.strike2, T_now, p.r, p.sigma);
+      return {
+        delta: (g1.delta - g2.delta) * p.qty,
+        gamma: (g1.gamma - g2.gamma) * p.qty,
+        theta: (g1.theta - g2.theta) * p.qty,
+        vega: (g1.vega - g2.vega) * p.qty,
+      };
+    }
+    const isCall = p.strategy.includes("CALL");
+    const sign = p.strategy.startsWith("LONG") ? 1 : -1;
+    const g = bsPriceAndGreeks(isCall, p.spot, p.strike, T_now, p.r, p.sigma);
+    return {
+      delta: g.delta * sign * p.qty,
+      gamma: g.gamma * sign * p.qty,
+      theta: g.theta * sign * p.qty,
+      vega: g.vega * sign * p.qty,
+    };
+  }
+
+  // Expose pure pricing helpers for local unit tests
+  window.__WAR_ROOM_TEST__ = {
+    bsPriceAndGreeks,
+    probAbove,
+    calcExpectedMove,
+    calcStrategyPnL,
+    calcStrategyGreeks,
+  };
+
   // -------------------------------------------------------------------------
-  // Data Loading (Dual Mode: JS Global + HTTP JSON Fresh Fetch)
+  // Data Loading (US + HK Dual Mode)
   // -------------------------------------------------------------------------
   async function loadDashboardData() {
-    // 立即綁定分頁與雲端刷新按鈕，確保未等完數據載入前點擊都會即時彈出視窗
-    if (!refreshBound) {
-      setupCloudRefresh();
-      refreshBound = true;
-    }
+    if (window.__OPTIONS_DASHBOARD_DATA__) DATA = window.__OPTIONS_DASHBOARD_DATA__;
+    if (window.__HK_BREAKOUTS_DATA__) HK_DATA = window.__HK_BREAKOUTS_DATA__;
 
-    if (window.__OPTIONS_DASHBOARD_DATA__) {
-      DATA = window.__OPTIONS_DASHBOARD_DATA__;
-    }
-    if (window.location.protocol.startsWith("http")) {
-      try {
-        const resp = await fetch(`data/us_options_data.json?ts=${Date.now()}`, { cache: "no-store" });
-        if (resp.ok) {
-          DATA = await resp.json();
-        }
-      } catch (err) {
-        console.warn("Falling back to embedded JS snapshot:", err);
-      }
+    if (window.location && window.location.protocol && window.location.protocol.startsWith("http")) {
+      const ts = Date.now();
+      const [usRes, hkRes] = await Promise.allSettled([
+        fetch(`data/us_options_data.json?ts=${ts}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+        fetch(`data/hk_breakouts_data.json?ts=${ts}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+      ]);
+      if (usRes.status === "fulfilled" && usRes.value) DATA = usRes.value;
+      if (hkRes.status === "fulfilled" && hkRes.value) HK_DATA = hkRes.value;
     }
 
     if (!DATA || !DATA.tickers) {
       DATA = {
         meta: { tradeDate: "尚未生成數據", scannedCount: 0, activePrefilteredCount: 0, analyzedTickerCount: 0 },
+        marketRegime: null,
+        backtest: null,
+        signalHistory: [],
         radar1: [],
         radar2: [],
         radar3: [],
-        smallOtmPutRadar: [],
         putRadar: [],
         tickers: {},
+      };
+    }
+    if (!HK_DATA) {
+      HK_DATA = {
+        meta: { tradeDate: "--", scannedCount: 0, hitCount: 0 },
+        marketRegime: null,
+        backtest: null,
+        candidates: [],
+        signalHistory: [],
       };
     }
 
@@ -174,38 +253,36 @@
   // -------------------------------------------------------------------------
   function initUI() {
     const meta = DATA.meta || {};
-    $("metaDate").textContent = `美股交易日 ${meta.tradeDate || "--"}`;
+    $("metaDate").textContent = `美股 ${meta.tradeDate || "--"}`;
     $("metaCount").textContent = `深度期權庫 ${meta.analyzedTickerCount || Object.keys(DATA.tickers).length} 隻`;
 
-    // KPI counts
+    const reg = DATA.marketRegime;
+    const regEl = $("metaRegime");
+    if (regEl) {
+      regEl.textContent = reg
+        ? `${reg.labelZh} (${reg.benchmark} ${reg.close ?? ""})`
+        : "🧭 等待下次掃描更新大市燈號";
+    }
+
     $("kpiR1").textContent = (DATA.radar1 || []).length;
     $("kpiR2").textContent = (DATA.radar2 || []).length;
     $("kpiR3").textContent = (DATA.radar3 || []).length;
-    if ($("kpiR4Put")) $("kpiR4Put").textContent = (DATA.smallOtmPutRadar || []).length;
     $("kpiPut").textContent = (DATA.putRadar || []).length;
 
-    if (!uiInitialized) {
-      setupTabs();
-      setupSearch();
-      setupSideSwitches();
-      setupRadarFilters();
-      setupSimulator();
-      if (!refreshBound) {
-        setupCloudRefresh();
-        refreshBound = true;
-      }
-      uiInitialized = true;
-    }
-
+    setupTabs();
+    setupSearch();
     setupHotChips();
+    setupSideSwitches();
+    setupRadarFilters();
+    setupHistoryFilters();
+    setupSimulator();
 
-    // Keep current ticker if still present, otherwise pick best default
-    const targetTicker = (currentTicker && DATA.tickers[currentTicker]) ? currentTicker : pickDefaultTicker();
-    if (targetTicker) {
-      selectTicker(targetTicker);
-    }
+    const initialTicker = pickDefaultTicker();
+    if (initialTicker) selectTicker(initialTicker);
 
     renderRadarBoard(currentBoard);
+    renderHkTab();
+    renderPerformanceTab();
     updateSimulator();
   }
 
@@ -226,15 +303,65 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabName}`);
     });
-    if (tabName === "simulator") {
-      updateSimulator();
-    }
+    if (tabName === "simulator") updateSimulator();
   }
 
   function setupTabs() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Contract Risk Tags & Spread Helper
+  // -------------------------------------------------------------------------
+  function renderContractRiskBadges(c) {
+    const badges = [];
+    if (c.crossesEarnings) {
+      badges.push(`<span class="tag tag-danger">⚠️ 跨財報 IV Crush</span>`);
+    }
+    if (c.spreadPct != null) {
+      const sp = Number(c.spreadPct);
+      const cls = sp <= 8 ? "tag-bull" : sp <= 15 ? "tag-muted" : "tag-warn";
+      badges.push(`<span class="tag ${cls}">價差 ${sp.toFixed(1)}%</span>`);
+    }
+    if (c.sideBias === "BUY_LEAN") {
+      badges.push(`<span class="tag tag-bull">偏主動買盤</span>`);
+    } else if (c.sideBias === "SELL_LEAN") {
+      badges.push(`<span class="tag tag-warn">慎防賣方收租</span>`);
+    }
+    if (c.ivHvRatio != null) {
+      const r = Number(c.ivHvRatio);
+      const cls = r < 1.1 ? "tag-bull" : r <= 1.4 ? "tag-muted" : "tag-warn";
+      badges.push(`<span class="tag ${cls}">IV/HV ${r.toFixed(2)}x</span>`);
+    }
+    return badges.length ? `<div class="contract-tags">${badges.join("")}</div>` : "";
+  }
+
+  function buildSmartSpreadConfig(prof, c, isCall) {
+    const spot = Number(prof.close || 100);
+    const k1 = Number(c.strike);
+    const p1 = Number(c.lastPrice ?? c.last_price ?? 2.5);
+    const dte = Math.max(1, Math.round(Number(c.dte || 28)));
+    const iv = Number(c.ivPct ?? c.iv_pct ?? 45);
+    const width = Math.max(1, Math.round((spot * 0.06) / 0.5) * 0.5);
+    const k2 = isCall ? k1 + width : Math.max(0.5, k1 - width);
+    const T = dte / 365.0;
+    const estP2 = Math.max(
+      0.05,
+      Math.min(p1 * 0.72, bsPriceAndGreeks(isCall, spot, k2, T, 0.042, iv / 100.0).price)
+    );
+    return {
+      label: `${prof.ticker} ${isCall ? "牛市價差" : "熊市價差"} ${c.expiry} ${fmtStrike(k1)}/${fmtStrike(k2)}`,
+      strategy: isCall ? "BULL_CALL_SPREAD" : "BEAR_PUT_SPREAD",
+      spot,
+      strike: k1,
+      premium: p1,
+      strike2: k2,
+      premium2: Number(estP2.toFixed(2)),
+      dte,
+      iv,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -341,9 +468,7 @@
       btn.addEventListener("click", () => {
         unusualSide = btn.dataset.side;
         $("unusualSideSwitch").querySelectorAll(".mini-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        if (currentTicker && DATA.tickers[currentTicker]) {
-          renderUnusualBlocks(DATA.tickers[currentTicker]);
-        }
+        if (currentTicker && DATA.tickers[currentTicker]) renderUnusualBlocks(DATA.tickers[currentTicker]);
       });
     });
 
@@ -351,9 +476,7 @@
       btn.addEventListener("click", () => {
         smallOtmSide = btn.dataset.side;
         $("smallOtmSideSwitch").querySelectorAll(".mini-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        if (currentTicker && DATA.tickers[currentTicker]) {
-          renderSmallOtmPicks(DATA.tickers[currentTicker]);
-        }
+        if (currentTicker && DATA.tickers[currentTicker]) renderSmallOtmPicks(DATA.tickers[currentTicker]);
       });
     });
   }
@@ -383,7 +506,6 @@
     $("tickerNotFoundBanner").classList.add("hidden");
     $("tickerProfileArea").classList.remove("hidden");
 
-    // Hero info
     $("profTicker").textContent = prof.ticker;
     $("profName").textContent = prof.name;
     $("profPrice").textContent = `$${Number(prof.close).toFixed(2)}`;
@@ -393,6 +515,16 @@
     pctEl.className = `pct-pill mono ${prof.pctChange >= 0 ? "tag-bull" : "tag-bear"}`;
 
     $("profVolRatio").textContent = `${Number(prof.volRatio).toFixed(2)}x`;
+    const rsEl = $("profRs63");
+    if (rsEl) {
+      if (prof.rs63dPct != null) {
+        rsEl.textContent = fmtPct(prof.rs63dPct, 1);
+        rsEl.className = `mono ${prof.rs63dPct >= 0 ? "text-bull" : "text-bear"}`;
+      } else {
+        rsEl.textContent = "--";
+        rsEl.className = "mono muted";
+      }
+    }
     $("profTvBtn").href = prof.tvUrl || `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(prof.ticker)}`;
 
     const trendBadge = $("profTrendBadge");
@@ -401,6 +533,13 @@
       prof.trend === "長線多頭" ? "tag tag-bull" : prof.trend === "長線空頭" ? "tag tag-bear" : "tag tag-muted";
 
     $("profFiveDimBadge").classList.toggle("hidden", !prof.isFiveDim);
+    const extBadge = $("profExtBadge");
+    if (extBadge) {
+      extBadge.classList.toggle("hidden", !prof.isOverextended);
+      if (prof.isOverextended) {
+        extBadge.textContent = `⚠️ 距EMA50 +${Number(prof.ema50ExtPct || 0).toFixed(1)}%`;
+      }
+    }
 
     // Sentiment bar
     const callPct = Number(prof.callFlowPct ?? 50);
@@ -417,6 +556,46 @@
     sentBadge.textContent = prof.sentiment === "偏多" ? "機構資金偏多" : prof.sentiment === "偏空" ? "避險／看跌佔優" : "多空拉鋸中性";
     sentBadge.className =
       prof.sentiment === "偏多" ? "tag tag-bull" : prof.sentiment === "偏空" ? "tag tag-bear" : "tag tag-muted";
+
+    // Quant Structure & Risk Strip
+    $("profIvHv").textContent =
+      prof.ivHvRatio != null
+        ? `${prof.ivVerdictZh || ""} (${Number(prof.ivHvRatio).toFixed(2)}x｜HV ${prof.hv20Pct}%)`
+        : prof.hv20Pct != null
+          ? `HV20 ${prof.hv20Pct}%`
+          : "--";
+    $("profCallWall").textContent =
+      prof.callWall != null ? `${fmtStrike(prof.callWall)} (${Number(prof.callWallOi || 0).toLocaleString()} OI)` : "--";
+    $("profPutWall").textContent =
+      prof.putWall != null ? `${fmtStrike(prof.putWall)} (${Number(prof.putWallOi || 0).toLocaleString()} OI)` : "--";
+    $("profMaxPain").textContent = prof.maxPain != null ? fmtStrike(prof.maxPain) : "--";
+    $("profStopLoss").textContent =
+      prof.stopLoss != null ? `$${Number(prof.stopLoss).toFixed(2)} (ATR ${prof.atrPct ?? "--"}%)` : "--";
+
+    const earnEl = $("profEarnings");
+    if (prof.earningsDate) {
+      const d = prof.daysToEarnings;
+      earnEl.textContent = `${prof.earningsDate} (${d != null ? `${d}天` : ""})`;
+      earnEl.className = d != null && d <= 21 ? "text-bear" : "text-gold";
+    } else {
+      earnEl.textContent = "近期無公告";
+      earnEl.className = "muted";
+    }
+
+    const hintEl = $("profStrategyHint");
+    if (hintEl) {
+      const hints = [];
+      if (prof.strategyHint) hints.push(`💡 波幅策略建議：${prof.strategyHint}`);
+      if (prof.daysToEarnings != null && prof.daysToEarnings <= 21) {
+        hints.push(`⚠️ 距離下次財報僅 ${prof.daysToEarnings} 天（${prof.earningsDate}），買方合約須防業績後 IV Crush。`);
+      }
+      if (hints.length) {
+        hintEl.textContent = hints.join(" ｜ ");
+        hintEl.className = `strategy-hint ${prof.ivVerdict === "EXPENSIVE" || (prof.daysToEarnings != null && prof.daysToEarnings <= 21) ? "warn" : ""}`;
+      } else {
+        hintEl.className = "strategy-hint hidden";
+      }
+    }
 
     // Score Ring
     const score = Number(prof.burstScore || 50);
@@ -436,7 +615,7 @@
     const list = unusualSide === "CALL" ? prof.unusualCalls || [] : prof.unusualPuts || [];
     const wrap = $("unusualBlocksList");
     if (!list.length) {
-      wrap.innerHTML = `<div class="empty-state">暫無符合機構大單標準（Vol/OI ≥ 1.5x 且成交額 ≥ $100K）之 ${unusualSide} 異動合約</div>`;
+      wrap.innerHTML = `<div class="empty-state">暫無符合機構大單標準（OI ≥ 10、Vol/OI ≥ 1.5x 且成交額 ≥ $100K）之 ${unusualSide} 異動合約</div>`;
       return;
     }
 
@@ -450,14 +629,16 @@
               <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
               <span class="tag ${sideTag}">Vol/OI ${Number(c.volOiRatio).toFixed(2)}x</span>
             </div>
+            ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
               <div class="cm-kv">估算金額<strong>${fmtMoney(c.estNotional)}</strong></div>
-              <div class="cm-kv">合約單價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
-              <div class="cm-kv">成交張數<strong>${Number(c.volume).toLocaleString("en-US")}</strong></div>
+              <div class="cm-kv">中價報價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
+              <div class="cm-kv">量 / OI<strong>${Number(c.volume).toLocaleString()} / ${Number(c.openInterest).toLocaleString()}</strong></div>
               <div class="cm-kv">剩餘天數<strong>${c.dte} DTE</strong></div>
             </div>
             <div class="contract-actions">
-              <button class="btn btn-sm btn-sim" data-sim-idx="${idx}">🧮 帶入損益模擬</button>
+              <button class="btn btn-sm btn-outline" data-spread-idx="${idx}">📐 價差模擬</button>
+              <button class="btn btn-sm btn-sim" data-sim-idx="${idx}">🧮 單腿模擬</button>
             </div>
           </div>
         `;
@@ -476,6 +657,13 @@
           dte: c.dte,
           iv: c.ivPct || 45,
         });
+      });
+    });
+
+    wrap.querySelectorAll("[data-spread-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = list[Number(btn.dataset.spreadIdx)];
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
       });
     });
   }
@@ -501,14 +689,16 @@
               <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
               <span class="tag ${isCall ? "tag-bull" : "tag-bear"}">${isCall ? "波段微價內 Call" : "波段微價內 Put"}</span>
             </div>
+            ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
-              <div class="cm-kv">最新報價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
+              <div class="cm-kv">中價報價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
               <div class="cm-kv">單張成本<strong>${fmtMoney(c.lastPrice * 100)}</strong></div>
               <div class="cm-kv">引伸波幅 IV<strong>${c.ivPct != null ? c.ivPct.toFixed(1) + "%" : "N/A"}</strong></div>
               <div class="cm-kv">打和價位<strong>$${Number(c.breakeven).toFixed(2)}</strong></div>
             </div>
             <div class="contract-actions">
-              <button class="btn btn-sm btn-sim" data-swing-idx="${idx}">🧮 帶入損益模擬</button>
+              <button class="btn btn-sm btn-outline" data-swing-spread="${idx}">📐 價差模擬</button>
+              <button class="btn btn-sm btn-sim" data-swing-idx="${idx}">🧮 單腿模擬</button>
             </div>
           </div>
         `;
@@ -527,6 +717,13 @@
           dte: c.dte,
           iv: c.ivPct || 40,
         });
+      });
+    });
+
+    wrap.querySelectorAll("[data-swing-spread]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = items[Number(btn.dataset.swingSpread)];
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
       });
     });
   }
@@ -551,14 +748,16 @@
               <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
               ${badge}
             </div>
+            ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
-              <div class="cm-kv">單價 / 張<strong>$${Number(c.lastPrice).toFixed(2)} (${fmtMoney(c.contractCost)})</strong></div>
+              <div class="cm-kv">中價 / 張<strong>$${Number(c.lastPrice).toFixed(2)} (${fmtMoney(c.contractCost)})</strong></div>
               <div class="cm-kv">成交張數<strong>${Number(c.volume).toLocaleString("en-US")} 張</strong></div>
               <div class="cm-kv">Vol/OI<strong>${Number(c.volOiRatio).toFixed(2)}x</strong></div>
               <div class="cm-kv">估算成交額<strong>${fmtMoney(c.estNotional)}</strong></div>
             </div>
             <div class="contract-actions">
-              <button class="btn btn-sm btn-sim" data-otm-idx="${idx}">🧮 帶入損益模擬</button>
+              <button class="btn btn-sm btn-outline" data-otm-spread="${idx}">📐 價差模擬</button>
+              <button class="btn btn-sm btn-sim" data-otm-idx="${idx}">🧮 單腿模擬</button>
             </div>
           </div>
         `;
@@ -577,6 +776,13 @@
           dte: c.dte,
           iv: c.ivPct || 50,
         });
+      });
+    });
+
+    wrap.querySelectorAll("[data-otm-spread]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = list[Number(btn.dataset.otmSpread)];
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
       });
     });
   }
@@ -613,13 +819,13 @@
           const topCall = (t.unusualCalls && t.unusualCalls[0]) || null;
           const summary = topCall
             ? `⚡ Call 大單：<strong>${esc(topCall.expiry)} ${fmtStrike(topCall.strike)}C</strong>｜Vol/OI ${topCall.volOiRatio}x｜${fmtMoney(topCall.estNotional)}`
-            : `📊 資金流：Call ${t.callFlowPct}%（${esc(t.sentiment)}）｜總 Call 量 ${Number(t.totalCallVol).toLocaleString("en-US")}`;
+            : `📊 資金流：Call ${t.callFlowPct}%（${esc(t.sentiment)}）｜IV/HV ${t.ivHvRatio ?? "--"}x`;
           return `
             <div class="radar-card">
               <div class="rc-top">
                 <div>
                   <div><span class="rc-rank">${i + 1}</span><span class="rc-sym mono">${esc(t.ticker)}</span> <span class="mono ${pctCls}">${fmtPct(t.pctChange)}</span></div>
-                  <div class="rc-name">${esc(t.name)} · $${Number(t.close).toFixed(2)} · 量比 ${Number(t.volRatio).toFixed(2)}x</div>
+                  <div class="rc-name">${esc(t.name)} · $${Number(t.close).toFixed(2)} · 量比 ${Number(t.volRatio).toFixed(2)}x${t.rs63dPct != null ? ` · RS ${fmtPct(t.rs63dPct, 1)}` : ""}</div>
                 </div>
                 <span class="rc-score mono">${t.burstScore} 分</span>
               </div>
@@ -640,10 +846,9 @@
     const items = DATA[board] || [];
     if (!items.length) {
       const emptyLabel = {
-        radar1: "今日暫無符合【五維量價共振】突破條件之美股。",
+        radar1: "今日暫無符合【五維量價共振（含收市強度≥60%）】突破條件之美股。",
         radar2: "今日暫無符合【機構大額異動】條件之美股。",
-        radar3: "今日暫無符合【小資金高爆發 OTM Call】嚴格門檻（現價+2~8%、單價≤$3.5、張數≥500、Vol/OI≥2x）之美股。",
-        smallOtmPutRadar: "今日暫無符合【小資金高爆發 OTM Put】嚴格門檻（現價-2~8%、單價≤$3.5、張數≥500、Vol/OI≥2x）之美股。",
+        radar3: "今日暫無符合【小資金高爆發 OTM】嚴格門檻之美股。",
         putRadar: "今日暫無符合【Put 大單看跌異動】標準之美股。",
       }[board];
       grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">${emptyLabel}</div>`;
@@ -660,9 +865,12 @@
         if (board === "radar1") {
           const uc = item.unusualCall;
           const sc = item.swingCall;
+          const stopTxt = item.stopLoss != null ? `🛡️ ATR止損 $${Number(item.stopLoss).toFixed(2)}` : "";
+          const rsTxt = item.rs63dPct != null ? ` ｜ RS ${fmtPct(item.rs63dPct, 1)}` : "";
           contractHtml = `
-            <div>${uc ? `⚡ 大單：<b>${esc(uc.expiry)} ${fmtStrike(uc.strike)}C</b>（${Number(uc.vol_oi_ratio).toFixed(2)}x｜${fmtMoney(uc.est_notional)}）` : "⚡ 暫無顯著 Call 大單"}</div>
-            <div style="margin-top:4px">${sc ? `🎯 波段：<b>${esc(sc.expiry)} ${fmtStrike(sc.strike)}C</b>（$${Number(sc.last_price).toFixed(2)}）` : "🎯 暫無 21–45D 微價內 Call"}</div>
+            ${stopTxt ? `<div style="margin-bottom:4px;color:#cbd5e1">${stopTxt}${rsTxt}${item.isOverextended ? " ｜ ⚠️追高警戒" : ""}</div>` : ""}
+            <div>${uc ? `⚡ 大單：<b>${esc(uc.expiry)} ${fmtStrike(uc.strike)}C</b>（${Number(uc.vol_oi_ratio).toFixed(2)}x｜${fmtMoney(uc.est_notional)}）${uc.crosses_earnings ? " ⚠️跨財報" : ""}` : "⚡ 暫無顯著 Call 大單"}</div>
+            <div style="margin-top:4px">${sc ? `🎯 波段：<b>${esc(sc.expiry)} ${fmtStrike(sc.strike)}C</b>（$${Number(sc.last_price).toFixed(2)}）${sc.iv_verdict_zh ? ` ${esc(sc.iv_verdict_zh)}` : ""}` : "🎯 暫無 21–45D 微價內 Call"}</div>
           `;
           if (sc || uc) {
             const ref = sc || uc;
@@ -678,15 +886,17 @@
           }
         } else {
           const c = item.contract;
-          const isPut = board === "putRadar" || board === "smallOtmPutRadar";
+          const isPut = board === "putRadar";
           const suffix = isPut ? "P" : "C";
           const lastP = c.last_price != null ? c.last_price : c.lastPrice;
           const voi = c.vol_oi_ratio != null ? c.vol_oi_ratio : c.volOiRatio;
           const notional = c.est_notional != null ? c.est_notional : c.estNotional;
+          const sp = c.spread_pct != null ? c.spread_pct : c.spreadPct;
+          const crossEarn = c.crosses_earnings || c.crossesEarnings;
           const vol = c.volume;
           contractHtml = `
-            <div>📜 合約：<b>${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</b>（單價 <b>$${Number(lastP).toFixed(2)}</b>）</div>
-            <div style="margin-top:4px">🔥 Vol/OI <b>${Number(voi).toFixed(2)}x</b> ｜ 📦 <b>${Number(vol).toLocaleString("en-US")} 張</b> ｜ 💵 <b>${fmtMoney(notional)}</b></div>
+            <div>📜 合約：<b>${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</b>（中價 <b>$${Number(lastP).toFixed(2)}</b>）${crossEarn ? ' <span class="tag tag-danger">⚠️跨財報</span>' : ""}</div>
+            <div style="margin-top:4px">🔥 Vol/OI <b>${Number(voi).toFixed(2)}x</b> ｜ 📦 <b>${Number(vol).toLocaleString("en-US")} 張</b> ｜ 💵 <b>${fmtMoney(notional)}</b>${sp != null ? ` ｜ 價差 ${Number(sp).toFixed(1)}%` : ""}</div>
           `;
           simCfg = {
             label: `${item.ticker} 異動合約 ${c.expiry} ${fmtStrike(c.strike)}${suffix}`,
@@ -695,7 +905,7 @@
             strike: c.strike,
             premium: lastP,
             dte: c.dte,
-            iv: c.ivPct || 45,
+            iv: c.iv_pct || c.ivPct || 45,
           };
         }
 
@@ -742,19 +952,83 @@
   }
 
   // -------------------------------------------------------------------------
-  // Tab 3: Interactive Black-Scholes Payoff Simulator
+  // Tab 3: HK 5-Dimension Breakouts
+  // -------------------------------------------------------------------------
+  function renderHkTab() {
+    const meta = HK_DATA?.meta || {};
+    const reg = HK_DATA?.marketRegime || null;
+    const cands = HK_DATA?.candidates || [];
+
+    $("hkKpiDate").textContent = meta.tradeDate || "--";
+    $("hkKpiRegime").textContent = reg ? reg.labelZh : "待更新";
+    $("hkKpiScanned").textContent = meta.scannedCount || 0;
+    $("hkKpiHits").textContent = cands.length;
+
+    const grid = $("hkCardsGrid");
+    if (!cands.length) {
+      grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">
+        ${meta.tradeDate && meta.tradeDate !== "--"
+          ? `港股交易日 ${esc(meta.tradeDate)} 暫無符合五維量價共振（含收市強度 ≥ 60%）之股份。`
+          : "等待下一次港股收市後 GitHub Actions 自動生成 hk_breakouts_data.json 快照。"}
+      </div>`;
+      return;
+    }
+
+    grid.innerHTML = cands
+      .map((s, i) => {
+        const g = s.hkOptionGuide;
+        let optLine = "💡 期權流動性一般，建議以正股操作為主";
+        if (g && g.in_whitelist && g.strike_low != null && g.strike_high != null) {
+          const rng =
+            Math.abs(g.strike_low - g.strike_high) < 1e-6
+              ? fmtStrike(g.strike_low, "HK$")
+              : `${fmtStrike(g.strike_low, "HK$")} – ${fmtStrike(g.strike_high, "HK$")}`;
+          optLine = `🎯 Top 30 白名單 Call 參考：<b>${esc(rng)}</b>｜${esc(g.expiry_label || "")}<br><span class="muted">若單張期權成本過高，可看距收回價 6%–10% 以上、街貨 &lt; 30% 之牛證</span>`;
+        }
+        return `
+          <div class="radar-card">
+            <div class="rc-top">
+              <div>
+                <div>
+                  <span class="rc-rank">${i + 1}</span>
+                  <span class="rc-sym mono">${esc(s.ticker)}</span>
+                  <span class="mono text-bull">${fmtPct(s.pctChange)}</span>
+                  ${s.isOverextended ? '<span class="tag tag-warn">⚠️ 追高警戒</span>' : ""}
+                </div>
+                <div class="rc-name">${esc(s.name)} · 收市 HK$${Number(s.close).toFixed(2)} · 量比 ${Number(s.volRatio).toFixed(2)}x</div>
+              </div>
+              <span class="rc-score mono">${s.rs63dPct != null ? `RS ${fmtPct(s.rs63dPct, 1)}` : `收強 ${Math.round((s.closePos || 1) * 100)}%`}</span>
+            </div>
+            <div class="rc-contract-box mono">
+              <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${s.stopLoss != null ? `HK$${Number(s.stopLoss).toFixed(2)}` : "--"}</b> ｜ HV20：<b>${s.hv20Pct != null ? `${s.hv20Pct}%` : "--"}</b> ｜ 距EMA50 <b>+${Number(s.ema50ExtPct || 0).toFixed(1)}%</b></div>
+              <div>${optLine}</div>
+            </div>
+            <div class="rc-actions">
+              <a href="${esc(s.tvUrl)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 4: Interactive Black-Scholes & Vertical Spread Simulator
   // -------------------------------------------------------------------------
   function setupSimulator() {
     $("simStrategyGroup").querySelectorAll(".strat-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         simStrategy = btn.dataset.strat;
         $("simStrategyGroup").querySelectorAll(".strat-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        syncSpreadInputsVisibility();
         updateSimulator();
       });
     });
 
-    ["simSpot", "simStrike", "simPremium", "simQty", "simDte", "simIv", "simEvalDay"].forEach((id) => {
-      $(id).addEventListener("input", () => {
+    ["simSpot", "simStrike", "simPremium", "simStrike2", "simPremium2", "simQty", "simDte", "simIv", "simEvalDay"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("input", () => {
         if (id === "simDte") {
           const dte = Math.max(1, Number($("simDte").value) || 28);
           const slider = $("simEvalDay");
@@ -766,16 +1040,40 @@
     });
 
     $("simResetBtn").addEventListener("click", () => {
-      loadIntoSimulator({
-        label: "預設範例：買入 Call 輕微價外波段模擬",
-        strategy: "LONG_CALL",
-        spot: 130,
-        strike: 135,
-        premium: 3.2,
-        dte: 28,
-        iv: 45,
-      }, false);
+      loadIntoSimulator(
+        {
+          label: "預設範例：買入 Call 輕微價外波段模擬",
+          strategy: "LONG_CALL",
+          spot: 130,
+          strike: 135,
+          premium: 3.2,
+          strike2: 145,
+          premium2: 1.15,
+          dte: 28,
+          iv: 45,
+        },
+        false
+      );
     });
+  }
+
+  function syncSpreadInputsVisibility() {
+    const spreadBox = $("simSpreadFields");
+    const isSpr = isSpreadStrategy(simStrategy);
+    if (spreadBox) spreadBox.classList.toggle("hidden", !isSpr);
+    const s1Lbl = $("simStrike1Label");
+    const p1Lbl = $("simPrem1Label");
+    const s2Lbl = $("simStrike2Label");
+    const p2Lbl = $("simPrem2Label");
+    if (isSpr) {
+      if (s1Lbl) s1Lbl.textContent = simStrategy === "BULL_CALL_SPREAD" ? "買入低行權價 Strike 1 ($)" : "買入高行權價 Strike 1 ($)";
+      if (p1Lbl) p1Lbl.textContent = "買入腿權利金 Premium 1 ($)";
+      if (s2Lbl) s2Lbl.textContent = simStrategy === "BULL_CALL_SPREAD" ? "賣出高行權價 Strike 2 ($)" : "賣出低行權價 Strike 2 ($)";
+      if (p2Lbl) p2Lbl.textContent = "賣出腿權利金 Premium 2 ($)";
+    } else {
+      if (s1Lbl) s1Lbl.textContent = "行權價 Strike ($)";
+      if (p1Lbl) p1Lbl.textContent = "期權單價 Premium ($)";
+    }
   }
 
   function loadIntoSimulator(cfg, jump = true) {
@@ -786,6 +1084,8 @@
     $("simSpot").value = Number(cfg.spot || 100).toFixed(2);
     $("simStrike").value = Number(cfg.strike || 105).toFixed(2);
     $("simPremium").value = Number(cfg.premium || 2.5).toFixed(2);
+    if (cfg.strike2 != null && $("simStrike2")) $("simStrike2").value = Number(cfg.strike2).toFixed(2);
+    if (cfg.premium2 != null && $("simPremium2")) $("simPremium2").value = Number(cfg.premium2).toFixed(2);
     $("simQty").value = "1";
     const dte = Math.max(1, Math.round(Number(cfg.dte || 28)));
     $("simDte").value = String(dte);
@@ -794,6 +1094,7 @@
     $("simIv").value = String(Math.round(Number(cfg.iv || 45)));
     $("simLoadedLabel").textContent = cfg.label || "自訂合約模擬";
 
+    syncSpreadInputsVisibility();
     updateSimulator();
     if (jump) {
       switchTab("simulator");
@@ -801,17 +1102,12 @@
     }
   }
 
-  function calcPositionPnL(S, K, prem, qty, isCall, isLong, T_rem, r, sigma) {
-    const mult = 100 * qty;
-    const bs = bsPriceAndGreeks(isCall, S, K, T_rem, r, sigma);
-    const val = bs.price;
-    return isLong ? (val - prem) * mult : (prem - val) * mult;
-  }
-
   function updateSimulator() {
     const spot = Math.max(0.01, Number($("simSpot").value) || 100);
     const strike = Math.max(0.01, Number($("simStrike").value) || 105);
     const prem = Math.max(0.01, Number($("simPremium").value) || 2.5);
+    const strike2 = Math.max(0.01, Number($("simStrike2")?.value) || (simStrategy === "BULL_CALL_SPREAD" ? strike + 10 : Math.max(1, strike - 10)));
+    const prem2 = Math.max(0.01, Number($("simPremium2")?.value) || Math.max(0.1, prem * 0.4));
     const qty = Math.max(1, Math.round(Number($("simQty").value) || 1));
     const dte = Math.max(1, Math.round(Number($("simDte").value) || 28));
     const ivPct = Math.max(5, Number($("simIv").value) || 45);
@@ -820,57 +1116,85 @@
     $("simEvalDayLabel").textContent =
       evalDay === 0 ? "今日（T+0 即時）" : evalDay === dte ? `到期日（第 ${dte} 天）` : `距今第 ${evalDay} 天（餘 ${dte - evalDay} DTE）`;
 
-    const isCall = simStrategy.includes("CALL");
-    const isLong = simStrategy.startsWith("LONG");
     const r = 0.042;
     const sigma = ivPct / 100.0;
     const T_now = dte / 365.0;
     const T_eval = Math.max(0, (dte - evalDay) / 365.0);
     const mult = 100 * qty;
+    const p = { strategy: simStrategy, spot, strike, prem, strike2, prem2, qty, r, sigma, T_eval };
 
-    // Greeks at current spot & DTE
-    const g = bsPriceAndGreeks(isCall, spot, strike, T_now, r, sigma);
-    const sign = isLong ? 1 : -1;
-    $("gDelta").textContent = (g.delta * sign).toFixed(3);
-    $("gGamma").textContent = (g.gamma * sign).toFixed(4);
-    $("gTheta").textContent = fmtSignedMoney(g.theta * sign * 100, 1);
-    $("gVega").textContent = fmtSignedMoney(g.vega * sign * 100, 1);
+    // Greeks
+    const g = calcStrategyGreeks(p, T_now);
+    $("gDelta").textContent = g.delta.toFixed(3);
+    $("gGamma").textContent = g.gamma.toFixed(4);
+    $("gTheta").textContent = fmtSignedMoney(g.theta * 100, 1);
+    $("gVega").textContent = fmtSignedMoney(g.vega * 100, 1);
 
-    // Key KPIs
-    const totalPrem = prem * mult;
-    const breakeven = isCall ? strike + prem : Math.max(0, strike - prem);
-    const beMovePct = ((breakeven / spot) - 1) * 100;
+    // Expected Move ±1σ
+    const em = calcExpectedMove(spot, sigma, T_now);
 
-    if (isLong) {
-      $("simCostVal").textContent = fmtMoney(totalPrem, 0);
-      $("simCostSub").textContent = `${qty} 張 × $${prem.toFixed(2)} × 100`;
-      $("simMaxLossVal").textContent = fmtSignedMoney(-totalPrem, 0);
-      $("simMaxLossSub").textContent = "最大虧損鎖定於權利金";
+    // Cost / Breakeven / Max Profit / PoP
+    let costBasis = prem * mult;
+    let breakeven = strike + prem;
+    let pop = 0.5;
+    let favMove = 0.10;
+
+    if (simStrategy === "BULL_CALL_SPREAD") {
+      const netDebit = Math.max(0.01, prem - prem2);
+      const width = Math.max(0.01, strike2 - strike);
+      costBasis = netDebit * mult;
+      const maxProf = Math.max(0, (width - netDebit) * mult);
+      breakeven = strike + netDebit;
+      pop = probAbove(spot, breakeven, T_now, r, sigma);
+      favMove = 0.10;
+      $("simCostVal").textContent = `${fmtMoney(costBasis, 0)} / ${fmtSignedMoney(maxProf, 0)}`;
+      $("simCostSub").textContent = `淨成本 $${netDebit.toFixed(2)}｜最大回報封頂 ${fmtPct((maxProf / costBasis) * 100, 0)}`;
+    } else if (simStrategy === "BEAR_PUT_SPREAD") {
+      const netDebit = Math.max(0.01, prem - prem2);
+      const width = Math.max(0.01, strike - strike2);
+      costBasis = netDebit * mult;
+      const maxProf = Math.max(0, (width - netDebit) * mult);
+      breakeven = Math.max(0.01, strike - netDebit);
+      pop = 1.0 - probAbove(spot, breakeven, T_now, r, sigma);
+      favMove = -0.10;
+      $("simCostVal").textContent = `${fmtMoney(costBasis, 0)} / ${fmtSignedMoney(maxProf, 0)}`;
+      $("simCostSub").textContent = `淨成本 $${netDebit.toFixed(2)}｜最大回報封頂 ${fmtPct((maxProf / costBasis) * 100, 0)}`;
     } else {
-      const marginRef = isCall ? spot * 0.2 * mult + totalPrem : strike * mult;
-      $("simCostVal").textContent = fmtMoney(totalPrem, 0);
-      $("simCostSub").textContent = `最大可收權利金（保證金參考 ~${fmtMoney(marginRef, 0)}）`;
-      $("simMaxLossVal").textContent = isCall ? "理論無限" : fmtSignedMoney(-(strike - prem) * mult, 0);
-      $("simMaxLossSub").textContent = isCall ? "裸賣 Call 風險極高" : "若正股歸零最大虧損";
+      const isCall = simStrategy.includes("CALL");
+      const isLong = simStrategy.startsWith("LONG");
+      costBasis = prem * mult;
+      breakeven = isCall ? strike + prem : Math.max(0.01, strike - prem);
+      const pAbove = probAbove(spot, breakeven, T_now, r, sigma);
+      pop = isCall === isLong ? pAbove : 1.0 - pAbove;
+      favMove = isCall === isLong ? 0.10 : -0.10;
+      if (isLong) {
+        $("simCostVal").textContent = fmtMoney(costBasis, 0);
+        $("simCostSub").textContent = `最大虧損鎖定於權利金 (${qty} 張)`;
+      } else {
+        const marginRef = isCall ? spot * 0.2 * mult + costBasis : strike * mult;
+        $("simCostVal").textContent = fmtMoney(costBasis, 0);
+        $("simCostSub").textContent = `可收權利金（保證金參考 ~${fmtMoney(marginRef, 0)}）`;
+      }
     }
 
+    const beMovePct = ((breakeven / spot) - 1) * 100;
     $("simBeVal").textContent = `$${breakeven.toFixed(2)}`;
     $("simBeSub").textContent = `距現價 ${fmtPct(beMovePct)}`;
 
-    // Favorable +10% (or -10% for long put) target
-    const favMove = isCall === isLong ? 0.10 : -0.10;
+    $("simPopVal").textContent = `${(pop * 100).toFixed(1)}%`;
+    $("simPopSub").textContent = `±1σ: $${em.low.toFixed(1)} – $${em.high.toFixed(1)} (±${em.pct.toFixed(1)}%)`;
+
     const targetPrice = spot * (1 + favMove);
-    const targetExpPnL = calcPositionPnL(targetPrice, strike, prem, qty, isCall, isLong, 0, r, sigma);
-    const targetRoi = totalPrem > 0 ? (targetExpPnL / totalPrem) * 100 : 0;
+    const targetExpPnL = calcStrategyPnL(targetPrice, p, 0);
+    const targetRoi = costBasis > 0 ? (targetExpPnL / costBasis) * 100 : 0;
     const targetTitleEl = $("simTargetVal").parentElement.querySelector(".kpi-title");
     targetTitleEl.textContent = `正股順向 ${favMove > 0 ? "+10%" : "-10%"} 到期損益`;
     $("simTargetVal").textContent = fmtSignedMoney(targetExpPnL, 0);
     $("simTargetVal").className = `kpi-num mono ${targetExpPnL >= 0 ? "text-bull" : "text-bear"}`;
     $("simTargetSub").textContent = `目標 $${targetPrice.toFixed(2)} · ROI ${fmtPct(targetRoi)}`;
 
-    // Render SVG Chart & Scenario Table
-    renderPayoffChart({ spot, strike, prem, qty, isCall, isLong, T_eval, r, sigma, breakeven, totalPrem });
-    renderScenarioTable({ spot, strike, prem, qty, isCall, isLong, T_eval, r, sigma, totalPrem });
+    renderPayoffChart({ ...p, breakeven, costBasis, em });
+    renderScenarioTable({ ...p, costBasis });
   }
 
   function renderPayoffChart(p) {
@@ -881,8 +1205,10 @@
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
 
-    const minS = Math.max(0.5, Math.min(p.spot, p.strike) * 0.76);
-    const maxS = Math.max(p.spot, p.strike) * 1.24;
+    const refLow = Math.min(p.spot, p.strike, isSpreadStrategy(p.strategy) ? p.strike2 : p.strike, p.em.low);
+    const refHigh = Math.max(p.spot, p.strike, isSpreadStrategy(p.strategy) ? p.strike2 : p.strike, p.em.high);
+    const minS = Math.max(0.5, refLow * 0.88);
+    const maxS = refHigh * 1.12;
     const steps = 80;
 
     const pts = [];
@@ -890,15 +1216,15 @@
     let maxY = -Infinity;
     for (let i = 0; i <= steps; i++) {
       const s = minS + ((maxS - minS) * i) / steps;
-      const expPnl = calcPositionPnL(s, p.strike, p.prem, p.qty, p.isCall, p.isLong, 0, p.r, p.sigma);
-      const midPnl = calcPositionPnL(s, p.strike, p.prem, p.qty, p.isCall, p.isLong, p.T_eval, p.r, p.sigma);
+      const expPnl = calcStrategyPnL(s, p, 0);
+      const midPnl = calcStrategyPnL(s, p, p.T_eval);
       pts.push({ s, expPnl, midPnl });
       minY = Math.min(minY, expPnl, midPnl);
       maxY = Math.max(maxY, expPnl, midPnl);
     }
 
-    minY = Math.min(minY, -p.totalPrem * 0.5);
-    maxY = Math.max(maxY, p.totalPrem * 0.8);
+    minY = Math.min(minY, -p.costBasis * 0.5);
+    maxY = Math.max(maxY, p.costBasis * 0.8);
     const spanY = Math.max(10, maxY - minY);
     minY -= spanY * 0.1;
     maxY += spanY * 0.12;
@@ -909,35 +1235,28 @@
 
     const expPath = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${xOf(pt.s).toFixed(1)},${yOf(pt.expPnl).toFixed(1)}`).join(" ");
     const midPath = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${xOf(pt.s).toFixed(1)},${yOf(pt.midPnl).toFixed(1)}`).join(" ");
-
-    // Shaded profit / loss area under expiry line
     const areaBase = `${expPath} L${xOf(maxS).toFixed(1)},${zeroY.toFixed(1)} L${xOf(minS).toFixed(1)},${zeroY.toFixed(1)} Z`;
 
-    // Y grid ticks
-    const yTicks = 5;
     let gridHtml = "";
-    for (let i = 0; i <= yTicks; i++) {
-      const val = minY + ((maxY - minY) * i) / yTicks;
+    for (let i = 0; i <= 5; i++) {
+      const val = minY + ((maxY - minY) * i) / 5;
       const y = yOf(val);
       gridHtml += `
         <line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${W - pad.right}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.1)" stroke-width="1" />
         <text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="11" font-family="JetBrains Mono">${fmtSignedMoney(val, 0)}</text>
       `;
     }
-
-    // X ticks
-    const xTicks = 5;
-    for (let i = 0; i <= xTicks; i++) {
-      const val = minS + ((maxS - minS) * i) / xTicks;
+    for (let i = 0; i <= 5; i++) {
+      const val = minS + ((maxS - minS) * i) / 5;
       const x = xOf(val);
-      gridHtml += `
-        <text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="JetBrains Mono">$${val.toFixed(1)}</text>
-      `;
+      gridHtml += `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="JetBrains Mono">$${val.toFixed(1)}</text>`;
     }
 
     const spotX = xOf(p.spot);
     const beInBounds = p.breakeven >= minS && p.breakeven <= maxS;
     const beX = xOf(p.breakeven);
+    const emX1 = Math.max(pad.left, xOf(p.em.low));
+    const emX2 = Math.min(W - pad.right, xOf(p.em.high));
 
     svg.innerHTML = `
       <defs>
@@ -949,41 +1268,30 @@
         </clipPath>
       </defs>
 
+      <!-- ±1σ Expected Move Band -->
+      <rect x="${emX1.toFixed(1)}" y="${pad.top}" width="${Math.max(0, emX2 - emX1).toFixed(1)}" height="${plotH}" fill="rgba(251,191,36,0.08)" stroke="rgba(251,191,36,0.32)" stroke-dasharray="3 3" />
+
       ${gridHtml}
-
-      <!-- Zero PnL Axis -->
       <line x1="${pad.left}" y1="${zeroY.toFixed(1)}" x2="${W - pad.right}" y2="${zeroY.toFixed(1)}" stroke="rgba(241,245,249,0.4)" stroke-width="1.2" />
-
-      <!-- Profit & Loss Fills -->
       <path d="${areaBase}" fill="rgba(16,185,129,0.22)" clip-path="url(#clipAboveZero)" />
       <path d="${areaBase}" fill="rgba(244,63,94,0.20)" clip-path="url(#clipBelowZero)" />
-
-      <!-- Spot Vertical Line -->
       <line x1="${spotX.toFixed(1)}" y1="${pad.top}" x2="${spotX.toFixed(1)}" y2="${H - pad.bottom}" stroke="rgba(56,189,248,0.45)" stroke-dasharray="4 4" stroke-width="1.2" />
       <text x="${spotX.toFixed(1)}" y="${pad.top - 7}" text-anchor="middle" fill="#38bdf8" font-size="10" font-family="JetBrains Mono">現價 $${p.spot.toFixed(1)}</text>
-
-      <!-- Breakeven Marker -->
       ${
         beInBounds
           ? `<circle cx="${beX.toFixed(1)}" cy="${zeroY.toFixed(1)}" r="5" fill="#fbbf24" stroke="#060a13" stroke-width="2" />
              <text x="${beX.toFixed(1)}" y="${(zeroY - 10).toFixed(1)}" text-anchor="middle" fill="#fbbf24" font-size="10" font-family="JetBrains Mono">打和 $${p.breakeven.toFixed(2)}</text>`
           : ""
       }
-
-      <!-- Mid-term Theoretical Curve -->
       <path d="${midPath}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 4" />
-
-      <!-- Expiry Payoff Curve -->
       <path d="${expPath}" fill="none" stroke="#34d399" stroke-width="2.6" />
 
-      <!-- Hover Crosshair Elements -->
       <line id="crosshairLine" x1="0" y1="${pad.top}" x2="0" y2="${H - pad.bottom}" stroke="rgba(255,255,255,0.45)" stroke-width="1" visibility="hidden" />
       <circle id="crosshairDotExp" cx="0" cy="0" r="5" fill="#34d399" stroke="#fff" stroke-width="1.5" visibility="hidden" />
       <circle id="crosshairDotMid" cx="0" cy="0" r="4" fill="#38bdf8" stroke="#fff" stroke-width="1.5" visibility="hidden" />
       <rect id="chartHitArea" x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" />
     `;
 
-    // Interactive Hover / Touch Tooltip
     const wrap = $("payoffChartWrap");
     const tooltip = $("chartTooltip");
     const hit = $("chartHitArea");
@@ -997,18 +1305,16 @@
       const clampedX = Math.max(pad.left, Math.min(W - pad.right, relX));
       const priceAtX = minS + ((clampedX - pad.left) / plotW) * (maxS - minS);
       const movePct = ((priceAtX / p.spot) - 1) * 100;
-      const expPnl = calcPositionPnL(priceAtX, p.strike, p.prem, p.qty, p.isCall, p.isLong, 0, p.r, p.sigma);
-      const midPnl = calcPositionPnL(priceAtX, p.strike, p.prem, p.qty, p.isCall, p.isLong, p.T_eval, p.r, p.sigma);
-      const expRoi = p.totalPrem > 0 ? (expPnl / p.totalPrem) * 100 : 0;
+      const expPnl = calcStrategyPnL(priceAtX, p, 0);
+      const midPnl = calcStrategyPnL(priceAtX, p, p.T_eval);
+      const expRoi = p.costBasis > 0 ? (expPnl / p.costBasis) * 100 : 0;
 
       cLine.setAttribute("x1", clampedX.toFixed(1));
       cLine.setAttribute("x2", clampedX.toFixed(1));
       cLine.setAttribute("visibility", "visible");
-
       dotExp.setAttribute("cx", clampedX.toFixed(1));
       dotExp.setAttribute("cy", yOf(expPnl).toFixed(1));
       dotExp.setAttribute("visibility", "visible");
-
       dotMid.setAttribute("cx", clampedX.toFixed(1));
       dotMid.setAttribute("cy", yOf(midPnl).toFixed(1));
       dotMid.setAttribute("visibility", "visible");
@@ -1037,9 +1343,7 @@
     hit.addEventListener("mousemove", (e) => showAtClientX(e.clientX));
     hit.addEventListener("mouseleave", hideTip);
     hit.addEventListener("touchmove", (e) => {
-      if (e.touches && e.touches[0]) {
-        showAtClientX(e.touches[0].clientX);
-      }
+      if (e.touches && e.touches[0]) showAtClientX(e.touches[0].clientX);
     }, { passive: true });
     hit.addEventListener("touchend", hideTip);
   }
@@ -1049,18 +1353,16 @@
     $("scenarioTableBody").innerHTML = moves
       .map((m) => {
         const s = p.spot * (1 + m / 100);
-        const midPnl = calcPositionPnL(s, p.strike, p.prem, p.qty, p.isCall, p.isLong, p.T_eval, p.r, p.sigma);
-        const expPnl = calcPositionPnL(s, p.strike, p.prem, p.qty, p.isCall, p.isLong, 0, p.r, p.sigma);
-        const roi = p.totalPrem > 0 ? (expPnl / p.totalPrem) * 100 : 0;
-        const midCls = midPnl >= 0 ? "text-bull" : "text-bear";
-        const expCls = expPnl >= 0 ? "text-bull" : "text-bear";
+        const midPnl = calcStrategyPnL(s, p, p.T_eval);
+        const expPnl = calcStrategyPnL(s, p, 0);
+        const roi = p.costBasis > 0 ? (expPnl / p.costBasis) * 100 : 0;
         return `
           <tr class="${m === 0 ? "row-spot" : ""}">
             <td>${m === 0 ? "0% (現價)" : `${m > 0 ? "+" : ""}${m}%`}</td>
             <td>$${s.toFixed(2)}</td>
-            <td class="${midCls}">${fmtSignedMoney(midPnl, 0)}</td>
-            <td class="${expCls}"><strong>${fmtSignedMoney(expPnl, 0)}</strong></td>
-            <td class="${expCls}">${fmtPct(roi)}</td>
+            <td class="${midPnl >= 0 ? "text-bull" : "text-bear"}">${fmtSignedMoney(midPnl, 0)}</td>
+            <td class="${expPnl >= 0 ? "text-bull" : "text-bear"}"><strong>${fmtSignedMoney(expPnl, 0)}</strong></td>
+            <td class="${expPnl >= 0 ? "text-bull" : "text-bear"}">${fmtPct(roi)}</td>
           </tr>
         `;
       })
@@ -1068,330 +1370,106 @@
   }
 
   // -------------------------------------------------------------------------
-  // Mobile One-Click Cloud Refresh (GitHub Actions workflow_dispatch API)
+  // Tab 5: 2-Year Backtest & Rolling 15-Day Signal Performance Tracker
   // -------------------------------------------------------------------------
-  function getSavedRepo() {
-    try {
-      return (localStorage.getItem(STORAGE_REPO_KEY) || DEFAULT_REPO).trim() || DEFAULT_REPO;
-    } catch (_e) {
-      return DEFAULT_REPO;
-    }
-  }
-
-  function getSavedToken() {
-    try {
-      return (localStorage.getItem(STORAGE_TOKEN_KEY) || "").trim();
-    } catch (_e) {
-      return "";
-    }
-  }
-
-  function openTokenModal(errorMsg = "") {
-    $("ghRepoInput").value = getSavedRepo();
-    $("ghTokenInput").value = getSavedToken();
-    const fb = $("modalFeedback");
-    if (errorMsg) {
-      fb.textContent = errorMsg;
-      fb.classList.remove("hidden");
-    } else {
-      fb.classList.add("hidden");
-    }
-    $("tokenModal").classList.remove("hidden");
-  }
-
-  function closeTokenModal() {
-    $("tokenModal").classList.add("hidden");
-  }
-
-  function saveTokenFromModal() {
-    const repo = $("ghRepoInput").value.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\/+$/, "");
-    const token = $("ghTokenInput").value.trim();
-    const fb = $("modalFeedback");
-
-    if (!repo || !repo.includes("/")) {
-      fb.textContent = "倉庫格式不正確，請填寫如：帳號/AutoStockScreener";
-      fb.classList.remove("hidden");
-      return false;
-    }
-    if (!token) {
-      fb.textContent = "請先貼上 GitHub Fine-grained Token。";
-      fb.classList.remove("hidden");
-      return false;
-    }
-    try {
-      localStorage.setItem(STORAGE_REPO_KEY, repo);
-      localStorage.setItem(STORAGE_TOKEN_KEY, token);
-    } catch (err) {
-      fb.textContent = "無法儲存至瀏覽器（可能處於無痕限制模式）。";
-      fb.classList.remove("hidden");
-      return false;
-    }
-    fb.classList.add("hidden");
-    closeTokenModal();
-    return true;
-  }
-
-  function setBannerState(mode, title, sub, progressPct, logUrl = "") {
-    const banner = $("refreshBanner");
-    const spinner = $("rbSpinner");
-    banner.classList.remove("hidden");
-    $("rbTitle").textContent = title;
-    $("rbSub").textContent = sub;
-    $("rbProgressBar").style.width = `${Math.max(4, Math.min(100, progressPct))}%`;
-
-    spinner.classList.remove("done", "err");
-    if (mode === "done") spinner.classList.add("done");
-    if (mode === "err") spinner.classList.add("err");
-
-    const link = $("rbLogLink");
-    if (logUrl) {
-      link.href = logUrl;
-      link.classList.remove("hidden");
-    } else {
-      link.classList.add("hidden");
-    }
-  }
-
-  function stopRefreshTimers() {
-    if (refreshTimerInterval) {
-      clearInterval(refreshTimerInterval);
-      refreshTimerInterval = null;
-    }
-    if (refreshPollTimeout) {
-      clearTimeout(refreshPollTimeout);
-      refreshPollTimeout = null;
-    }
-    refreshInFlight = false;
-    const btn = $("cloudRefreshBtn");
-    btn.disabled = false;
-    btn.textContent = "🔄 刷新數據";
-  }
-
-  function setupCloudRefresh() {
-    $("cloudRefreshBtn").addEventListener("click", () => {
-      if (refreshInFlight) {
-        $("refreshBanner").classList.remove("hidden");
-        return;
-      }
-      if (!getSavedToken()) {
-        openTokenModal();
-      } else {
-        triggerCloudRefresh();
-      }
-    });
-
-    $("tokenSettingsBtn").addEventListener("click", () => openTokenModal());
-    $("modalCloseBtn").addEventListener("click", closeTokenModal);
-    $("rbCloseBtn").addEventListener("click", () => $("refreshBanner").classList.add("hidden"));
-
-    $("tokenModal").addEventListener("click", (e) => {
-      if (e.target === $("tokenModal")) closeTokenModal();
-    });
-
-    $("modalClearBtn").addEventListener("click", () => {
-      try {
-        localStorage.removeItem(STORAGE_TOKEN_KEY);
-      } catch (_e) {}
-      $("ghTokenInput").value = "";
-      const fb = $("modalFeedback");
-      fb.textContent = "已從本機瀏覽器清除 Token。";
-      fb.classList.remove("hidden");
-    });
-
-    $("modalSaveOnlyBtn").addEventListener("click", () => {
-      saveTokenFromModal();
-    });
-
-    $("modalSaveAndRunBtn").addEventListener("click", () => {
-      if (saveTokenFromModal()) {
-        triggerCloudRefresh();
-      }
+  function setupHistoryFilters() {
+    const sw = $("histMarketSwitch");
+    if (!sw) return;
+    sw.querySelectorAll(".mini-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        currentHistMarket = btn.dataset.mkt;
+        sw.querySelectorAll(".mini-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        renderSignalHistoryTable();
+      });
     });
   }
 
-  async function triggerCloudRefresh() {
-    const token = getSavedToken();
-    const repo = getSavedRepo();
-    if (!token) {
-      openTokenModal();
+  function _btCardHtml(title, bt) {
+    if (!bt || !bt.ok) {
+      return `<div class="bt-card"><h3>${title}</h3><div class="muted" style="font-size:12px">等待下一次全市場掃描生成 2 年歷史回測數據。</div></div>`;
+    }
+    const h5 = bt.horizon5d || {};
+    const h10 = bt.horizon10d || {};
+    const h20 = bt.horizon20d || {};
+    const raw10 = bt.baselineRaw10d || {};
+    return `
+      <div class="bt-card">
+        <h3>${title}</h3>
+        <div class="muted" style="font-size:12px">
+          檢驗 ${bt.stocksEvaluated} 隻股票 · 共 ${bt.totalSignals} 次五維強陽突破（未過濾上影線基線 10 日勝率 ${raw10.winRatePct ?? "--"}% / 均報 ${fmtPct(raw10.avgReturnPct ?? 0, 2)}）
+        </div>
+        <div class="bt-metrics mono">
+          <div class="bt-box"><span>5 日勝率 / 均報</span><strong class="${(h5.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h5.winRatePct}%</strong><span>${fmtPct(h5.avgReturnPct, 2)} · PF ${h5.profitFactor}</span></div>
+          <div class="bt-box"><span>10 日勝率 / 均報</span><strong class="${(h10.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h10.winRatePct}%</strong><span>${fmtPct(h10.avgReturnPct, 2)} · PF ${h10.profitFactor}</span></div>
+          <div class="bt-box"><span>20 日勝率 / 均報</span><strong class="${(h20.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h20.winRatePct}%</strong><span>${fmtPct(h20.avgReturnPct, 2)} · PF ${h20.profitFactor}</span></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPerformanceTab() {
+    const btGrid = $("backtestSummaryGrid");
+    if (btGrid) {
+      btGrid.innerHTML =
+        _btCardHtml("🇺🇸 美股五維量價共振（2 年 Walk-Forward 回測）", DATA?.backtest) +
+        _btCardHtml("🇭🇰 港股五維量價共振（2 年 Walk-Forward 回測）", HK_DATA?.backtest);
+    }
+    renderSignalHistoryTable();
+  }
+
+  function renderSignalHistoryTable() {
+    const tbody = $("signalHistoryTbody");
+    const summaryEl = $("histSummaryLine");
+    if (!tbody) return;
+
+    const usHist = (DATA?.signalHistory || []).map((x) => ({ ...x, market: "US", curr: "$" }));
+    const hkHist = (HK_DATA?.signalHistory || []).map((x) => ({ ...x, market: "HK", curr: "HK$" }));
+    let combined = [...usHist, ...hkHist];
+    if (currentHistMarket !== "ALL") {
+      combined = combined.filter((x) => x.market === currentHistMarket);
+    }
+    combined.sort((a, b) => (b.tradeDate || "").localeCompare(a.tradeDate || "") || (b.returnPct || 0) - (a.returnPct || 0));
+
+    if (!combined.length) {
+      if (summaryEl) summaryEl.textContent = "等待系統累積交易日訊號後自動開始追蹤實盤表現";
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:20px">暫無歷史訊號紀錄（下次掃描起自動保留近 15 個交易日）</td></tr>`;
       return;
     }
 
-    refreshInFlight = true;
-    const btn = $("cloudRefreshBtn");
-    btn.disabled = true;
-    btn.textContent = "⏳ 掃描中...";
-
-    const startedAt = Date.now();
-    const prevGeneratedAt = (DATA && DATA.meta && DATA.meta.generatedAtHKT) || "";
-    const headers = {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-    };
-
-    const updateElapsed = () => {
-      const sec = Math.floor((Date.now() - startedAt) / 1000);
-      const mm = String(Math.floor(sec / 60)).padStart(2, "0");
-      const ss = String(sec % 60).padStart(2, "0");
-      $("rbTimer").textContent = `${mm}:${ss}`;
-    };
-    updateElapsed();
-    refreshTimerInterval = setInterval(updateElapsed, 1000);
-
-    setBannerState("loading", "正在通知 GitHub 雲端啟動美股期權掃描...", `目標倉庫：${repo}（--market US）`, 12);
-
-    try {
-      const dispatchResp = await fetch(
-        `https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
-        {
-          method: "POST",
-          headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ ref: "main", inputs: { market: "US" } }),
-        }
-      );
-
-      if (!dispatchResp.ok) {
-        stopRefreshTimers();
-        if (dispatchResp.status === 401) {
-          openTokenModal("Token 無效或已過期（401），請重新貼上有效 Token。");
-          setBannerState("err", "驗證失敗（401）", "請檢查 GitHub Token 是否有效", 100);
-        } else if (dispatchResp.status === 403) {
-          openTokenModal("Token 權限不足（403），請確認已開啟 Actions: Read and write。");
-          setBannerState("err", "權限不足（403）", "請確認 Token 已開啟 Actions: Read and write 權限", 100);
-        } else if (dispatchResp.status === 404) {
-          openTokenModal(`找不到倉庫或 ${WORKFLOW_FILE}（404），請檢查倉庫名稱與 main 分支。`);
-          setBannerState("err", "找不到排程檔（404）", `請確認 ${repo} 已上傳 .github/workflows/${WORKFLOW_FILE}`, 100);
-        } else {
-          setBannerState("err", `觸發失敗（HTTP ${dispatchResp.status}）`, "請稍後再試或檢查 GitHub Actions 狀態", 100);
-        }
-        return;
+    const mature = combined.filter((x) => (x.daysHeld || 0) > 0);
+    if (summaryEl) {
+      if (mature.length) {
+        const wins = mature.filter((x) => Number(x.returnPct) > 0).length;
+        const avg = mature.reduce((acc, x) => acc + Number(x.returnPct || 0), 0) / mature.length;
+        summaryEl.textContent = `共追蹤 ${combined.length} 筆訊號｜已開市驗證 ${mature.length} 筆：勝率 ${((wins / mature.length) * 100).toFixed(1)}% · 平均回報 ${fmtPct(avg, 2)}`;
+      } else {
+        summaryEl.textContent = `共收錄 ${combined.length} 筆最新訊號（將於下個交易日起自動追蹤實盤升跌幅）`;
       }
-
-      setBannerState(
-        "loading",
-        "已成功觸發雲端美股掃描！正在等待伺服器啟動...",
-        "通常需 1.5–2.5 分鐘抓取 518 隻美股＋完整 Call/Put 期權鏈",
-        24,
-        `https://github.com/${repo}/actions`
-      );
-
-      let trackedRunId = null;
-      const pollWorkflow = async () => {
-        if (!refreshInFlight) return;
-        const elapsedSec = (Date.now() - startedAt) / 1000;
-        if (elapsedSec > 420) {
-          stopRefreshTimers();
-          setBannerState("err", "輪詢逾時", "雲端任務可能仍在背景運行，請稍後直接重新整理網頁", 100, `https://github.com/${repo}/actions`);
-          return;
-        }
-
-        try {
-          const runsResp = await fetch(
-            `https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=5&ts=${Date.now()}`,
-            { headers }
-          );
-          if (runsResp.ok) {
-            const runsData = await runsResp.json();
-            const runs = runsData.workflow_runs || [];
-            let run = trackedRunId
-              ? runs.find((r) => r.id === trackedRunId)
-              : runs.find((r) => new Date(r.created_at).getTime() >= startedAt - 20000);
-
-            if (run) {
-              trackedRunId = run.id;
-              const runUrl = run.html_url || `https://github.com/${repo}/actions`;
-
-              if (run.status === "queued" || run.status === "waiting") {
-                setBannerState("loading", "GitHub 雲端伺服器排隊中...", `Run #${run.run_number} 已排入佇列`, 34, runUrl);
-              } else if (run.status === "in_progress") {
-                const prog = Math.min(82, 42 + Math.round((elapsedSec / 140) * 40));
-                setBannerState(
-                  "loading",
-                  "⚡ 雲端正在掃描 518 隻美股與 Call/Put 期權鏈...",
-                  `Run #${run.run_number} 執行中（完成後將自動推送最新數據至本頁）`,
-                  prog,
-                  runUrl
-                );
-              } else if (run.status === "completed") {
-                if (run.conclusion === "success") {
-                  setBannerState(
-                    "loading",
-                    "🚀 掃描完成！正在等待 GitHub Pages 同步最新期權數據...",
-                    "約需 20–50 秒生效，同步後畫面將自動刷新",
-                    90,
-                    runUrl
-                  );
-                  pollFreshJson(prevGeneratedAt, runUrl, 0);
-                  return;
-                } else {
-                  stopRefreshTimers();
-                  setBannerState(
-                    "err",
-                    `雲端任務結束（狀態：${run.conclusion || "failed"}）`,
-                    "請點擊右側「查看日誌」了解詳情",
-                    100,
-                    runUrl
-                  );
-                  return;
-                }
-              }
-            }
-          }
-        } catch (err) {
-          console.warn("Polling GitHub Actions error:", err);
-        }
-
-        refreshPollTimeout = setTimeout(pollWorkflow, 6000);
-      };
-
-      const pollFreshJson = async (oldGenAt, runUrl, attempt) => {
-        if (!refreshInFlight) return;
-        if (!window.location.protocol.startsWith("http")) {
-          stopRefreshTimers();
-          setBannerState(
-            "done",
-            "✅ 雲端掃描與發布已完成！",
-            "你目前係以本機檔案開啟，請前往 GitHub Pages 網址睇最新雲端數據",
-            100,
-            runUrl
-          );
-          return;
-        }
-
-        try {
-          const resp = await fetch(`data/us_options_data.json?ts=${Date.now()}`, { cache: "no-store" });
-          if (resp.ok) {
-            const fresh = await resp.json();
-            const newGenAt = (fresh && fresh.meta && fresh.meta.generatedAtHKT) || "";
-            if ((newGenAt && newGenAt !== oldGenAt) || attempt >= 14) {
-              DATA = fresh;
-              initUI();
-              stopRefreshTimers();
-              setBannerState(
-                "done",
-                `✅ 期權戰情數據已更新！（${newGenAt || "最新"}）`,
-                `已即時載入 ${(fresh.meta && fresh.meta.analyzedTickerCount) || Object.keys(fresh.tickers || {}).length} 隻美股最新 Call/Put 剖析`,
-                100,
-                runUrl
-              );
-              return;
-            }
-          }
-        } catch (err) {
-          console.warn("Polling fresh JSON error:", err);
-        }
-
-        refreshPollTimeout = setTimeout(() => pollFreshJson(oldGenAt, runUrl, attempt + 1), 5000);
-      };
-
-      refreshPollTimeout = setTimeout(pollWorkflow, 5000);
-    } catch (err) {
-      stopRefreshTimers();
-      setBannerState("err", "網路連線失敗", "請確認網路連線正常後再試一次", 100);
     }
+
+    tbody.innerHTML = combined
+      .slice(0, 60)
+      .map((r) => {
+        const ret = Number(r.returnPct || 0);
+        const cls = ret > 0 ? "text-bull" : ret < 0 ? "text-bear" : "muted";
+        return `
+          <tr>
+            <td>${esc(r.tradeDate)}</td>
+            <td>${esc(r.source)}</td>
+            <td><a href="${esc(r.tvUrl || "#")}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none"><b>${esc(r.ticker)}</b></a> <span class="muted">${esc(r.name)}</span></td>
+            <td>${r.curr}${Number(r.entryClose).toFixed(2)}</td>
+            <td>${r.curr}${Number(r.latestClose).toFixed(2)}</td>
+            <td>${r.daysHeld || 0} 天</td>
+            <td class="${cls}"><strong>${fmtPct(ret, 2)}</strong></td>
+            <td class="muted">${esc(r.detail || "")}</td>
+          </tr>
+        `;
+      })
+      .join("");
   }
 
   // Boot
-  window.addEventListener("DOMContentLoaded", loadDashboardData);
+  if (typeof document !== "undefined" && typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("DOMContentLoaded", loadDashboardData);
+  }
 })();

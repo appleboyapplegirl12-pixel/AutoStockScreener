@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>美股期權戰情室｜Options War Room</title>
-  <meta name="description" content="全自動美股期權異動大單分析、21-45天微價內波段建議、小資金高爆發 OTM 異動榜與 Black-Scholes 互動損益模擬計算機。" />
+  <title>港美股量化選股與期權戰情室｜Options & Breakout War Room</title>
+  <meta name="description" content="全自動港美股五維量價共振選股、美股期權異動大單、IV/HV貴平、財報IV Crush防雷、Call/Put Wall、垂直價差損益模擬與2年歷史回測戰情室。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261215" />
+  <link rel="stylesheet" href="styles.css?v=2" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -20,58 +20,38 @@
       <div class="brand">
         <div class="brand-logo">⚡</div>
         <div>
-          <div class="brand-title">OPTIONS WAR ROOM</div>
-          <div class="brand-sub">美股期權異動與損益模擬戰情室</div>
+          <div class="brand-title">QUANT WAR ROOM v2</div>
+          <div class="brand-sub">港美股五維共振 ＋ 美股期權防雷與價差戰情室</div>
         </div>
       </div>
 
       <div class="meta-pills" id="metaPills">
         <span class="pill pill-live"><span class="dot"></span><span id="metaDate">載入數據中...</span></span>
+        <span class="pill pill-regime" id="metaRegime">🧭 大市偵測中...</span>
         <span class="pill pill-muted" id="metaCount">-- 隻深度期權庫</span>
-        <div class="refresh-controls">
-          <button id="cloudRefreshBtn" class="btn btn-sm btn-refresh" title="觸發 GitHub Actions 即時重掃最新期權數據">🔄 刷新數據</button>
-          <button id="tokenSettingsBtn" class="btn btn-sm btn-outline btn-icon" title="設定手機一鍵刷新 Token">⚙️</button>
-        </div>
       </div>
-    </div>
-
-    <!-- Live Cloud Refresh Progress Banner -->
-    <div id="refreshBanner" class="refresh-banner hidden">
-      <div class="container refresh-banner-inner">
-        <div class="rb-left">
-          <span class="rb-spinner" id="rbSpinner"></span>
-          <div>
-            <div id="rbTitle" class="rb-title">正在通知 GitHub 雲端啟動掃描...</div>
-            <div id="rbSub" class="rb-sub mono">請保持頁面開啟或稍後回來刷新（約需 2 分鐘）</div>
-          </div>
-        </div>
-        <div class="rb-right">
-          <span id="rbTimer" class="rb-timer mono">00:00</span>
-          <a id="rbLogLink" href="https://github.com/appleboyapplegirl12-pixel/AutoStockScreener/actions" target="_blank" rel="noopener" class="btn btn-sm btn-outline hidden">查看日誌 ↗</a>
-          <button id="rbCloseBtn" class="btn btn-sm btn-outline">收起</button>
-        </div>
-      </div>
-      <div class="rb-progress-track"><div id="rbProgressBar" class="rb-progress-fill" style="width: 12%"></div></div>
     </div>
 
     <div class="container nav-tabs-wrap">
       <nav class="nav-tabs" role="tablist">
-        <button class="tab-btn active" data-tab="analyzer" role="tab">🔍 即時查股分析器</button>
+        <button class="tab-btn active" data-tab="analyzer" role="tab">🔍 美股期權剖析</button>
         <button class="tab-btn" data-tab="radars" role="tab">📡 每日三雷達榜</button>
-        <button class="tab-btn" data-tab="simulator" role="tab">🧮 損益模擬計算機</button>
+        <button class="tab-btn" data-tab="hk" role="tab">🇭🇰 港股五維突破</button>
+        <button class="tab-btn" data-tab="simulator" role="tab">🧮 損益與價差模擬</button>
+        <button class="tab-btn" data-tab="performance" role="tab">📈 回測與戰績追蹤</button>
       </nav>
     </div>
   </header>
 
   <main class="container main-content">
-    <!-- ==================== TAB 1: TICKER OPTIONS ANALYZER ==================== -->
+    <!-- ==================== TAB 1: US TICKER OPTIONS ANALYZER ==================== -->
     <section id="tab-analyzer" class="tab-panel active">
       <!-- Search Hero -->
       <div class="card search-card">
         <div class="search-header">
           <div>
-            <h2>輸入美股代碼，即時透視 Call / Put 機構籌碼</h2>
-            <p class="muted">覆蓋每日全場活躍美股及核心熱門股／ETF（SPY、QQQ、NVDA、TSLA 等），點擊任何合約即可一鍵模擬損益曲線。</p>
+            <h2>輸入美股代碼，即時透視 Call / Put 機構籌碼與防雷風控</h2>
+            <p class="muted">覆蓋每日全場活躍美股及核心熱門股／ETF，附 IV/HV 貴平、財報 IV Crush 警示、Call/Put Wall、Max Pain 及垂直價差一鍵模擬。</p>
           </div>
         </div>
 
@@ -122,11 +102,13 @@
               <h1 id="profName" class="stock-name">NVIDIA Corporation</h1>
               <span id="profTrendBadge" class="tag tag-bull">長線多頭</span>
               <span id="profFiveDimBadge" class="tag tag-gold hidden">🚀 五維共振命中</span>
+              <span id="profExtBadge" class="tag tag-warn hidden">⚠️ 乖離偏高</span>
             </div>
             <div class="price-row">
               <span id="profPrice" class="big-price mono">$0.00</span>
               <span id="profPct" class="pct-pill mono">+0.00%</span>
               <span class="meta-kv">量比 <strong id="profVolRatio" class="mono">1.00x</strong></span>
+              <span class="meta-kv">RS(63D) <strong id="profRs63" class="mono">--</strong></span>
               <a id="profTvBtn" href="#" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📊 TradingView 圖表 ↗</a>
             </div>
 
@@ -146,6 +128,35 @@
                 <span class="text-bear">PUT <strong id="profPutFlowPct">50%</strong>（<span id="profPutVol">0</span> 張）</span>
               </div>
             </div>
+
+            <!-- Quant Structure & Risk Strip -->
+            <div class="quant-strip mono" id="quantStructureGrid">
+              <div class="q-cell">
+                <span class="q-lbl">IV / HV20 貴平</span>
+                <strong id="profIvHv">--</strong>
+              </div>
+              <div class="q-cell">
+                <span class="q-lbl">Call Wall 阻力</span>
+                <strong id="profCallWall" class="text-bear">--</strong>
+              </div>
+              <div class="q-cell">
+                <span class="q-lbl">Put Wall 支撐</span>
+                <strong id="profPutWall" class="text-bull">--</strong>
+              </div>
+              <div class="q-cell">
+                <span class="q-lbl">Max Pain 痛點</span>
+                <strong id="profMaxPain" class="text-gold">--</strong>
+              </div>
+              <div class="q-cell">
+                <span class="q-lbl">ATR 參考止損</span>
+                <strong id="profStopLoss">--</strong>
+              </div>
+              <div class="q-cell">
+                <span class="q-lbl">下一次財報日</span>
+                <strong id="profEarnings">--</strong>
+              </div>
+            </div>
+            <div id="profStrategyHint" class="strategy-hint hidden"></div>
           </div>
 
           <div class="hero-right">
@@ -168,7 +179,7 @@
             <div class="panel-head">
               <div>
                 <h3>⚡ 機構異動大單 (Call / Put)</h3>
-                <p class="panel-sub">Vol/OI ≥ 1.5x 且單合約成交額 ≥ $100K</p>
+                <p class="panel-sub">OI ≥ 10｜Vol/OI ≥ 1.5x｜中價成交額 ≥ $100K</p>
               </div>
               <div class="mini-switch" id="unusualSideSwitch">
                 <button class="mini-btn active" data-side="CALL">Call 看漲</button>
@@ -183,7 +194,7 @@
             <div class="panel-head">
               <div>
                 <h3>🎯 21–45 天微價內波段建議</h3>
-                <p class="panel-sub">Delta 穩健、時間損耗低之波段主力合約</p>
+                <p class="panel-sub">優選緊密價差、Delta 穩健、附 IV 貴平與財報防雷</p>
               </div>
               <span class="tag tag-cyan">Swing ITM</span>
             </div>
@@ -195,7 +206,7 @@
             <div class="panel-head">
               <div>
                 <h3>🔥 小資金高爆發 OTM 精選</h3>
-                <p class="panel-sub">14–35 DTE｜輕微價外 2–8%｜單價 ≤ $3.50</p>
+                <p class="panel-sub">14–35 DTE｜輕微價外 2–8%｜中價 ≤ $3.50</p>
               </div>
               <div class="mini-switch" id="smallOtmSideSwitch">
                 <button class="mini-btn active" data-side="CALL">Call</button>
@@ -214,23 +225,21 @@
         <div class="radar-header-top">
           <div>
             <h2>📡 每日美股多維雷達戰情榜</h2>
-            <p class="muted">點擊卡片「深入剖析」可即時切換完整 Call/Put 籌碼報告；點擊「模擬損益」可直接計算該合約盈虧曲線。</p>
+            <p class="muted">點擊「深入剖析」切換完整 Call/Put 籌碼與牆位；點擊「模擬損益」或「價差模擬」直接試算盈虧曲線。</p>
           </div>
           <div class="radar-kpi-row">
             <div class="kpi-mini"><span class="kpi-label">五維共振</span><strong id="kpiR1" class="mono">0</strong></div>
             <div class="kpi-mini"><span class="kpi-label">機構大單</span><strong id="kpiR2" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">小資Call</span><strong id="kpiR3" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">小資Put</span><strong id="kpiR4Put" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">Put大單</span><strong id="kpiPut" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">小資OTM</span><strong id="kpiR3" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">Put異動</span><strong id="kpiPut" class="mono">0</strong></div>
           </div>
         </div>
 
         <div class="filter-pills" id="radarFilterPills">
           <button class="filter-pill active" data-board="radar2">⚡ 雷達二：機構大額異動榜</button>
-          <button class="filter-pill" data-board="radar3">🔥 雷達三：小資金 OTM Call 榜</button>
-          <button class="filter-pill" data-board="smallOtmPutRadar">🐻 雷達四：小資金 OTM Put 榜</button>
+          <button class="filter-pill" data-board="radar3">🔥 雷達三：小資金 OTM 爆發榜</button>
           <button class="filter-pill" data-board="radar1">🚀 雷達一：五維量價共振</button>
-          <button class="filter-pill" data-board="putRadar">📉 Put 機構大單榜</button>
+          <button class="filter-pill" data-board="putRadar">🐻 Put 大單看跌異動</button>
           <button class="filter-pill" data-board="allTickers">📋 全庫爆發評分排行</button>
         </div>
       </div>
@@ -238,22 +247,43 @@
       <div id="radarCardsGrid" class="radar-grid"></div>
     </section>
 
-    <!-- ==================== TAB 3: INTERACTIVE P&L SIMULATOR ==================== -->
+    <!-- ==================== TAB 3: HK 5-DIM BREAKOUTS ==================== -->
+    <section id="tab-hk" class="tab-panel">
+      <div class="card radar-header-card">
+        <div class="radar-header-top">
+          <div>
+            <h2>🇭🇰 港股五維量價共振 ＋ Top 30 期權／牛證戰情榜</h2>
+            <p class="muted" id="hkMetaDesc">收市 &gt; EMA50 &gt; SMA200｜強陽收市(≥60%)｜破 20 日高｜量比 ≥ 1.5x｜前 3 日 VCP 縮量</p>
+          </div>
+          <div class="radar-kpi-row">
+            <div class="kpi-mini"><span class="kpi-label">交易日</span><strong id="hkKpiDate" class="mono" style="font-size:13px">--</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">大市燈號</span><strong id="hkKpiRegime" style="font-size:13px">--</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">掃描股數</span><strong id="hkKpiScanned" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">今日命中</span><strong id="hkKpiHits" class="mono">0</strong></div>
+          </div>
+        </div>
+      </div>
+      <div id="hkCardsGrid" class="radar-grid"></div>
+    </section>
+
+    <!-- ==================== TAB 4: INTERACTIVE P&L & SPREAD SIMULATOR ==================== -->
     <section id="tab-simulator" class="tab-panel">
       <div class="sim-layout">
         <!-- Left Controls -->
         <div class="card sim-controls">
           <div class="sim-head">
             <div>
-              <h2>🧮 期權損益模擬計算機</h2>
-              <p class="muted" id="simLoadedLabel">支援自訂任何合約參數，或從分析器一鍵帶入</p>
+              <h2>🧮 期權損益與垂直價差模擬器</h2>
+              <p class="muted" id="simLoadedLabel">支援單腿買賣與 Bull Call / Bear Put 垂直價差，自動估算 PoP 勝率與 ±1σ 波幅區間</p>
             </div>
             <button id="simResetBtn" class="btn btn-sm btn-outline">重設範例</button>
           </div>
 
-          <div class="strategy-toggle" id="simStrategyGroup">
+          <div class="strategy-toggle strategy-toggle-6" id="simStrategyGroup">
             <button class="strat-btn active" data-strat="LONG_CALL">買入 Call<small>看漲爆發</small></button>
             <button class="strat-btn" data-strat="LONG_PUT">買入 Put<small>看跌對沖</small></button>
+            <button class="strat-btn" data-strat="BULL_CALL_SPREAD">牛市價差<small>防IV Crush</small></button>
+            <button class="strat-btn" data-strat="BEAR_PUT_SPREAD">熊市價差<small>低成本看跌</small></button>
             <button class="strat-btn" data-strat="SHORT_CALL">賣出 Call<small>備兌收租</small></button>
             <button class="strat-btn" data-strat="SHORT_PUT">賣出 Put<small>接貨收租</small></button>
           </div>
@@ -264,11 +294,11 @@
               <input type="number" id="simSpot" step="0.01" min="0.01" value="130.00" />
             </label>
             <label class="field">
-              <span>行權價 Strike ($)</span>
+              <span id="simStrike1Label">行權價 Strike ($)</span>
               <input type="number" id="simStrike" step="0.5" min="0.5" value="135.00" />
             </label>
             <label class="field">
-              <span>期權單價 Premium ($)</span>
+              <span id="simPrem1Label">期權單價 Premium ($)</span>
               <input type="number" id="simPremium" step="0.05" min="0.01" value="3.20" />
             </label>
             <label class="field">
@@ -285,6 +315,21 @@
             </label>
           </div>
 
+          <!-- Second leg inputs for Vertical Spreads -->
+          <div id="simSpreadFields" class="spread-fields hidden">
+            <div class="spread-banner">📐 第二腿（賣出封頂減成本、對沖 IV Crush 與時間損耗）</div>
+            <div class="form-grid">
+              <label class="field">
+                <span id="simStrike2Label">賣出腿行權價 Strike 2 ($)</span>
+                <input type="number" id="simStrike2" step="0.5" min="0.5" value="145.00" />
+              </label>
+              <label class="field">
+                <span id="simPrem2Label">賣出腿權利金 Premium 2 ($)</span>
+                <input type="number" id="simPremium2" step="0.05" min="0.01" value="1.15" />
+              </label>
+            </div>
+          </div>
+
           <div class="slider-group">
             <div class="slider-top">
               <span>模擬時間點（觀察中途時間價值損耗）</span>
@@ -295,7 +340,7 @@
 
           <!-- Greeks Strip -->
           <div class="greeks-box">
-            <div class="greeks-title">Black-Scholes 理論希臘字母估算（單張）</div>
+            <div class="greeks-title">Black-Scholes 理論希臘字母估算（整組倉位）</div>
             <div class="greeks-grid mono">
               <div class="greek-item"><span>Delta</span><strong id="gDelta">--</strong></div>
               <div class="greek-item"><span>Gamma</span><strong id="gGamma">--</strong></div>
@@ -309,7 +354,7 @@
         <div class="sim-visuals">
           <div class="kpi-cards-4">
             <div class="card kpi-box">
-              <span class="kpi-title">總成本 / 保證金參考</span>
+              <span class="kpi-title">淨成本 / 最大回報</span>
               <strong id="simCostVal" class="kpi-num mono">$320</strong>
               <span id="simCostSub" class="kpi-sub">1 張 × 100 股</span>
             </div>
@@ -319,9 +364,9 @@
               <span id="simBeSub" class="kpi-sub">需變動 +6.31%</span>
             </div>
             <div class="card kpi-box">
-              <span class="kpi-title">最大理論虧損</span>
-              <strong id="simMaxLossVal" class="kpi-num mono text-bear">-$320</strong>
-              <span id="simMaxLossSub" class="kpi-sub">風險鎖定</span>
+              <span class="kpi-title">到期勝率估算 (PoP)</span>
+              <strong id="simPopVal" class="kpi-num mono text-cyan">--%</strong>
+              <span id="simPopSub" class="kpi-sub">±1σ 隱含區間 --</span>
             </div>
             <div class="card kpi-box">
               <span class="kpi-title">正股順向 +10% 預期回報</span>
@@ -334,12 +379,13 @@
           <div class="card chart-card">
             <div class="chart-header">
               <div>
-                <h3>到期日損益曲線 vs 中途理論曲線</h3>
+                <h3>到期日損益曲線 vs 中途理論曲線（含 ±1σ 市場隱含波幅區間）</h3>
                 <p class="muted">移動滑鼠或手指觸控圖表，即時檢視不同正股價格下的盈虧金額與倍數回報</p>
               </div>
               <div class="chart-legend">
                 <span class="legend-item"><i class="lg-line lg-exp"></i>到期日損益</span>
                 <span class="legend-item"><i class="lg-line lg-mid"></i>中途理論價</span>
+                <span class="legend-item"><i class="lg-band"></i>±1σ 隱含區間</span>
               </div>
             </div>
 
@@ -370,60 +416,62 @@
         </div>
       </div>
     </section>
+
+    <!-- ==================== TAB 5: 2Y BACKTEST & SIGNAL PERFORMANCE TRACKER ==================== -->
+    <section id="tab-performance" class="tab-panel">
+      <div class="card radar-header-card">
+        <div class="radar-header-top">
+          <div>
+            <h2>📈 五維策略 2 年歷史回測 ＋ 近 15 日實盤訊號追蹤</h2>
+            <p class="muted">嚴格無未來函數 Walk-Forward 回測（對比加入「收市強度 ≥ 60% 防上影線」前後 10 日表現），並自動追蹤近期所有推送訊號之實盤回報。</p>
+          </div>
+        </div>
+        <div id="backtestSummaryGrid" class="bt-grid"></div>
+      </div>
+
+      <div class="card scenario-card" style="margin-top:16px">
+        <div class="radar-header-top" style="margin-bottom:12px">
+          <div>
+            <h3>📜 近 15 個交易日訊號實盤追蹤榜</h3>
+            <p class="muted" id="histSummaryLine">自動以最新收市價核對過往推送訊號表現</p>
+          </div>
+          <div class="mini-switch" id="histMarketSwitch">
+            <button class="mini-btn active" data-mkt="ALL">全部</button>
+            <button class="mini-btn" data-mkt="US">🇺🇸 美股</button>
+            <button class="mini-btn" data-mkt="HK">🇭🇰 港股</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="scenario-table mono">
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th>來源雷達</th>
+                <th>代碼／名稱</th>
+                <th>入選價</th>
+                <th>最新價</th>
+                <th>持有天數</th>
+                <th>實盤回報</th>
+                <th>訊號摘要</th>
+              </tr>
+            </thead>
+            <tbody id="signalHistoryTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <span>⚡ Options War Room｜由 AutoStockScreener 每日自動驅動</span>
+      <span>⚡ Quant War Room v2｜由 AutoStockScreener 每日自動驅動</span>
       <span class="muted">免責聲明：本系統僅供量化數據研究與教學參考，不構成任何投資建議。期權具高槓桿風險，請做好資金管理。</span>
     </div>
   </footer>
 
-  <!-- GitHub One-Click Refresh Token Modal -->
-  <div id="tokenModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <div class="modal-head">
-        <div>
-          <h3>🔑 設定手機一鍵雲端刷新</h3>
-          <p class="muted">Token 僅儲存在你目前這部手機／電腦瀏覽器內，絕不會上傳或寫入程式碼。</p>
-        </div>
-        <button id="modalCloseBtn" class="btn btn-sm btn-outline">✕</button>
-      </div>
-
-      <div class="modal-steps">
-        <div class="step-line"><b>步驟 1：</b>點下方按鈕開啟 GitHub，建立一個 Fine-grained Token。</div>
-        <div class="step-line"><b>步驟 2：</b>Repository access 選 <code>Only select repositories</code> → 選 <code>AutoStockScreener</code>。</div>
-        <div class="step-line"><b>步驟 3：</b>Permissions → Repository permissions → 將 <b>Actions</b> 設為 <b>Read and write</b> → 產生並貼上 Token。</div>
-        <div style="margin-top:8px">
-          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" class="btn btn-sm btn-outline">🔗 前往 GitHub 申請專用 Token ↗</a>
-        </div>
-      </div>
-
-      <div class="modal-form">
-        <label class="field">
-          <span>GitHub 倉庫（帳號/倉庫名）</span>
-          <input type="text" id="ghRepoInput" value="appleboyapplegirl12-pixel/AutoStockScreener" spellcheck="false" />
-        </label>
-        <label class="field">
-          <span>GitHub Fine-grained Token</span>
-          <input type="password" id="ghTokenInput" placeholder="github_pat_xxxxxxxxxxxxxxxx..." autocomplete="off" spellcheck="false" />
-        </label>
-      </div>
-
-      <div id="modalFeedback" class="modal-feedback hidden"></div>
-
-      <div class="modal-actions">
-        <button id="modalClearBtn" class="btn btn-sm btn-outline text-bear">清除 Token</button>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button id="modalSaveOnlyBtn" class="btn btn-sm btn-outline">僅儲存</button>
-          <button id="modalSaveAndRunBtn" class="btn btn-sm btn-primary">💾 儲存並立即刷新</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
-  <script src="data/us_options_data.js?v=20261215"></script>
-  <script src="app.js?v=20261215"></script>
+  <script src="data/us_options_data.js"></script>
+  <script src="data/hk_breakouts_data.js"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>
