@@ -11,6 +11,7 @@
   // -------------------------------------------------------------------------
   let DATA = null;
   let HK_DATA = null;
+  let uiBound = false;
   let currentTicker = null;
   let unusualSide = "CALL";
   let smallOtmSide = "CALL";
@@ -205,18 +206,36 @@
     calcStrategyGreeks,
   };
 
+  function showToast(msg, duration = 3400) {
+    const el = $("warRoomToast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => el.classList.remove("show"), duration);
+  }
+
   // -------------------------------------------------------------------------
-  // Data Loading (US + HK Dual Mode)
+  // Data Loading (US + HK Dual Mode with Cache-Bypass Refresh)
   // -------------------------------------------------------------------------
-  async function loadDashboardData() {
-    if (window.__OPTIONS_DASHBOARD_DATA__) DATA = window.__OPTIONS_DASHBOARD_DATA__;
-    if (window.__HK_BREAKOUTS_DATA__) HK_DATA = window.__HK_BREAKOUTS_DATA__;
+  async function loadDashboardData(bustCache = false) {
+    if (!bustCache) {
+      if (window.__OPTIONS_DASHBOARD_DATA__) DATA = window.__OPTIONS_DASHBOARD_DATA__;
+      if (window.__HK_BREAKOUTS_DATA__) HK_DATA = window.__HK_BREAKOUTS_DATA__;
+    }
 
     if (window.location && window.location.protocol && window.location.protocol.startsWith("http")) {
-      const ts = Date.now();
+      const bust = `ts=${Date.now()}&r=${Math.random().toString(36).slice(2, 8)}`;
+      const opts = {
+        cache: bustCache ? "reload" : "no-store",
+        headers: {
+          "Cache-Control": "no-cache, no-store, max-age=0",
+          Pragma: "no-cache",
+        },
+      };
       const [usRes, hkRes] = await Promise.allSettled([
-        fetch(`data/us_options_data.json?ts=${ts}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
-        fetch(`data/hk_breakouts_data.json?ts=${ts}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+        fetch(`data/us_options_data.json?${bust}`, opts).then((r) => (r.ok ? r.json() : null)),
+        fetch(`data/hk_breakouts_data.json?${bust}`, opts).then((r) => (r.ok ? r.json() : null)),
       ]);
       if (usRes.status === "fulfilled" && usRes.value) DATA = usRes.value;
       if (hkRes.status === "fulfilled" && hkRes.value) HK_DATA = hkRes.value;
@@ -248,6 +267,28 @@
     initUI();
   }
 
+  async function refreshDashboardData() {
+    const btn = $("btnRefreshSnapshot");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ 更新中...";
+    }
+    try {
+      await loadDashboardData(true);
+      const usDt = DATA?.meta?.tradeDate || "--";
+      const usGen = DATA?.meta?.generatedAtHKT ? ` (${DATA.meta.generatedAtHKT})` : "";
+      const hkDt = HK_DATA?.meta?.tradeDate || "--";
+      showToast(`✅ 已重新載入最新雲端快照｜美股 ${usDt}${usGen} · 港股 ${hkDt}`, 4200);
+    } catch (e) {
+      showToast(`❌ 重新整理失敗：${e.message || e}`, 4000);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "☁️ 重新整理";
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------
   // UI Initialization & Tab Switching
   // -------------------------------------------------------------------------
@@ -269,16 +310,21 @@
     $("kpiR3").textContent = (DATA.radar3 || []).length;
     $("kpiPut").textContent = (DATA.putRadar || []).length;
 
-    setupTabs();
-    setupSearch();
+    if (!uiBound) {
+      setupTabs();
+      setupSearch();
+      setupSideSwitches();
+      setupRadarFilters();
+      setupHistoryFilters();
+      setupSimulator();
+      const refreshBtn = $("btnRefreshSnapshot");
+      if (refreshBtn) refreshBtn.addEventListener("click", refreshDashboardData);
+      uiBound = true;
+    }
     setupHotChips();
-    setupSideSwitches();
-    setupRadarFilters();
-    setupHistoryFilters();
-    setupSimulator();
 
-    const initialTicker = pickDefaultTicker();
-    if (initialTicker) selectTicker(initialTicker);
+    const targetTicker = (currentTicker && DATA.tickers[currentTicker]) ? currentTicker : pickDefaultTicker();
+    if (targetTicker) selectTicker(targetTicker);
 
     renderRadarBoard(currentBoard);
     renderHkTab();

@@ -2,13 +2,17 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#060a13" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="QuantWarRoom" />
   <title>港美股量化選股與期權戰情室｜Options & Breakout War Room</title>
   <meta name="description" content="全自動港美股五維量價共振選股、美股期權異動大單、IV/HV貴平、財報IV Crush防雷、Call/Put Wall、垂直價差損益模擬與2年歷史回測戰情室。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=2" />
+  <link rel="stylesheet" href="styles.css?v=3" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -29,6 +33,7 @@
         <span class="pill pill-live"><span class="dot"></span><span id="metaDate">載入數據中...</span></span>
         <span class="pill pill-regime" id="metaRegime">🧭 大市偵測中...</span>
         <span class="pill pill-muted" id="metaCount">-- 隻深度期權庫</span>
+        <button id="btnRefreshSnapshot" type="button" class="btn btn-sm btn-primary">☁️ 重新整理</button>
       </div>
     </div>
 
@@ -469,9 +474,11 @@
     </div>
   </footer>
 
+  <div id="warRoomToast" class="wr-toast"></div>
+
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
   <script src="data/us_options_data.js"></script>
   <script src="data/hk_breakouts_data.js"></script>
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>
