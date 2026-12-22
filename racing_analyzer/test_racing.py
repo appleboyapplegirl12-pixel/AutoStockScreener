@@ -314,6 +314,222 @@ class TestRacingModelV2(unittest.TestCase):
         self.assertTrue(any("僅跑1仗" in x for x in bk["anchor_risk_flags"]))
         self.assertTrue(any("初出新馬" in x for x in bk["anchor_risk_flags"]))
 
+    def test_weather_track_parsers_and_specs(self) -> None:
+        from weather_track import (
+            classify_going_condition,
+            evaluate_straight_wind_effect,
+            get_course_spec,
+            parse_hkjc_track_conditions_html,
+            parse_hko_fnd,
+            parse_hko_rhrread,
+            parse_hko_warnsum,
+            parse_open_meteo_race_window,
+            penetrometer_to_going,
+        )
+
+        # Official HKJC course geometry
+        st_c3 = get_course_spec("ST", "草地", "C+3")
+        self.assertEqual(st_c3["width_m"], 18.3)
+        self.assertEqual(st_c3["straight_m"], 430)
+        hv_c = get_course_spec("HV", "草地", "C")
+        self.assertEqual(hv_c["width_m"], 22.5)
+        self.assertEqual(hv_c["straight_m"], 334)
+        awt = get_course_spec("ST", "全天候跑道", "AWT")
+        self.assertEqual(awt["straight_m"], 365)
+
+        # Penetrometer thresholds
+        self.assertEqual(penetrometer_to_going(2.42), "快地")
+        self.assertEqual(penetrometer_to_going(2.70), "好至快地")
+        self.assertEqual(penetrometer_to_going(2.88), "好地")
+        self.assertEqual(penetrometer_to_going(3.15), "好至黏地")
+        self.assertEqual(penetrometer_to_going(3.40), "黏地")
+        self.assertEqual(penetrometer_to_going(3.70), "黏至軟地")
+
+        # HKO parsers
+        rhr = parse_hko_rhrread(
+            {
+                "temperature": {"data": [{"place": "沙田", "value": 24}, {"place": "跑馬地", "value": 25}]},
+                "rainfall": {"data": [{"place": "沙田", "max": 3.5}, {"place": "灣仔", "max": 0.0}]},
+                "humidity": {"data": [{"place": "香港天文台", "value": 82}]},
+                "warningMessage": ["雷暴警告現正生效。"],
+            },
+            venue_code="ST",
+        )
+        self.assertEqual(rhr["temp_c"], 24.0)
+        self.assertEqual(rhr["rain_1h_mm"], 3.5)
+        self.assertEqual(rhr["humidity_pct"], 82.0)
+
+        fnd = parse_hko_fnd(
+            {
+                "generalSituation": "一道低壓槽帶來驟雨",
+                "weatherForecast": [
+                    {
+                        "forecastDate": "20261223",
+                        "forecastWeather": "多雲，有幾陣驟雨。",
+                        "forecastWind": "西南風4至5級。",
+                        "forecastMintemp": {"value": 18},
+                        "forecastMaxtemp": {"value": 23},
+                        "PSR": "高",
+                    }
+                ],
+            },
+            target_date="2026-12-23",
+        )
+        self.assertEqual(fnd["psr"], "高")
+        self.assertEqual(fnd["psr_rain_prob_est"], 75)
+
+        warns = parse_hko_warnsum(
+            {
+                "WRAINA": {"name": "黃色暴雨警告信號", "code": "WRAINA", "actionCode": "ISSUE"},
+                "WCOLD": {"name": "寒冷天氣警告", "code": "WCOLD", "actionCode": "CANCEL"},
+            }
+        )
+        self.assertTrue(warns["has_rain_or_storm_warning"])
+        self.assertEqual(len(warns["active_warnings"]), 1)
+
+        # Open-Meteo race window & Sha Tin straight headwind vs tailwind
+        om = parse_open_meteo_race_window(
+            {
+                "hourly": {
+                    "time": [f"2026-12-23T{h:02d}:00" for h in range(24)],
+                    "temperature_2m": [20.0] * 24,
+                    "relative_humidity_2m": [85] * 24,
+                    "precipitation_probability": [70 if 18 <= h <= 23 else 10 for h in range(24)],
+                    "precipitation": [2.0 if 18 <= h <= 22 else 0.0 for h in range(24)],
+                    "wind_speed_10m": [28.0] * 24,
+                    "wind_direction_10m": [225.0] * 24,  # SW wind = headwind on ST straight
+                }
+            },
+            meeting_date="2026-12-23",
+            post_times=["19:15", "22:50"],
+            venue_code="ST",
+        )
+        self.assertEqual(om["rain_prob_max_pct"], 70)
+        self.assertAlmostEqual(om["rain_window_mm"], 10.0)
+        self.assertEqual(om["wind_effect"], "直路逆風")
+        self.assertEqual(om["wind_impact_level"], 2)
+
+        tail = evaluate_straight_wind_effect("ST", 26.0, 45.0)
+        self.assertEqual(tail["effect"], "直路順風")
+
+        # HKJC Track Condition HTML parser
+        html_sample = (
+            "<div>草地跑道：好至黏地，度地儀指數 3.12。全天候跑道：濕慢地，硬度計指數 64.5。"
+            "過去24小時雨量 18.5 毫米，灑水量 0 毫米。</div>"
+        )
+        hkjc = parse_hkjc_track_conditions_html(html_sample)
+        self.assertEqual(hkjc["turf_going"], "好至黏地")
+        self.assertEqual(hkjc["awt_going"], "濕慢地")
+        self.assertAlmostEqual(hkjc["penetrometer"], 3.12)
+        self.assertAlmostEqual(hkjc["clegg_hammer"], 64.5)
+        self.assertAlmostEqual(hkjc["hkjc_rain_mm"], 18.5)
+
+        # Going classification upgrades wetness when heavy rain is forecast
+        gc = classify_going_condition("好地", surface="草地", rain_mm_window=12.0, has_rain_warning=True)
+        self.assertEqual(gc["wetness_level"], 2)
+        self.assertTrue(gc["is_affected_going"])
+
+    def test_weather_track_model_integration_and_wet_guardrails(self) -> None:
+        from weather_track import compile_weather_track_summary
+
+        # Build history: Horse A won on 黏地 (proven wet), Horse B only ran on 好地 (unproven wet)
+        hist_results = [
+            {
+                "date": "2026-11-10",
+                "venue_code": "ST",
+                "surface": "草地",
+                "track": "C",
+                "going": "黏地",
+                "distance": 1400,
+                "race_no": 1,
+                "field_size": 12,
+                "place": 1,
+                "horse_name": "濕地專家",
+                "brand_no": "W001",
+                "jockey": "潘頓",
+                "trainer": "蔡約翰",
+                "draw": 3,
+                "running_pos": "4 4 3 1",
+                "win_odds": 4.0,
+            },
+            {
+                "date": "2026-11-10",
+                "venue_code": "ST",
+                "surface": "草地",
+                "track": "C",
+                "going": "好地",
+                "distance": 1400,
+                "race_no": 2,
+                "field_size": 12,
+                "place": 1,
+                "horse_name": "乾地霸王",
+                "brand_no": "D001",
+                "jockey": "潘頓",
+                "trainer": "蔡約翰",
+                "draw": 3,
+                "running_pos": "1 1 1 1",
+                "win_odds": 2.2,
+            },
+            {
+                "date": "2026-11-24",
+                "venue_code": "ST",
+                "surface": "草地",
+                "track": "C",
+                "going": "好地",
+                "distance": 1400,
+                "race_no": 2,
+                "field_size": 12,
+                "place": 1,
+                "horse_name": "乾地霸王",
+                "brand_no": "D001",
+                "jockey": "潘頓",
+                "trainer": "蔡約翰",
+                "draw": 2,
+                "running_pos": "1 1 1 1",
+                "win_odds": 2.0,
+            },
+        ]
+        hstats = build_history_stats(hist_results)
+        wt_wet = compile_weather_track_summary(
+            venue_code="ST",
+            meeting_date="2026-12-23",
+            dominant_track="C",
+            racecard_turf_going="黏地",
+            hko_warnings={"active_warnings": [{"code": "WRAINA", "name": "黃色暴雨警告信號"}], "has_rain_or_storm_warning": True},
+        )
+        wet_race = {
+            "race_no": 4,
+            "race_name": "大雨泥濘讓賽",
+            "post_time": "14:30",
+            "venue": "沙田",
+            "venue_code": "ST",
+            "surface": "草地",
+            "track": "C",
+            "going": "黏地",
+            "distance": 1400,
+            "race_class": "第三班",
+            "rating_band": "80-60",
+            "runners": [
+                {"horse_no": 1, "horse_name": "乾地霸王", "brand_no": "D001", "draw": 2, "weight": 128, "jockey": "潘頓", "trainer": "蔡約翰", "last6": ["1", "1", "2", "1"], "rating": 78, "rating_change": 0},
+                {"horse_no": 2, "horse_name": "濕地專家", "brand_no": "W001", "draw": 3, "weight": 128, "jockey": "潘頓", "trainer": "蔡約翰", "last6": ["3", "2", "1", "4"], "rating": 75, "rating_change": 0},
+                {"horse_no": 3, "horse_name": "普通甲", "brand_no": "N001", "draw": 8, "weight": 125, "jockey": "布文", "trainer": "呂健威", "last6": ["6", "7", "8", "5"], "rating": 68, "rating_change": -2},
+                {"horse_no": 4, "horse_name": "普通乙", "brand_no": "N002", "draw": 10, "weight": 122, "jockey": "田泰安", "trainer": "告東尼", "last6": ["9", "8", "7", "6"], "rating": 65, "rating_change": -2},
+            ],
+        }
+        res = analyze_race(wet_race, hstats, weather_track=wt_wet)
+        self.assertEqual(res["track_profile"]["wetness_level"], 2)
+        self.assertEqual(res["track_profile"]["width_m"], 21.3)
+
+        by_name = {r["horse_name"]: r for r in res["runners"]}
+        wet_tags = [t["text"] for t in by_name["濕地專家"]["tags"]]
+        self.assertIn("🌧️ 變化地有實績", wet_tags)
+        self.assertTrue(by_name["乾地霸王"]["is_wet_unproven"])
+
+        # Anchor guardrail must flag storm warning & wet-unproven banker
+        bk = res["recommendations"]["banker"]
+        self.assertFalse(bk["is_safe_anchor"])
+        self.assertTrue(any("暴雨／風暴警告" in x for x in bk["anchor_risk_flags"]))
+
 
 if __name__ == "__main__":
     unittest.main()

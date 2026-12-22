@@ -168,10 +168,249 @@ function renderAll() {
     )
     .join("");
 
+  renderWeatherTrackCard();
   renderRaceDetail(CURRENT_RACE_NO);
   renderBestBets();
   renderLeaderboards();
   renderBacktest();
+}
+
+function _degreesToCompassZH(deg) {
+  if (deg === null || deg === undefined || Number.isNaN(Number(deg))) return "";
+  const dirs = ["北風", "東北風", "東風", "東南風", "南風", "西南風", "西風", "西北風"];
+  const idx = Math.floor((((Number(deg) % 360) + 360) % 360 + 22.5) / 45) % 8;
+  return dirs[idx];
+}
+
+function renderWeatherTrackCard() {
+  const box = document.getElementById("weather-track-card");
+  if (!box) return;
+  const wt = RACING_DATA?.weather_track;
+  if (!wt) {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "block";
+
+  const w = wt.weather || {};
+  const t = wt.track || {};
+  const spec = t.course_spec || {};
+  const warns = w.active_warnings || [];
+
+  const tempStr =
+    w.temp_c !== null && w.temp_c !== undefined
+      ? `${Number(w.temp_c).toFixed(1)}°C`
+      : (w.forecast_temp_min_c != null && w.forecast_temp_max_c != null
+          ? `${w.forecast_temp_min_c}–${w.forecast_temp_max_c}°C`
+          : "暫無實測");
+  const humStr = w.humidity_pct != null ? `濕度 ${Math.round(w.humidity_pct)}%` : "";
+  const rain1hStr = w.rain_1h_mm != null ? `近1小時雨量 ${Number(w.rain_1h_mm).toFixed(1)}mm` : "";
+  const nowSub = [w.temp_station ? `${w.temp_station}測站` : "", humStr, rain1hStr].filter(Boolean).join(" · ") || "點擊右側即時抓取天文台實況";
+
+  const rainProb = w.rain_prob_pct != null ? Math.round(Number(w.rain_prob_pct)) : null;
+  const rainTone = rainProb != null && rainProb >= 60 ? "text-neg" : (rainProb != null && rainProb >= 40 ? "text-gold" : "text-pos");
+  const fcMain =
+    rainProb != null
+      ? `<span class="${rainTone}">降雨率 ${rainProb}%</span>${w.rain_window_mm ? ` · ${Number(w.rain_window_mm).toFixed(1)}mm` : ""}`
+      : (w.psr ? `顯著降雨：${esc(w.psr)}` : (w.forecast_desc ? esc(w.forecast_desc.slice(0, 14)) : "暫無預報"));
+  const fcRange =
+    w.forecast_temp_min_c != null && w.forecast_temp_max_c != null
+      ? `${w.forecast_temp_min_c}–${w.forecast_temp_max_c}°C`
+      : "";
+  const fcSub = [w.window_label || "", fcRange, w.forecast_desc || ""].filter(Boolean).join(" · ") || "賽時降雨與溫度預報";
+
+  const windMain =
+    w.wind_speed_kmh != null
+      ? `${esc(w.wind_dir_zh || "")} ${Math.round(Number(w.wind_speed_kmh))} km/h`
+      : (w.forecast_wind ? esc(w.forecast_wind.slice(0, 14)) : "待更新");
+  const windSub = w.wind_note || w.forecast_wind || "賽道風向與直路順逆風評估";
+
+  const goingTone = t.turf_tone || "emerald";
+  const goingBadge = `<span class="tag tag-${esc(goingTone)}">${esc(t.turf_going || "好地")}</span>`;
+  const awtBadge = t.has_awt_races && t.awt_going ? ` <span class="tag tag-slate">泥:${esc(t.awt_going)}</span>` : "";
+  const readings = [];
+  if (t.penetrometer != null) readings.push(`度地儀 ${Number(t.penetrometer).toFixed(2)}`);
+  if (t.clegg_hammer != null) readings.push(`泥地硬度 ${Number(t.clegg_hammer).toFixed(1)}`);
+  if (w.rain_24h_mm != null && Number(w.rain_24h_mm) > 0) readings.push(`24h雨量 ${Number(w.rain_24h_mm).toFixed(1)}mm`);
+  if (t.watering_mm != null && Number(t.watering_mm) > 0) readings.push(`灑水 ${Number(t.watering_mm).toFixed(1)}mm`);
+  const specDims = spec.width_m ? `闊 ${spec.width_m}m · 直路 ${spec.straight_m}m（${spec.narrowness || ""}）` : "";
+  const trackSub = [spec.label || "", specDims, readings.join(" · ")].filter(Boolean).join(" · ");
+
+  const warnBadges = warns.length
+    ? warns.map((x) => `<span class="tag tag-rose">⚠️ ${esc(x.name)}</span>`).join(" ")
+    : "";
+  const srcText = (wt.sources || []).length ? wt.sources.join(" + ") : "馬會跑道規格庫";
+  const noteCls =
+    w.has_rain_or_storm_warning || (t.turf_wetness_level || 0) >= 2
+      ? "alert"
+      : ((t.turf_wetness_level || 0) === 1 ? "wet" : "");
+  const noteParts = [spec.bias_summary, t.rain_alert].filter(Boolean);
+
+  box.innerHTML = `
+    <div class="card-title" style="margin-bottom:10px; flex-wrap:wrap;">
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span>🌤️ 馬場天氣與賽道狀況（${esc(wt.venue || "")}）</span>
+        ${warnBadges}
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span class="text-muted" style="font-size:11px;">來源：${esc(srcText)}</span>
+        <button id="btn-refresh-weather" type="button" class="btn btn-sm" onclick="refreshLiveWeatherClient()">🌦️ 即時刷新天氣</button>
+      </div>
+    </div>
+    <div class="env-grid">
+      <div class="env-box">
+        <div class="env-label">🌡️ 馬場實時天氣（天文台）</div>
+        <div class="env-val">${esc(tempStr)}</div>
+        <div class="env-sub">${esc(nowSub)}</div>
+      </div>
+      <div class="env-box">
+        <div class="env-label">🌧️ 賽時降雨與溫度預報</div>
+        <div class="env-val">${fcMain}</div>
+        <div class="env-sub">${esc(fcSub)}</div>
+      </div>
+      <div class="env-box">
+        <div class="env-label">💨 風向與直路影響</div>
+        <div class="env-val">${windMain}</div>
+        <div class="env-sub">${esc(windSub)}</div>
+      </div>
+      <div class="env-box">
+        <div class="env-label">🌿 官方掛牌與賽道規格</div>
+        <div class="env-val">${goingBadge}${awtBadge}</div>
+        <div class="env-sub">${esc(trackSub)}</div>
+      </div>
+    </div>
+    ${noteParts.length ? `<div class="track-note-bar ${noteCls}"><b>🧭 賽道策略提示：</b>${esc(noteParts.join("；"))}</div>` : ""}
+  `;
+}
+
+async function refreshLiveWeatherClient() {
+  if (!RACING_DATA?.weather_track) return;
+  const btn = document.getElementById("btn-refresh-weather");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ 讀取天文台...";
+  }
+  const wt = RACING_DATA.weather_track;
+  const vc = (wt.venue_code || RACING_DATA?.meeting?.venue_code || "ST").toUpperCase();
+  const meetingDate = wt.meeting_date || RACING_DATA?.meeting?.date || "";
+  const isHV = vc === "HV";
+  const lat = isHV ? 22.2735 : 22.3999;
+  const lon = isHV ? 114.1822 : 114.2059;
+  const tempStations = isHV ? ["跑馬地", "香港公園", "黃竹坑", "香港天文台"] : ["沙田", "大埔", "將軍澳", "香港天文台"];
+  const rainDistricts = isHV ? ["灣仔", "中西區", "東區"] : ["沙田", "大埔", "黃大仙"];
+  const sources = [];
+
+  try {
+    const [rhrRes, fndRes, warnRes, omRes] = await Promise.allSettled([
+      fetch("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=tc").then((r) => r.json()),
+      fetch("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=tc").then((r) => r.json()),
+      fetch("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=tc").then((r) => r.json()),
+      fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,wind_speed_10m,wind_direction_10m&timezone=Asia%2FHong_Kong&forecast_days=7`
+      ).then((r) => r.json()),
+    ]);
+
+    const w = wt.weather || (wt.weather = {});
+    if (rhrRes.status === "fulfilled" && rhrRes.value) {
+      const rhr = rhrRes.value;
+      const tList = rhr.temperature?.data || [];
+      const tMap = Object.fromEntries(tList.map((x) => [x.place, Number(x.value)]));
+      for (const st of tempStations) {
+        if (Number.isFinite(tMap[st])) {
+          w.temp_c = tMap[st];
+          w.temp_station = st;
+          break;
+        }
+      }
+      const rList = rhr.rainfall?.data || [];
+      const rMap = Object.fromEntries(rList.map((x) => [x.place, Number(x.max)]));
+      for (const dist of rainDistricts) {
+        if (Number.isFinite(rMap[dist])) {
+          w.rain_1h_mm = rMap[dist];
+          w.rain_district = dist;
+          break;
+        }
+      }
+      const rhVal = rhr.humidity?.data?.[0]?.value;
+      if (Number.isFinite(Number(rhVal))) w.humidity_pct = Number(rhVal);
+      sources.push("天文台實測(即時)");
+    }
+
+    if (fndRes.status === "fulfilled" && fndRes.value?.weatherForecast?.length) {
+      const ymd = String(meetingDate).replace(/\D/g, "").slice(0, 8);
+      const fc = fndRes.value.weatherForecast.find((x) => x.forecastDate === ymd) || fndRes.value.weatherForecast[0];
+      if (fc) {
+        w.forecast_desc = fc.forecastWeather || w.forecast_desc;
+        w.forecast_wind = fc.forecastWind || w.forecast_wind;
+        w.psr = fc.PSR || w.psr;
+        if (fc.forecastMintemp?.value != null) w.forecast_temp_min_c = Number(fc.forecastMintemp.value);
+        if (fc.forecastMaxtemp?.value != null) w.forecast_temp_max_c = Number(fc.forecastMaxtemp.value);
+        sources.push("天文台預報");
+      }
+    }
+
+    if (warnRes.status === "fulfilled" && warnRes.value && typeof warnRes.value === "object") {
+      const active = [];
+      let storm = false;
+      for (const [k, v] of Object.entries(warnRes.value)) {
+        if (!v || typeof v !== "object" || !v.name || v.actionCode === "CANCEL") continue;
+        active.push({ code: v.code || k, name: v.name });
+        if (/暴雨|雷暴|熱帶氣旋|風球|季候風/.test(v.name)) storm = true;
+      }
+      w.active_warnings = active;
+      w.has_rain_or_storm_warning = storm;
+    }
+
+    if (omRes.status === "fulfilled" && omRes.value?.hourly?.time?.length) {
+      const h = omRes.value.hourly;
+      const startH = isHV ? 18 : 12;
+      const endH = isHV ? 23 : 18;
+      const probs = [], precs = [], wspds = [], wdirs = [], temps = [];
+      for (let i = 0; i < h.time.length; i++) {
+        const ts = String(h.time[i]);
+        if (meetingDate && !ts.startsWith(meetingDate.slice(0, 10))) continue;
+        const hr = Number(ts.slice(11, 13));
+        if (hr >= startH && hr <= endH) {
+          if (h.precipitation_probability?.[i] != null) probs.push(Number(h.precipitation_probability[i]));
+          if (h.precipitation?.[i] != null) precs.push(Number(h.precipitation[i]));
+          if (h.wind_speed_10m?.[i] != null) wspds.push(Number(h.wind_speed_10m[i]));
+          if (h.wind_direction_10m?.[i] != null) wdirs.push(Number(h.wind_direction_10m[i]));
+          if (h.temperature_2m?.[i] != null) temps.push(Number(h.temperature_2m[i]));
+        }
+      }
+      if (probs.length) {
+        w.rain_prob_pct = Math.max(...probs);
+        w.rain_window_mm = +precs.reduce((a, b) => a + b, 0).toFixed(1);
+        w.window_label = `${String(startH).padStart(2, "0")}:00–${String(endH).padStart(2, "0")}:00 HKT`;
+        if (temps.length) {
+          w.forecast_temp_min_c = +Math.min(...temps).toFixed(1);
+          w.forecast_temp_max_c = +Math.max(...temps).toFixed(1);
+        }
+        if (wspds.length) {
+          w.wind_speed_kmh = +(wspds.reduce((a, b) => a + b, 0) / wspds.length).toFixed(1);
+          const midDir = wdirs[Math.floor(wdirs.length / 2)];
+          w.wind_dir_deg = midDir;
+          w.wind_dir_zh = _degreesToCompassZH(midDir);
+        }
+        sources.push("Open-Meteo");
+      }
+    }
+
+    if (sources.length) {
+      wt.sources = sources;
+      renderWeatherTrackCard();
+      showToast(`✅ 已即時更新${wt.venue || ""}馬場天文台與賽時天氣！`);
+    } else {
+      showToast("⚠️ 無法連線天文台／天氣 API，保留原快照數據");
+    }
+  } catch (e) {
+    showToast(`天氣更新失敗：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🌦️ 即時刷新天氣";
+    }
+  }
 }
 
 function selectRace(rno) {
@@ -675,16 +914,38 @@ function renderRaceDetail(raceNo) {
     })
     .join("");
 
+  const tp = race.track_profile || {};
+  const goingBadgeHtml = tp.going_label
+    ? `<span class="tag tag-${esc(tp.going_tone || "emerald")}" style="margin-left:4px;">${esc(tp.going_label)}</span>`
+    : "";
+  const dimsBadgeHtml = tp.width_m
+    ? `<span class="league-badge" style="margin-left:4px;">闊 ${tp.width_m}m · 直路 ${tp.straight_m}m</span>`
+    : "";
+  const raceTrackBarCls =
+    tp.has_rain_or_storm_warning || (tp.wetness_level || 0) >= 2
+      ? "alert"
+      : ((tp.wetness_level || 0) === 1 ? "wet" : "");
+  const raceTrackNoteHtml = tp.bias_note
+    ? `<div class="track-note-bar ${raceTrackBarCls}" style="margin-top:0; margin-bottom:14px;">
+         <b>🌿 本場賽道與場地提示：</b>${esc(tp.bias_note)}
+         ${tp.penetrometer != null ? ` ｜ <b>度地儀 ${Number(tp.penetrometer).toFixed(2)}</b>` : ""}
+         ${tp.clegg_hammer != null ? ` ｜ <b>泥地硬度 ${Number(tp.clegg_hammer).toFixed(1)}</b>` : ""}
+       </div>`
+    : "";
+
   document.getElementById("race-detail-container").innerHTML = `
     <div class="card">
       <div class="card-title" style="flex-wrap:wrap;">
         <span>第 ${race.race_no} 場 － ${esc(race.race_name)}（${esc(race.post_time)} HKT）${compBadgeHtml(race.competitiveness)}</span>
-        <div>
+        <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">
           <span class="league-badge">${esc(race.venue)} · ${esc(race.surface)} ${esc(race.track)}</span>
-          <span class="league-badge" style="margin-left:4px;">${race.distance}米 · ${esc(race.race_class)} (${esc(race.rating_band)})</span>
+          <span class="league-badge">${race.distance}米 · ${esc(race.race_class)} (${esc(race.rating_band)})</span>
+          ${dimsBadgeHtml}
+          ${goingBadgeHtml}
         </div>
       </div>
 
+      ${raceTrackNoteHtml}
       ${liveBanner}
 
       <div class="rec-grid">
@@ -788,7 +1049,7 @@ function renderBestBets() {
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
           <div>
             <div style="font-size:17px; font-weight:800; color:${isSafe ? "var(--gold)" : "var(--text)"};">${isSafe ? "🛡️" : "⚠️"} #${b.horse_no} ${esc(b.horse_name)}</div>
-            <div class="text-muted" style="font-size:11.5px;">${b.distance}米 · ${esc(b.race_class)} · ${esc(b.pace_type)}${liveOddsLine}</div>
+            <div class="text-muted" style="font-size:11.5px;">${b.distance}米 · ${esc(b.race_class)}${b.going ? ` · ${esc(b.going)}` : ""} · ${esc(b.pace_type)}${liveOddsLine}</div>
             <div style="margin-top:4px;">${safetyBadge}</div>
           </div>
           <div style="text-align:right;">
@@ -1399,7 +1660,7 @@ function recomputeBestBetsWithLiveOddsJS() {
     const liveMap = computeBlendedMarketForRace(race);
     const hasOdds = Object.keys(liveMap).length >= 2;
 
-    const rawBp = runners.map((r) => (liveMap[r.horse_no]?.blended ?? r.win_prob ?? 0.05));
+    const rawBp = runners.map((r) => (liveMap[r.horse_no]?.blendedP ?? r.win_prob ?? 0.05));
     const bpSum = rawBp.reduce((a, b) => a + b, 0) || 1;
     const normBp = rawBp.map((p) => p / bpSum);
     const liveEnt =
@@ -1428,6 +1689,9 @@ function recomputeBestBetsWithLiveOddsJS() {
     if (starts < 3) flags.push(`少賽經驗（僅跑${starts}仗）`);
     if (debutants >= 3) flags.push(`同場${debutants}匹初出新馬（未露底混戰）`);
     if (race.surface === "全天候跑道" && top.is_awt_debut) flags.push("首戰泥地無同場地實績");
+    const tp = race.track_profile || {};
+    if ((tp.wetness_level || 0) >= 2 && top.is_wet_unproven) flags.push("變化地／大雨變數（重心膽未有濕地實績）");
+    if (tp.has_rain_or_storm_warning) flags.push("天文台暴雨／風暴警告生效（臨場場地變數高）");
     if (top.post_win_heavy_weight) flags.push("上仗贏馬後負重磅／大幅加分");
     if (liveEnt >= 0.945) flags.push("實盤混戰（多匹勢均力敵）");
     if (hasOdds && (mktRank > 2 || (bkOdd && bkOdd >= 6.5))) {
@@ -1465,6 +1729,7 @@ function recomputeBestBetsWithLiveOddsJS() {
       post_time: race.post_time,
       distance: race.distance,
       race_class: race.race_class,
+      going: race.going || "",
       pace_type: race.pace?.type || "",
       competitiveness: race.competitiveness || "形勢均勻",
       confidence: conf,
