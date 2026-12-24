@@ -1,6 +1,8 @@
 /* HKJC Racing Quant v2 Mobile Dashboard Logic (10-Factor + Discounted Harville + OCR + Backtest) */
 
 let RACING_DATA = null;
+let POST_RACE_REVIEW = null;
+let EXPANDED_REVIEW_DATE = null;
 let CURRENT_RACE_NO = 1;
 let CURRENT_EXOTIC_POOL = "PQ"; // Q | PQ | TCE | F4 | QTT
 const MODEL_BLEND_WEIGHT = 0.35; // 35% Model + 65% De-vigged HKJC Market (validated walk-forward)
@@ -91,12 +93,20 @@ function hydrateAutoLiveOdds() {
 async function loadRacingSnapshot() {
   try {
     const bust = `t=${Date.now()}&r=${Math.random().toString(36).slice(2, 8)}`;
-    const resp = await fetch(`data/racing_snapshot.json?${bust}`, {
+    const fetchOpts = {
       cache: "reload",
       headers: { "Cache-Control": "no-cache, no-store, max-age=0", Pragma: "no-cache" },
-    });
+    };
+    const resp = await fetch(`data/racing_snapshot.json?${bust}`, fetchOpts);
     if (!resp.ok) throw new Error("無法載入賽馬分析快照 (data/racing_snapshot.json)");
     RACING_DATA = await resp.json();
+    POST_RACE_REVIEW = RACING_DATA?.post_race_review || null;
+    if (!POST_RACE_REVIEW) {
+      try {
+        const revResp = await fetch(`data/post_race_review.json?${bust}`, fetchOpts);
+        if (revResp.ok) POST_RACE_REVIEW = await revResp.json();
+      } catch (_) {}
+    }
     loadSavedOdds();
     hydrateAutoLiveOdds();
     renderAll();
@@ -127,6 +137,7 @@ function renderAll() {
   if (!RACING_DATA || !RACING_DATA.races?.length) {
     document.getElementById("race-detail-container").innerHTML =
       `<div class="card empty-state">馬會暫未公佈下一次賽馬日排位表（通常於賽前 2 日公佈）。</div>`;
+    renderPostRaceReview();
     renderBacktest();
     return;
   }
@@ -172,6 +183,7 @@ function renderAll() {
   renderRaceDetail(CURRENT_RACE_NO);
   renderBestBets();
   renderLeaderboards();
+  renderPostRaceReview();
   renderBacktest();
 }
 
@@ -1087,6 +1099,337 @@ function renderLeaderboards() {
   document.getElementById("trainer-tbody").innerHTML = renderRows(RACING_DATA.trainer_board);
 }
 
+function toggleReviewDay(dateStr) {
+  EXPANDED_REVIEW_DATE = EXPANDED_REVIEW_DATE === dateStr ? null : dateStr;
+  renderPostRaceReview();
+}
+
+function _signedNum(v, d = 2, suffix = "") {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(d)}${suffix}`;
+}
+
+function _tierGradeClass(tier) {
+  if (tier === "S") return "grade-S";
+  if (tier === "A") return "grade-A";
+  if (tier === "B") return "grade-B";
+  return "grade-C";
+}
+
+function renderPostRaceReview() {
+  const box = document.getElementById("post-race-review-container");
+  if (!box) return;
+  const rev = POST_RACE_REVIEW || RACING_DATA?.post_race_review;
+  if (!rev || !rev.ok) {
+    box.innerHTML = `<div class="card empty-state">尚未生成賽後檢討數據（data/post_race_review.json）。</div>`;
+    return;
+  }
+
+  const cum = rev.cumulative || {};
+  const pending = rev.pending_snapshots || [];
+  const daily = rev.daily_reviews || [];
+  const tiers = rev.tier_breakdown || [];
+  const evs = rev.ev_breakdown || [];
+  const curve = rev.equity_curve || [];
+  const cal = cum.calibration || {};
+
+  const pendingHtml = pending.length
+    ? `<div class="track-note-bar" style="margin-top:0; margin-bottom:14px;">
+         <b>🔒 已鎖存待結算賽前快照（${pending.length} 個賽日，防覆蓋保護生效中）：</b>
+         ${pending
+           .map(
+             (p) =>
+               `<span class="tag tag-sky" style="margin-left:4px;">${esc(p.date)} ${esc(p.venue)} · ${p.races_count}場${p.live_odds_available ? `（含實盤 ${p.live_odds_open_races}場）` : "（純模型排位）"} · 鎖存於 ${esc(p.first_captured_at || p.updated_at)}</span>`
+           )
+           .join(" ")}
+       </div>`
+    : "";
+
+  if (!rev.has_settled_reviews || !daily.length) {
+    box.innerHTML = `
+      ${pendingHtml}
+      <div class="card empty-state" style="line-height:1.8;">
+        <div style="font-size:16px; font-weight:700; color:var(--text); margin-bottom:6px;">📋 暫未有已完場且具賽前快照的賽日結算</div>
+        <div>系統已於 <code>data/prediction_snapshots/</code> 啟用賽前快照防覆蓋存檔（每場保存勝率、位置率、公平賠率、EV% 與推薦級別）。</div>
+        <div>待馬會公佈官方賽果並執行 <code>build_static_site.py --refresh</code> 後，此頁將自動結算累計與逐日命中率、平注／1/4凱利 ROI 及評級／EV 區間表現。</div>
+      </div>`;
+    return;
+  }
+
+  if (EXPANDED_REVIEW_DATE === null && daily.length > 0 && !box.dataset.initialized) {
+    EXPANDED_REVIEW_DATE = daily[0].date;
+    box.dataset.initialized = "1";
+  }
+
+  const tierRows = tiers
+    .map((t) => {
+      const hasR = t.races > 0;
+      const bkRoiCls = t.banker_flat_roi_pct >= 0 ? "text-pos" : "text-neg";
+      const vbRoiCls = t.value_flat_roi_pct >= 0 ? "text-pos" : "text-neg";
+      return `<tr>
+        <td><span class="grade-badge ${_tierGradeClass(t.tier)}">${esc(t.label)}</span></td>
+        <td><b>${t.races}</b></td>
+        <td>${hasR ? `${pct(t.banker_win_rate)} <span class="text-muted">(${t.banker_wins})</span>` : "-"}</td>
+        <td class="text-pos">${hasR ? `<b>${pct(t.banker_place_rate)}</b> <span class="text-muted">(${t.banker_places})</span>` : "-"}</td>
+        <td>${hasR ? `${pct(t.q_rate)} <span class="text-muted">(${t.q_hits})</span>` : "-"}</td>
+        <td>${hasR ? `${pct(t.qp_rate)} <span class="text-muted">(${t.qp_hits})</span>` : "-"}</td>
+        <td class="${hasR ? bkRoiCls : "text-muted"}">${hasR ? `<b>${_signedNum(t.banker_flat_roi_pct, 1, "%")}</b>` : "-"}</td>
+        <td class="${t.value_bets > 0 ? vbRoiCls : "text-muted"}">${t.value_bets > 0 ? `<b>${_signedNum(t.value_flat_roi_pct, 1, "%")}</b> <span class="text-muted">(${t.value_bets}注)</span>` : "-"}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const evRows = evs
+    .map((e) => {
+      const hasN = e.count > 0;
+      const roiCls = e.flat_roi_pct >= 0 ? "text-pos" : "text-neg";
+      const kCls = e.kelly_roi_pct >= 0 ? "text-pos" : "text-neg";
+      const highlight = e.key === "mid" || e.key === "high" || e.key === "ultra";
+      return `<tr ${highlight && hasN ? 'style="background:rgba(16,185,129,0.06);"' : ""}>
+        <td><b>${esc(e.bucket)}</b></td>
+        <td>${e.count}</td>
+        <td>${hasN ? e.avg_odds.toFixed(1) : "-"}</td>
+        <td>${hasN ? `${e.pred_win_pct.toFixed(1)}%` : "-"}</td>
+        <td class="text-gold"><b>${hasN ? `${e.actual_win_pct.toFixed(1)}%` : "-"}</b></td>
+        <td class="text-pos">${hasN ? `${e.actual_place_pct.toFixed(1)}%` : "-"}</td>
+        <td class="${hasN ? roiCls : "text-muted"}">${hasN ? _signedNum(e.flat_profit, 2, "u") : "-"}</td>
+        <td class="${hasN ? roiCls : "text-muted"}"><b>${hasN ? _signedNum(e.flat_roi_pct, 1, "%") : "-"}</b></td>
+        <td class="${hasN && e.kelly_roi_pct !== 0 ? kCls : "text-muted"}">${hasN && e.kelly_roi_pct !== 0 ? _signedNum(e.kelly_roi_pct, 1, "%") : "-"}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const curveRows = curve
+    .slice()
+    .reverse()
+    .map((pt) => {
+      const fpCls = pt.flat_profit_cum >= 0 ? "text-pos" : "text-neg";
+      const bpCls = pt.banker_flat_profit_cum >= 0 ? "text-pos" : "text-neg";
+      const kDiff = pt.kelly_bankroll - 100;
+      const kCls = kDiff >= 0 ? "text-pos" : "text-neg";
+      return `<tr>
+        <td><b>${esc(pt.date)}</b> ${esc(pt.venue || "")}</td>
+        <td>${pt.races_settled} 場</td>
+        <td>${pt.bets_cum} 注</td>
+        <td class="${fpCls}"><b>${_signedNum(pt.flat_profit_cum, 2, "u")}</b></td>
+        <td class="${bpCls}">${_signedNum(pt.banker_flat_profit_cum, 2, "u")}</td>
+        <td class="${kCls}"><b>${pt.kelly_bankroll.toFixed(2)}</b> (${_signedNum(kDiff, 1, "%")})</td>
+      </tr>`;
+    })
+    .join("");
+
+  const calLine =
+    cal.races > 0
+      ? `<div class="text-muted" style="font-size:12px; margin-bottom:10px;">
+           📏 賽前快照機率校準（${cal.races} 場）：
+           純模型 Log-Loss <b>${cal.model_logloss != null ? cal.model_logloss.toFixed(4) : "-"}</b> ｜
+           市場去水 <b>${cal.market_logloss != null ? cal.market_logloss.toFixed(4) : "-"}</b> ｜
+           35/65 融合 <b class="text-pos">${cal.blended_logloss != null ? cal.blended_logloss.toFixed(4) : "-"}</b>
+           （Brier：模型 ${cal.model_brier != null ? cal.model_brier.toFixed(5) : "-"} / 融合 ${cal.blended_brier != null ? cal.blended_brier.toFixed(5) : "-"}）
+         </div>`
+      : "";
+
+  const dailyCardsHtml = daily
+    .map((day) => {
+      const ds = day.summary || {};
+      const isOpen = EXPANDED_REVIEW_DATE === day.date;
+      const srcNote = (day.odds_sources || []).includes("pre_race_live")
+        ? `<span class="tag tag-emerald">賽前實盤鎖存</span>`
+        : `<span class="tag tag-slate">終盤賠率對照</span>`;
+      const goingBadge = day.going ? `<span class="tag tag-sky">${esc(day.going)}</span>` : "";
+
+      let bodyHtml = "";
+      if (isOpen) {
+        const raceRows = (day.races || [])
+          .map((r) => {
+            const bk = r.banker || {};
+            const h = r.hits || {};
+            const hitTags = [];
+            if (h.banker_win) hitTags.push(`<span class="tag tag-gold">🏆 獨贏</span>`);
+            else if (h.banker_place) hitTags.push(`<span class="tag tag-emerald">✅ 位置</span>`);
+            if (h.banker_3legs_q) hitTags.push(`<span class="tag tag-emerald">🎯 入Q</span>`);
+            else if (h.banker_3legs_qp) hitTags.push(`<span class="tag tag-sky">🎯 位Q</span>`);
+            if (!hitTags.length) hitTags.push(`<span class="tag tag-slate">未中</span>`);
+
+            const top3Str = (r.actual_top3 || [])
+              .map(
+                (x) =>
+                  `<b>${x.place}.</b> ${esc(x.horse_name)}${x.win_odds ? `<span class="text-muted">(${x.win_odds})</span>` : ""}`
+              )
+              .join(" / ");
+            const oddShow = bk.official_odds
+              ? `${bk.official_odds.toFixed(1)}${bk.pre_race_odds && bk.pre_race_odds !== bk.official_odds ? `<div class="text-muted" style="font-size:10px;">賽前 ${bk.pre_race_odds.toFixed(1)}</div>` : ""}`
+              : (bk.pre_race_odds ? `${bk.pre_race_odds.toFixed(1)}` : "-");
+            const evShow =
+              bk.ev != null
+                ? `<span class="${bk.ev >= 0 ? "text-pos" : "text-neg"}">${signedPct(bk.ev, 1)}</span>`
+                : `<span class="text-muted">-</span>`;
+            const bkPnlStr =
+              bk.flat_profit != null
+                ? `<div class="${bk.flat_profit >= 0 ? "text-pos" : "text-neg"}" style="font-size:10px;">${_signedNum(bk.flat_profit, 2, "u")}</div>`
+                : "";
+
+            return `<tr ${h.banker_win ? 'style="background:rgba(251,191,36,0.08);"' : (h.banker_place ? 'style="background:rgba(16,185,129,0.06);"' : "")}>
+              <td><b>R${r.race_no}</b><div class="text-muted" style="font-size:10px;">${r.distance || ""}m</div></td>
+              <td><span class="grade-badge ${_tierGradeClass(r.tier)}">${esc(r.tier)}</span></td>
+              <td>
+                <b>#${bk.horse_no ?? "-"} ${esc(bk.horse_name || "-")}</b>
+                <div class="text-muted" style="font-size:10px;">第 ${bk.actual_place ?? "-"} 名 · 腳：${esc((r.legs || []).join("、"))}</div>
+              </td>
+              <td>${pct(bk.win_prob)} / <span style="color:#38bdf8;">${pct(bk.place_prob)}</span></td>
+              <td>公平 ${bk.fair_win_odds ?? "-"}<div class="text-muted" style="font-size:10px;">賠率 ${oddShow}</div></td>
+              <td>${evShow}${bkPnlStr}</td>
+              <td style="font-size:12px;">${top3Str || "-"}</td>
+              <td>${hitTags.join(" ")}</td>
+            </tr>`;
+          })
+          .join("");
+
+        const vbRows = (day.value_bets || [])
+          .map(
+            (vb) => `<tr ${vb.won ? 'style="background:rgba(16,185,129,0.1);"' : ""}>
+              <td><b>R${vb.race_no}</b></td>
+              <td><b>#${vb.horse_no} ${esc(vb.horse_name)}</b></td>
+              <td><span class="grade-badge ${_tierGradeClass(vb.tier)}">${esc(vb.tier)}</span></td>
+              <td>${vb.eval_odds.toFixed(1)} → <b>${vb.official_odds.toFixed(1)}</b></td>
+              <td>${pct(vb.blended_prob)}</td>
+              <td class="text-pos"><b>${signedPct(vb.ev, 1)}</b></td>
+              <td>${vb.kelly_pct.toFixed(1)}%</td>
+              <td>第 ${vb.actual_place} 名 ${vb.won ? "🏆" : (vb.placed ? "✅" : "")}</td>
+              <td class="${vb.flat_profit >= 0 ? "text-pos" : "text-neg"}"><b>${_signedNum(vb.flat_profit, 2, "u")}</b></td>
+            </tr>`
+          )
+          .join("");
+
+        bodyHtml = `
+          <div class="review-day-body">
+            <div class="text-muted" style="font-size:11.5px; margin-bottom:10px;">
+              賽前首存：${esc(day.first_captured_at || "-")} ｜ 最後鎖存：${esc(day.updated_at || "-")} ｜
+              前三心水含頭馬 ${ds.top3_winner_hits}/${day.races_settled} (${pct(ds.top3_winner_rate)}) ｜
+              重心膽平注獨贏 <b class="${ds.banker_flat_profit >= 0 ? "text-pos" : "text-neg"}">${_signedNum(ds.banker_flat_profit, 2, "u")} (${_signedNum(ds.banker_flat_roi_pct, 1, "%")})</b>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>場次</th><th>級別</th><th>賽前重心膽與配腳</th><th>勝率 / 位置率</th><th>公平 / 賠率</th><th>EV% / 盈虧</th><th>實際前 3 名</th><th>結算</th></tr>
+                </thead>
+                <tbody>${raceRows}</tbody>
+              </table>
+            </div>
+            ${
+              vbRows
+                ? `<div style="margin-top:14px;">
+                     <div style="font-size:13px; font-weight:700; margin-bottom:8px;">💎 本日正 EV 值博注單結算（${day.value_bets.length} 注中 ${ds.value_wins} 場 · 平注 ${_signedNum(ds.flat_profit, 2, "u")} / 1/4凱利 ${_signedNum(ds.kelly_roi_pct, 1, "%")}）</div>
+                     <div class="table-wrap">
+                       <table>
+                         <thead><tr><th>場次</th><th>馬名</th><th>級別</th><th>賽前→終盤</th><th>融合勝率</th><th>EV%</th><th>凱利%</th><th>名次</th><th>平注盈虧</th></tr></thead>
+                         <tbody>${vbRows}</tbody>
+                       </table>
+                     </div>
+                   </div>`
+                : `<div class="text-muted" style="font-size:12px; margin-top:10px;">本日沒有觸發 EV ≥ ${((rev.config?.min_ev || 0.05) * 100).toFixed(0)}% 的價值注單。</div>`
+            }
+          </div>`;
+      }
+
+      return `
+        <div class="review-day-card ${isOpen ? "open" : ""}">
+          <div class="review-day-head" onclick="toggleReviewDay('${esc(day.date)}')">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:15px; font-weight:800;">📅 ${esc(day.date)} ${esc(day.weekday || "")} · ${esc(day.venue || "")}</span>
+              <span class="league-badge">已結算 ${day.races_settled}/${day.races_total} 場</span>
+              ${goingBadge}
+              ${srcNote}
+            </div>
+            <div class="review-metrics-strip">
+              <span class="tag tag-gold">獨贏 ${ds.banker_wins}/${day.races_settled} (${pct(ds.banker_win_rate, 0)})</span>
+              <span class="tag tag-emerald">位置 ${ds.banker_places}/${day.races_settled} (${pct(ds.banker_place_rate, 0)})</span>
+              <span class="tag tag-sky">入Q ${ds.banker_3legs_q_hits} · 位Q ${ds.banker_3legs_qp_hits}</span>
+              ${
+                ds.value_bets > 0
+                  ? `<span class="tag ${ds.flat_roi_pct >= 0 ? "tag-emerald" : "tag-rose"}">值博平注 ${_signedNum(ds.flat_roi_pct, 1, "%")} / Kelly ${_signedNum(ds.kelly_roi_pct, 1, "%")}</span>`
+                  : `<span class="tag ${ds.banker_flat_roi_pct >= 0 ? "tag-emerald" : "tag-rose"}">膽平注 ${_signedNum(ds.banker_flat_roi_pct, 1, "%")}</span>`
+              }
+              <span class="text-muted" style="font-size:12px; font-weight:700;">${isOpen ? "▲ 收合" : "▼ 展開明細"}</span>
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    ${pendingHtml}
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">累計已結算賽日 / 場次</div>
+        <div class="kpi-value">${cum.meetings_settled} 日 · ${cum.races_settled} 場</div>
+        <div class="kpi-sub">已比對 ${cum.runners_settled || 0} 匹次 · 待結算快照 ${cum.pending_meetings_count || 0} 個</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">重心膽位置 / 獨贏命中率</div>
+        <div class="kpi-value text-gold">${pct(cum.banker_place_rate)} / ${pct(cum.banker_win_rate)}</div>
+        <div class="kpi-sub">前三含頭馬 ${pct(cum.top3_winner_rate)} · 膽平注 ROI ${_signedNum(cum.banker_flat_roi_pct, 1, "%")}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">膽拖 3 腳入 Q / 位置 Q</div>
+        <div class="kpi-value text-pos">Q ${pct(cum.banker_3legs_q_rate)} · 位Q ${pct(cum.banker_3legs_qp_rate)}</div>
+        <div class="kpi-sub">前三覆蓋入Q ${pct(cum.top3_q_rate)} · 冷腳上名 ${pct(cum.dark_horse_place_rate)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">值博注平注 / 1/4 凱利 ROI</div>
+        <div class="kpi-value ${(cum.flat_roi_pct || 0) >= 0 ? "text-pos" : "text-neg"}">${_signedNum(cum.flat_roi_pct, 1, "%")} / ${_signedNum(cum.kelly_roi_pct, 1, "%")}</div>
+        <div class="kpi-sub">${cum.value_bets || 0} 注中 ${cum.value_wins || 0} 場 (${_signedNum(cum.flat_profit, 2, "u")}) · 回撤 ${(cum.kelly_max_drawdown_pct || 0).toFixed(1)}%</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-title">🏅 不同推薦評級實際表現（S / A / B / C）</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>評級</th><th>場數</th><th>獨贏%</th><th>位置%</th><th>入Q%</th><th>位Q%</th><th>重心平注ROI</th><th>值博平注ROI</th></tr>
+            </thead>
+            <tbody>${tierRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">📈 不同 EV 區間實際表現</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>EV 區間</th><th>匹次</th><th>均賠</th><th>預測勝率</th><th>實際勝率</th><th>上名率</th><th>平注盈虧</th><th>平注ROI</th><th>Kelly ROI</th></tr>
+            </thead>
+            <tbody>${evRows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    ${
+      curveRows
+        ? `<div class="card">
+             <div class="card-title">📉 累計資金曲線與賽前校準摘要（1/4 凱利初始 100.0）</div>
+             ${calLine}
+             <div class="table-wrap">
+               <table>
+                 <thead><tr><th>賽日</th><th>結算場數</th><th>累計值博注</th><th>累計值博平注</th><th>累計重心平注</th><th>1/4 凱利資金</th></tr></thead>
+                 <tbody>${curveRows}</tbody>
+               </table>
+             </div>
+           </div>`
+        : ""
+    }
+
+    <div style="margin-bottom:8px; font-size:15px; font-weight:700;">📆 逐日賽後檢討明細（點擊賽日展開／收合逐場比對）</div>
+    ${dailyCardsHtml}
+  `;
+}
+
 function renderBacktest() {
   const box = document.getElementById("backtest-container");
   if (!box) return;
@@ -1757,5 +2100,11 @@ function recomputeBestBetsWithLiveOddsJS() {
 window.addEventListener("DOMContentLoaded", () => {
   refreshRaceWorkerBadge();
   refreshRaceKeyBadge();
+  const hashTab = (window.location.hash || "").replace(/^#/, "").trim();
+  const queryTab = new URLSearchParams(window.location.search).get("tab") || "";
+  const initTab = queryTab || hashTab;
+  if (["card", "best", "leaders", "review", "backtest"].includes(initTab)) {
+    switchRaceTab(initTab);
+  }
   loadRacingSnapshot();
 });

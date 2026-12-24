@@ -530,6 +530,215 @@ class TestRacingModelV2(unittest.TestCase):
         self.assertFalse(bk["is_safe_anchor"])
         self.assertTrue(any("暴雨／風暴警告" in x for x in bk["anchor_risk_flags"]))
 
+    def test_post_race_snapshot_immutability_and_overwrite_guards(self) -> None:
+        import tempfile
+        from datetime import datetime, timedelta
+        from post_race_review import HKT, load_all_prediction_snapshots, save_prediction_snapshot
+
+        rc = load_racecard()
+        rr = load_recent_results()
+        analyzed_no_odds = analyze_full_meeting(rc, rr)
+        mock_odds = build_dry_run_mock_odds(rc)
+        analyzed_with_odds = enrich_meeting_with_live_odds(analyze_full_meeting(rc, rr), mock_odds)
+
+        m_date = analyzed_no_odds["meeting"]["date"]
+        r1_post_str = analyzed_no_odds["races"][0].get("post_time") or "18:40"
+        r1_h, r1_m = (int(x) for x in r1_post_str.split(":"))
+        r1_post_dt = datetime.strptime(m_date, "%Y-%m-%d").replace(hour=r1_h, minute=r1_m, tzinfo=HKT)
+        pre_race_dt = r1_post_dt - timedelta(hours=4)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_dir = Path(tmpdir)
+
+            # 1. Initial save without live odds
+            r1 = save_prediction_snapshot(analyzed_no_odds, recent_results=[], snapshots_dir=snap_dir, now_hkt=pre_race_dt)
+            self.assertTrue(r1["saved"])
+            self.assertEqual(r1["reason"], "created")
+            snaps = load_all_prediction_snapshots(snap_dir)
+            self.assertEqual(len(snaps), 1)
+            first_ts = snaps[0]["first_captured_at"]
+            self.assertFalse(snaps[0]["live_odds_available"])
+
+            # 2. Pre-race upgrade with live odds (before post time) preserves first_captured_at
+            r2 = save_prediction_snapshot(
+                analyzed_with_odds,
+                recent_results=[],
+                snapshots_dir=snap_dir,
+                now_hkt=r1_post_dt - timedelta(hours=2),
+            )
+            self.assertTrue(r2["saved"])
+            self.assertEqual(r2["reason"], "updated_pre_race")
+            snaps2 = load_all_prediction_snapshots(snap_dir)
+            self.assertTrue(snaps2[0]["live_odds_available"])
+            self.assertEqual(snaps2[0]["first_captured_at"], first_ts)
+            r1_banker_before = snaps2[0]["races"][0]["banker"]["horse_no"]
+
+            # 3. Subsequent no-odds run must NOT downgrade live-odds snapshot
+            r3 = save_prediction_snapshot(
+                analyzed_no_odds,
+                recent_results=[],
+                snapshots_dir=snap_dir,
+                now_hkt=r1_post_dt - timedelta(hours=1),
+            )
+            self.assertFalse(r3["saved"])
+            self.assertEqual(r3["reason"], "preserved_existing_snapshot")
+            snaps3 = load_all_prediction_snapshots(snap_dir)
+            self.assertTrue(snaps3[0]["live_odds_available"])
+
+            # 4. Mid-meeting after R1 post time: R1 is frozen even if incoming banker changes
+            mutated = analyze_full_meeting(rc, rr)
+            mutated = enrich_meeting_with_live_odds(mutated, mock_odds)
+            mutated["races"][0]["recommendations"]["banker"]["horse_no"] = 99
+            save_prediction_snapshot(
+                mutated,
+                recent_results=[],
+                snapshots_dir=snap_dir,
+                now_hkt=r1_post_dt + timedelta(minutes=10),
+            )
+            snaps4 = load_all_prediction_snapshots(snap_dir)
+            self.assertTrue(snaps4[0]["races"][0]["locked"])
+            self.assertEqual(snaps4[0]["races"][0]["banker"]["horse_no"], r1_banker_before)
+
+            # 5. Once all races appear in recent_results, meeting is locked & never overwritten
+            fake_settled = [
+                {
+                    "date": m_date,
+                    "race_no": r["race_no"],
+                    "place": idx,
+                    "horse_name": h["horse_name"],
+                    "brand_no": h.get("brand_no", ""),
+                    "win_odds": 3.5,
+                    "field_size": len(r["runners"]),
+                }
+                for r in rc["races"]
+                for idx, h in enumerate(r["runners"], start=1)
+            ]
+            r5 = save_prediction_snapshot(
+                mutated,
+                recent_results=fake_settled,
+                snapshots_dir=snap_dir,
+                now_hkt=r1_post_dt + timedelta(hours=5),
+            )
+            self.assertFalse(r5["saved"])
+            self.assertEqual(r5["reason"], "meeting_locked_settled")
+
+            # 6. Fresh dir with already-settled meeting must not fabricate post-hoc snapshot
+            snap_dir2 = Path(tmpdir) / "fresh"
+            r6 = save_prediction_snapshot(
+                analyzed_with_odds,
+                recent_results=fake_settled,
+                snapshots_dir=snap_dir2,
+                now_hkt=r1_post_dt + timedelta(hours=5),
+            )
+            self.assertFalse(r6["saved"])
+            self.assertEqual(r6["reason"], "meeting_already_settled_no_prior_snapshot")
+
+    def test_post_race_settlement_metrics_tiers_ev_and_telegram(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime, timedelta
+        from post_race_review import (
+            HKT,
+            build_and_save_post_race_review,
+            save_prediction_snapshot,
+        )
+        from telegram_notifier import build_post_race_review_messages
+
+        rc = load_racecard()
+        rr = load_recent_results()
+        mock_odds = build_dry_run_mock_odds(rc)
+        analyzed = enrich_meeting_with_live_odds(analyze_full_meeting(rc, rr), mock_odds)
+        m_date = analyzed["meeting"]["date"]
+        r1_post_str = analyzed["races"][0].get("post_time") or "18:40"
+        r1_h, r1_m = (int(x) for x in r1_post_str.split(":"))
+        pre_race_dt = datetime.strptime(m_date, "%Y-%m-%d").replace(hour=r1_h, minute=r1_m, tzinfo=HKT) - timedelta(hours=4)
+
+        # Build realistic official results (without horse_no, matching data_fetcher.py schema):
+        # Race 1: Banker wins (1st) and leg #1 finishes 2nd -> Win + Place + Q + QP all hit!
+        # Remaining races: leg #1 wins (1st), Banker finishes 2nd -> Place + Q + QP hit, no Win.
+        synthetic_results: list[dict[str, object]] = []
+        for race in analyzed["races"]:
+            rno = race["race_no"]
+            runners = sorted(
+                race["runners"],
+                key=lambda x: x.get("blended_win_prob_norm") if x.get("blended_win_prob_norm") is not None else x.get("win_prob", 0.0),
+                reverse=True,
+            )
+            bk_no = race["recommendations"]["banker"]["horse_no"]
+            ordered = [r for r in runners if r["horse_no"] == bk_no] + [r for r in runners if r["horse_no"] != bk_no]
+            if rno != 1 and len(ordered) >= 3:
+                finish_order = [ordered[1], ordered[0], ordered[2], *ordered[3:]]
+            else:
+                finish_order = ordered
+            for pla, runner in enumerate(finish_order, start=1):
+                synthetic_results.append(
+                    {
+                        "date": m_date,
+                        "venue_code": race.get("venue_code", "HV"),
+                        "surface": race.get("surface", "草地"),
+                        "track": race.get("track", "C"),
+                        "going": "好地",
+                        "distance": race.get("distance", 1200),
+                        "race_no": rno,
+                        "field_size": len(finish_order),
+                        "place": pla,
+                        "horse_name": runner["horse_name"],
+                        "brand_no": runner.get("brand_no", ""),
+                        "draw": runner.get("draw"),
+                        "win_odds": runner.get("live_win_odds") or 5.0,
+                    }
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_dir = Path(tmpdir) / "snapshots"
+            out_json = Path(tmpdir) / "post_race_review.json"
+            save_res = save_prediction_snapshot(
+                analyzed,
+                recent_results=[],
+                snapshots_dir=snap_dir,
+                now_hkt=pre_race_dt,
+            )
+            self.assertTrue(save_res["saved"])
+
+            rev = build_and_save_post_race_review(
+                recent_results=synthetic_results,
+                snapshots_dir=snap_dir,
+                output_path=out_json,
+            )
+            self.assertTrue(out_json.exists())
+            parsed_file = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_file["latest_settled_date"], m_date)
+            self.assertTrue(rev["has_settled_reviews"])
+
+            cum = rev["cumulative"]
+            n_races = len(analyzed["races"])
+            self.assertEqual(cum["meetings_settled"], 1)
+            self.assertEqual(cum["races_settled"], n_races)
+            self.assertEqual(cum["banker_wins"], 1)
+            self.assertEqual(cum["banker_places"], n_races)
+            self.assertGreaterEqual(cum["banker_3legs_q_hits"], 1)
+            self.assertEqual(cum["banker_3legs_qp_hits"], n_races)
+
+            # Tier breakdown must sum to total settled races
+            tier_total_races = sum(t["races"] for t in rev["tier_breakdown"])
+            self.assertEqual(tier_total_races, n_races)
+
+            # EV breakdown must cover matched runners
+            ev_total_count = sum(e["count"] for e in rev["ev_breakdown"])
+            self.assertGreater(ev_total_count, 0)
+
+            # Daily review & Telegram message formatting
+            self.assertEqual(len(rev["daily_reviews"]), 1)
+            msgs = build_post_race_review_messages(
+                dashboard_url="https://example.github.io/racing/",
+                review_data=rev,
+            )
+            self.assertTrue(len(msgs) >= 1)
+            joined = "\n".join(msgs)
+            self.assertIn("HKJC 賽後檢討報告", joined)
+            self.assertIn(m_date, joined)
+            self.assertIn("#review", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
