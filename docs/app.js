@@ -197,13 +197,18 @@
     };
   }
 
-  // Expose pure pricing helpers for local unit tests
+  // Expose pure pricing & TradingView helpers for local unit tests
   window.__WAR_ROOM_TEST__ = {
     bsPriceAndGreeks,
     probAbove,
     calcExpectedMove,
     calcStrategyPnL,
     calcStrategyGreeks,
+    normalizeTradingViewSymbol,
+    extractTradingViewSymbol,
+    buildTradingViewWebUrl,
+    copyTextToClipboard,
+    openTradingViewWithCopy,
   };
 
   function showToast(msg, duration = 3400) {
@@ -213,6 +218,201 @@
     el.classList.add("show");
     clearTimeout(el._timer);
     el._timer = setTimeout(() => el.classList.remove("show"), duration);
+  }
+
+  // -------------------------------------------------------------------------
+  // TradingView App Launcher (Clipboard + iOS Fallback + Toast + 1s Web Fallback)
+  // -------------------------------------------------------------------------
+  let activeTvCleanup = null;
+
+  function normalizeTradingViewSymbol(raw) {
+    const s = String(raw || "").trim().toUpperCase();
+    if (!s) return "";
+    const hkMatch = s.match(/^0*(\d{1,5})\.HK$/);
+    if (hkMatch) return `HKEX:${hkMatch[1]}`;
+    return s;
+  }
+
+  function buildTradingViewWebUrl(rawTicker) {
+    const sym = normalizeTradingViewSymbol(rawTicker);
+    if (!sym) return "https://www.tradingview.com/chart/";
+    return `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`;
+  }
+
+  function extractTradingViewSymbol(webUrl, fallbackTicker = "") {
+    if (webUrl) {
+      try {
+        if (typeof URL === "function") {
+          const base =
+            typeof window !== "undefined" && window.location && window.location.origin && window.location.origin !== "null"
+              ? window.location.origin
+              : "https://www.tradingview.com";
+          const parsed = new URL(webUrl, base);
+          const sym = parsed.searchParams.get("symbol");
+          if (sym && sym.trim()) return normalizeTradingViewSymbol(sym);
+        }
+      } catch (_) {
+        // Fall through to query regex fallback
+      }
+      const m = String(webUrl).match(/[?&]symbol=([^&#]+)/i);
+      if (m && m[1]) {
+        try {
+          return normalizeTradingViewSymbol(decodeURIComponent(m[1]));
+        } catch (_) {
+          return normalizeTradingViewSymbol(m[1]);
+        }
+      }
+    }
+    return normalizeTradingViewSymbol(fallbackTicker);
+  }
+
+  function fallbackCopyText(text) {
+    if (typeof document === "undefined") return false;
+    let ta = null;
+    try {
+      ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "0";
+      ta.style.width = "1px";
+      ta.style.height = "1px";
+      ta.style.padding = "0";
+      ta.style.border = "none";
+      ta.style.outline = "none";
+      ta.style.boxShadow = "none";
+      ta.style.background = "transparent";
+      ta.style.opacity = "0";
+      ta.style.fontSize = "16px"; // prevent iOS Safari auto-zoom
+      document.body.appendChild(ta);
+
+      const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+      const platform = (typeof navigator !== "undefined" && navigator.platform) || "";
+      const maxTouch = (typeof navigator !== "undefined" && navigator.maxTouchPoints) || 0;
+      const isIOS = /iP(ad|hone|od)/i.test(ua) || (platform === "MacIntel" && maxTouch > 1);
+
+      if (isIOS) {
+        ta.contentEditable = "true";
+        ta.readOnly = false;
+        const range = document.createRange();
+        range.selectNodeContents(ta);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        ta.setSelectionRange(0, text.length);
+      } else {
+        ta.focus({ preventScroll: true });
+        ta.select();
+      }
+
+      return Boolean(document.execCommand && document.execCommand("copy"));
+    } catch (_) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (!text) return false;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function" &&
+      typeof window !== "undefined" &&
+      window.isSecureContext
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        // Fall through to iOS / legacy textarea fallback
+      }
+    }
+    return fallbackCopyText(text);
+  }
+
+  async function openTradingViewWithCopy(symbol, webUrl) {
+    const cleanSym = normalizeTradingViewSymbol(symbol);
+    const targetWebUrl =
+      webUrl && webUrl !== "#" ? webUrl : buildTradingViewWebUrl(cleanSym);
+
+    const copied = cleanSym ? await copyTextToClipboard(cleanSym) : false;
+    if (copied) {
+      showToast(`📋 已複製 ${cleanSym}，正嘗試開啟 TradingView App（1 秒後未開啟自動轉網頁版）`, 3600);
+    } else if (cleanSym) {
+      showToast(`📈 正嘗試開啟 TradingView：${cleanSym}（1 秒後未開啟自動轉網頁版）`, 3600);
+    } else {
+      showToast("📈 正嘗試開啟 TradingView...", 3200);
+    }
+
+    if (activeTvCleanup) activeTvCleanup();
+
+    let settled = false;
+    let fallbackTimer = null;
+
+    const cleanup = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", markAppOpened);
+      window.removeEventListener("blur", markAppOpened);
+      if (activeTvCleanup === cleanup) activeTvCleanup = null;
+    };
+
+    const markAppOpened = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) markAppOpened();
+    };
+
+    activeTvCleanup = cleanup;
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", markAppOpened);
+    window.addEventListener("blur", markAppOpened);
+
+    fallbackTimer = setTimeout(() => {
+      if (settled || document.hidden) {
+        cleanup();
+        return;
+      }
+      settled = true;
+      cleanup();
+      const win = window.open(targetWebUrl, "_blank", "noopener,noreferrer");
+      if (!win) {
+        window.location.href = targetWebUrl;
+      }
+    }, 1000);
+
+    // Attempt to open TradingView native app
+    window.location.href = "tradingview://";
+  }
+
+  function setupTradingViewLinks() {
+    document.addEventListener("click", (e) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      const anchor = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+      if (!anchor) return;
+      const href = anchor.getAttribute("href") || "";
+      if (!href || href === "#") return;
+      const isTvLink =
+        anchor.hasAttribute("data-tv-symbol") ||
+        /^https?:\/\/(?:www\.)?tradingview\.com\/chart\/?/i.test(href);
+      if (!isTvLink) return;
+
+      e.preventDefault();
+      const symbol = extractTradingViewSymbol(href, anchor.dataset.tvSymbol || "");
+      openTradingViewWithCopy(symbol, href);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -317,6 +517,7 @@
       setupRadarFilters();
       setupHistoryFilters();
       setupSimulator();
+      setupTradingViewLinks();
       const refreshBtn = $("btnRefreshSnapshot");
       if (refreshBtn) refreshBtn.addEventListener("click", refreshDashboardData);
       uiBound = true;
@@ -539,7 +740,9 @@
       $("tickerProfileArea").classList.add("hidden");
       $("tickerNotFoundBanner").classList.remove("hidden");
       $("notFoundTitle").textContent = `今日快照尚未收錄「${sym}」`;
-      $("notFoundTvLink").href = `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`;
+      const notFoundTv = $("notFoundTvLink");
+      notFoundTv.href = buildTradingViewWebUrl(sym);
+      notFoundTv.dataset.tvSymbol = extractTradingViewSymbol(notFoundTv.href, sym);
       $("notFoundYfLink").href = `https://finance.yahoo.com/quote/${encodeURIComponent(sym.replace(".", "-"))}/options/`;
       $("notFoundManualSimBtn").onclick = () => {
         $("simLoadedLabel").textContent = `手動模擬：${sym}（請自行輸入現價與合約報價）`;
@@ -571,7 +774,9 @@
         rsEl.className = "mono muted";
       }
     }
-    $("profTvBtn").href = prof.tvUrl || `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(prof.ticker)}`;
+    const profTv = $("profTvBtn");
+    profTv.href = prof.tvUrl || buildTradingViewWebUrl(prof.ticker);
+    profTv.dataset.tvSymbol = extractTradingViewSymbol(profTv.href, prof.ticker);
 
     const trendBadge = $("profTrendBadge");
     trendBadge.textContent = prof.trend || "區間震盪";
@@ -878,7 +1083,7 @@
               <div class="rc-contract-box mono">${summary}</div>
               <div class="rc-actions">
                 <button class="btn btn-sm btn-primary" data-inspect="${esc(t.ticker)}">🔍 深入剖析</button>
-                <a href="${esc(t.tvUrl)}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
+                <a href="${esc(t.tvUrl || buildTradingViewWebUrl(t.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(t.tvUrl, t.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
               </div>
             </div>
           `;
@@ -969,7 +1174,7 @@
             <div class="rc-actions">
               <button class="btn btn-sm btn-primary" data-inspect="${esc(item.ticker)}">🔍 深入剖析</button>
               ${simCfg ? `<button class="btn btn-sm btn-sim" data-board-sim="${i}">🧮 模擬損益</button>` : ""}
-              <a href="${esc(item.tvUrl)}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
+              <a href="${esc(item.tvUrl || buildTradingViewWebUrl(item.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(item.tvUrl, item.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
             </div>
           </div>
         `;
@@ -1050,7 +1255,7 @@
               <div>${optLine}</div>
             </div>
             <div class="rc-actions">
-              <a href="${esc(s.tvUrl)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
             </div>
           </div>
         `;
@@ -1502,7 +1707,7 @@
           <tr>
             <td>${esc(r.tradeDate)}</td>
             <td>${esc(r.source)}</td>
-            <td><a href="${esc(r.tvUrl || "#")}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none"><b>${esc(r.ticker)}</b></a> <span class="muted">${esc(r.name)}</span></td>
+            <td><a href="${esc(r.tvUrl || buildTradingViewWebUrl(r.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(r.tvUrl, r.ticker))}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none"><b>${esc(r.ticker)}</b></a> <span class="muted">${esc(r.name)}</span></td>
             <td>${r.curr}${Number(r.entryClose).toFixed(2)}</td>
             <td>${r.curr}${Number(r.latestClose).toFixed(2)}</td>
             <td>${r.daysHeld || 0} 天</td>
