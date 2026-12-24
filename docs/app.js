@@ -62,6 +62,30 @@
     return `${n >= 0 ? "+" : ""}${n.toFixed(decimals)}%`;
   }
 
+  function fmtHkTurnover(v) {
+    const n = Number(v);
+    if (v == null || !Number.isFinite(n) || n < 0) return "--";
+    if (n >= 100_000_000) return `HK$${(n / 100_000_000).toFixed(2)}億`;
+    if (n >= 10_000) return `HK$${Math.round(n / 10_000).toLocaleString("en-US")}萬`;
+    return `HK$${Math.round(n).toLocaleString("en-US")}`;
+  }
+
+  function calcStopLossDistPct(close, stopLoss) {
+    const c = Number(close);
+    const sl = Number(stopLoss);
+    if (stopLoss == null || !Number.isFinite(c) || c <= 0 || !Number.isFinite(sl)) return null;
+    return ((c - sl) / c) * 100;
+  }
+
+  function buildHkTvSymbol(stock) {
+    const raw = String(stock?.displayCode || stock?.ticker || "")
+      .replace(/\.HK$/i, "")
+      .replace(/^HKEX:/i, "")
+      .trim();
+    if (!raw) return "";
+    return `HKEX:${raw}`;
+  }
+
   function esc(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -197,7 +221,7 @@
     };
   }
 
-  // Expose pure pricing & TradingView helpers for local unit tests
+  // Expose pure pricing, TradingView & HK helpers for local unit tests
   window.__WAR_ROOM_TEST__ = {
     bsPriceAndGreeks,
     probAbove,
@@ -209,6 +233,13 @@
     buildTradingViewWebUrl,
     copyTextToClipboard,
     openTradingViewWithCopy,
+    fmtHkTurnover,
+    calcStopLossDistPct,
+    buildHkTvSymbol,
+    renderHkTab,
+    setHkDataForTest: (d) => {
+      HK_DATA = d;
+    },
   };
 
   function showToast(msg, duration = 3400) {
@@ -396,6 +427,11 @@
     // Attempt to open TradingView native app
     window.location.href = "tradingview://";
   }
+
+  window.openTradingViewWithCopy = function (symbol, fallbackUrl) {
+    openTradingViewWithCopy(symbol, fallbackUrl);
+    return false;
+  };
 
   function setupTradingViewLinks() {
     document.addEventListener("click", (e) => {
@@ -1228,6 +1264,29 @@
     grid.innerHTML = cands
       .map((s, i) => {
         const g = s.hkOptionGuide;
+        const displayCode = String(s.displayCode || String(s.ticker || "").replace(/\.HK$/i, "")).trim();
+        const tvUrl = s.tvUrl || `https://www.tradingview.com/chart/?symbol=HKEX:${encodeURIComponent(displayCode)}`;
+        const stopPct =
+          s.stopLossPct != null && Number.isFinite(Number(s.stopLossPct))
+            ? Number(s.stopLossPct)
+            : calcStopLossDistPct(s.close, s.stopLoss);
+        const stopText =
+          s.stopLoss != null
+            ? `HK$${Number(s.stopLoss).toFixed(2)}${stopPct != null ? ` (-${stopPct.toFixed(2)}%)` : ""}`
+            : "--";
+
+        const badges = [];
+        if (s.isOverextended) badges.push('<span class="tag tag-warn">⚠️ 追高警戒</span>');
+        if (s.liquidityTier === "LOW") badges.push('<span class="tag tag-warn">💧 流動性偏低</span>');
+        if (g && g.settlement_warning) {
+          badges.push('<span class="tag tag-warn">🗓️ 接近月結</span>');
+        }
+
+        const turnoverLine =
+          s.avgTurnover20d != null
+            ? `<div style="margin-bottom:4px">💧 近20日均額：<b>${esc(fmtHkTurnover(s.avgTurnover20d))}</b>${s.liquidityLabelZh ? `（${esc(s.liquidityLabelZh)}）` : ""}${s.turnoverToday != null ? ` ｜ 當日 <b>${esc(fmtHkTurnover(s.turnoverToday))}</b>` : ""}</div>`
+            : "";
+
         let optLine = "💡 期權流動性一般，建議以正股操作為主";
         if (g && g.in_whitelist && g.strike_low != null && g.strike_high != null) {
           const rng =
@@ -1236,6 +1295,11 @@
               : `${fmtStrike(g.strike_low, "HK$")} – ${fmtStrike(g.strike_high, "HK$")}`;
           optLine = `🎯 Top 30 白名單 Call 參考：<b>${esc(rng)}</b>｜${esc(g.expiry_label || "")}<br><span class="muted">若單張期權成本過高，可看距收回價 6%–10% 以上、街貨 &lt; 30% 之牛證</span>`;
         }
+        const settlementLine =
+          g && g.settlement_warning
+            ? `<div style="margin-top:4px;color:#fbbf24">⚠️ ${esc(g.settlement_warning)}</div>`
+            : "";
+
         return `
           <div class="radar-card">
             <div class="rc-top">
@@ -1244,18 +1308,20 @@
                   <span class="rc-rank">${i + 1}</span>
                   <span class="rc-sym mono">${esc(s.ticker)}</span>
                   <span class="mono text-bull">${fmtPct(s.pctChange)}</span>
-                  ${s.isOverextended ? '<span class="tag tag-warn">⚠️ 追高警戒</span>' : ""}
+                  ${badges.join(" ")}
                 </div>
                 <div class="rc-name">${esc(s.name)} · 收市 HK$${Number(s.close).toFixed(2)} · 量比 ${Number(s.volRatio).toFixed(2)}x</div>
               </div>
               <span class="rc-score mono">${s.rs63dPct != null ? `RS ${fmtPct(s.rs63dPct, 1)}` : `收強 ${Math.round((s.closePos || 1) * 100)}%`}</span>
             </div>
             <div class="rc-contract-box mono">
-              <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${s.stopLoss != null ? `HK$${Number(s.stopLoss).toFixed(2)}` : "--"}</b> ｜ HV20：<b>${s.hv20Pct != null ? `${s.hv20Pct}%` : "--"}</b> ｜ 距EMA50 <b>+${Number(s.ema50ExtPct || 0).toFixed(1)}%</b></div>
+              <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${esc(stopText)}</b> ｜ HV20：<b>${s.hv20Pct != null ? `${s.hv20Pct}%` : "--"}</b> ｜ 距EMA50 <b>+${Number(s.ema50ExtPct || 0).toFixed(1)}%</b></div>
+              ${turnoverLine}
               <div>${optLine}</div>
+              ${settlementLine}
             </div>
             <div class="rc-actions">
-              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" onclick="return window.openTradingViewWithCopy('HKEX:${esc(displayCode)}', this.href);" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
             </div>
           </div>
         `;

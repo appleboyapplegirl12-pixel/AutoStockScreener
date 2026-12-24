@@ -1,0 +1,20 @@
+{
+  "_comment": "可選本地補充港股清單（與 HK_MAJOR_STOCKS 及 Wikipedia 恒指成份股合併去重）",
+  "stocks": {
+    "0992.HK": {
+      "name": "聯想集團",
+      "sector": "科技硬體",
+      "stockConnect": true
+    },
+    "1024.HK": {
+      "name": "快手-W",
+      "sector": "互聯網/內容",
+      "stockConnect": true
+    },
+    "6618.HK": {
+      "name": "京東健康",
+      "sector": "醫療健康",
+      "stockConnect": true
+    }
+  }
+}

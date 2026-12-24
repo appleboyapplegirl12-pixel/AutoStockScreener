@@ -488,6 +488,17 @@ class SwingCallSuggestion:
     earnings_warning: Optional[str] = None
 
 
+DEFAULT_HK_EXTRA_UNIVERSE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "docs",
+    "data",
+    "hk_extra_universe.json",
+)
+HK_LIQUIDITY_HIGH_HKD = 50_000_000.0
+HK_LIQUIDITY_MEDIUM_HKD = 10_000_000.0
+HK_SETTLEMENT_WARN_DAYS = 5
+
+
 @dataclass
 class HKOptionGuidance:
     in_whitelist: bool
@@ -495,6 +506,7 @@ class HKOptionGuidance:
     strike_high: Optional[float] = None
     expiry_label: Optional[str] = None
     dte: Optional[int] = None
+    settlement_warning: Optional[str] = None
 
 
 @dataclass
@@ -519,6 +531,11 @@ class StockCandidate:
     rs_63d_pct: Optional[float] = None
     earnings_date: Optional[str] = None
     days_to_earnings: Optional[int] = None
+    avg_turnover_20d: Optional[float] = None
+    turnover_today: Optional[float] = None
+    liquidity_tier: Optional[str] = None
+    liquidity_label_zh: Optional[str] = None
+    passes_liquidity: bool = True
 
 
 @dataclass
@@ -627,14 +644,93 @@ def get_us_universe() -> Dict[str, Tuple[str, str]]:
     return universe
 
 
-def get_hk_universe() -> Dict[str, Tuple[str, str]]:
+def _normalize_hk_ticker(raw: str) -> Optional[str]:
+    """將各類港股代碼格式（如 700、0700.HK、HKEX:00700）標準化為 Yahoo Finance 格式（0700.HK）。"""
+    text = str(raw or "").strip().upper()
+    if not text:
+        return None
+    match = re.fullmatch(r"(?:HKEX:)?0*(\d{1,5})(?:\.HK)?", text)
+    if not match:
+        return None
+    num = int(match.group(1))
+    if num <= 0:
+        return None
+    return f"{num:04d}.HK"
+
+
+def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> Dict[str, str]:
     """
-    載入港股主要藍籌與高流動性中型股清單，並嘗試從 Wikipedia 補充最新恒指成份股。
+    讀取可選的港股本地補充清單 JSON（預設 docs/data/hk_extra_universe.json）。
+    支援格式：
+    - {"0011.HK": "恒生銀行", "700": "騰訊"}
+    - {"stocks": ...} / {"tickers": ...} / {"items": ...} / {"universe": ...}
+    - ["0011.HK", "9992"]
+    - [{"ticker": "0011.HK", "name": "恒生銀行"}, {"code": "9992", "name": "泡泡瑪特"}]
+    """
+    resolved_path = (
+        extra_universe_path
+        if extra_universe_path is not None
+        else (os.environ.get("HK_EXTRA_UNIVERSE_PATH", "").strip() or DEFAULT_HK_EXTRA_UNIVERSE_PATH)
+    )
+    if not resolved_path or not os.path.isfile(resolved_path):
+        return {}
+
+    try:
+        with open(resolved_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+    except Exception as exc:
+        logger.warning("讀取本地港股補充清單失敗 (%s)：%s", resolved_path, exc)
+        return {}
+
+    if isinstance(raw_data, dict):
+        for wrapper_key in ("stocks", "tickers", "items", "universe"):
+            if wrapper_key in raw_data and isinstance(raw_data[wrapper_key], (dict, list)):
+                raw_data = raw_data[wrapper_key]
+                break
+
+    extras: Dict[str, str] = {}
+    if isinstance(raw_data, dict):
+        for raw_key, raw_val in raw_data.items():
+            norm = _normalize_hk_ticker(str(raw_key))
+            if not norm:
+                continue
+            if isinstance(raw_val, dict):
+                name = str(raw_val.get("name") or raw_val.get("company") or "").strip()
+            else:
+                name = str(raw_val).strip() if raw_val is not None else ""
+            if norm not in extras or (not extras[norm] and name):
+                extras[norm] = name
+    elif isinstance(raw_data, list):
+        for item in raw_data:
+            if isinstance(item, str):
+                norm = _normalize_hk_ticker(item)
+                if norm and norm not in extras:
+                    extras[norm] = ""
+            elif isinstance(item, dict):
+                raw_code = item.get("ticker") or item.get("symbol") or item.get("code") or ""
+                norm = _normalize_hk_ticker(str(raw_code))
+                if not norm:
+                    continue
+                name = str(item.get("name") or item.get("company") or "").strip()
+                if norm not in extras or (not extras[norm] and name):
+                    extras[norm] = name
+
+    return extras
+
+
+def get_hk_universe(extra_universe_path: Optional[str] = None) -> Dict[str, Tuple[str, str]]:
+    """
+    載入港股主要藍籌與高流動性中型股清單，並合併去重：
+    1) HK_MAJOR_STOCKS 內置核心清單
+    2) Wikipedia 最新恒指成份股
+    3) 可選本地補充清單（預設 docs/data/hk_extra_universe.json）
     回傳：{yf_ticker: (company_name, "HKEX")}
     """
-    universe: Dict[str, Tuple[str, str]] = {
-        ticker: (name, "HKEX") for ticker, name in HK_MAJOR_STOCKS.items()
-    }
+    universe: Dict[str, Tuple[str, str]] = {}
+    for ticker, name in HK_MAJOR_STOCKS.items():
+        norm = _normalize_hk_ticker(ticker) or ticker
+        if norm not in universe:
+            universe[norm] = (name, "HKEX")
 
     hsi_html = _http_get_with_retry("https://en.wikipedia.org/wiki/Hang_Seng_Index")
     if hsi_html:
@@ -661,8 +757,9 @@ def get_hk_universe() -> Dict[str, Tuple[str, str]]:
                             match = re.search(r"\d{1,5}", cols[ticker_idx])
                             if not match:
                                 continue
-                            num = int(match.group(0))
-                            yf_sym = f"{num:04d}.HK"
+                            yf_sym = _normalize_hk_ticker(match.group(0))
+                            if not yf_sym:
+                                continue
                             if yf_sym not in universe:
                                 universe[yf_sym] = (cols[name_idx].strip() or yf_sym, "HKEX")
                                 added += 1
@@ -670,6 +767,17 @@ def get_hk_universe() -> Dict[str, Tuple[str, str]]:
                 logger.info("已從 Wikipedia 補充最新恒指成份股：%d 隻", added)
         except Exception as exc:
             logger.warning("補充恒指成份股失敗（已使用內置完整名單）：%s", exc)
+
+    extra_stocks = _load_local_hk_extra_universe(extra_universe_path)
+    if extra_stocks:
+        extra_added = 0
+        for yf_sym, name in extra_stocks.items():
+            if yf_sym not in universe:
+                universe[yf_sym] = (name or yf_sym, "HKEX")
+                extra_added += 1
+            elif name and (not universe[yf_sym][0] or universe[yf_sym][0] == yf_sym):
+                universe[yf_sym] = (name, "HKEX")
+        logger.info("已載入本地港股補充清單：共 %d 隻（去重後新增 %d 隻）", len(extra_stocks), extra_added)
 
     logger.info("港股掃描股票池總數：%d 隻", len(universe))
     return universe
@@ -797,12 +905,77 @@ def _determine_latest_market_date(data_map: Dict[str, pd.DataFrame]) -> Optional
     return most_common_date
 
 
+def compute_hk_liquidity_metrics(
+    df: Optional[pd.DataFrame],
+    min_avg_turnover_20d: Optional[float] = None,
+    window: int = 20,
+) -> Dict[str, object]:
+    """
+    計算港股成交額與流動性指標（以 Volume * Close 估算近 20 日均額及當日成交額）。
+    當 min_avg_turnover_20d > 0 時同步檢查是否達標；未設門檻時僅提供分級與顯示。
+    """
+    threshold = float(min_avg_turnover_20d) if (min_avg_turnover_20d is not None and min_avg_turnover_20d > 0) else None
+    if df is None or df.empty or not {"Close", "Volume"}.issubset(df.columns):
+        return {
+            "avgTurnover20d": None,
+            "turnoverToday": None,
+            "liquidityTier": None,
+            "liquidityLabelZh": None,
+            "passesLiquidity": threshold is None,
+        }
+
+    close_s = pd.to_numeric(df["Close"], errors="coerce")
+    vol_s = pd.to_numeric(df["Volume"], errors="coerce")
+    turnover_s = (close_s * vol_s).replace([np.inf, -np.inf], np.nan).dropna()
+    turnover_s = turnover_s[turnover_s >= 0]
+    if turnover_s.empty:
+        return {
+            "avgTurnover20d": None,
+            "turnoverToday": None,
+            "liquidityTier": None,
+            "liquidityLabelZh": None,
+            "passesLiquidity": threshold is None,
+        }
+
+    avg_20d = float(turnover_s.tail(window).mean())
+    today_to = float(turnover_s.iloc[-1])
+
+    if avg_20d >= HK_LIQUIDITY_HIGH_HKD:
+        tier, label_zh = "HIGH", "高流動性"
+    elif avg_20d >= HK_LIQUIDITY_MEDIUM_HKD:
+        tier, label_zh = "MEDIUM", "中流動性"
+    else:
+        tier, label_zh = "LOW", "偏低流動性"
+
+    passes = True if threshold is None else (avg_20d >= threshold)
+    return {
+        "avgTurnover20d": round(avg_20d, 2),
+        "turnoverToday": round(today_to, 2),
+        "liquidityTier": tier,
+        "liquidityLabelZh": label_zh,
+        "passesLiquidity": passes,
+    }
+
+
+def _format_hk_turnover(amount: Optional[float]) -> str:
+    """將港元成交額格式化為易讀字串（如 HK$1.25億、HK$3,420萬）。"""
+    if amount is None or not np.isfinite(amount):
+        return "--"
+    if amount >= 100_000_000.0:
+        return f"HK${amount / 100_000_000.0:.2f}億"
+    if amount >= 10_000.0:
+        return f"HK${amount / 10_000.0:,.0f}萬"
+    return f"HK${amount:,.0f}"
+
+
 def check_five_dimensions(
     df: pd.DataFrame,
     min_close_pos: float = 0.60,
+    min_avg_turnover_20d: Optional[float] = None,
 ) -> Optional[Tuple[float, float, float, str, float, float, bool]]:
     """
     嚴格檢查單一股票最新一個交易日是否同時滿足五維量價共振條件（附收市強度防長上影線假突破過濾）。
+    可選擇性啟用 min_avg_turnover_20d（近 20 日均額門檻）；預設 None 保留原有五維共振邏輯。
     若通過，回傳 (close_t, pct_change, vol_ratio, trade_date_str, close_pos, ema50_ext_pct, is_overextended)；
     否則回傳 None。
     """
@@ -888,6 +1061,12 @@ def check_five_dimensions(
     cond_5 = pre_3_vol_avg < prev_20_vol_avg
     if not cond_5:
         return None
+
+    # 可選流動性門檻：近 20 日平均成交額（Volume * Close）
+    if min_avg_turnover_20d is not None and min_avg_turnover_20d > 0:
+        avg_turnover_20d = float((close_series * vol_series).iloc[-20:].mean())
+        if np.isnan(avg_turnover_20d) or np.isinf(avg_turnover_20d) or avg_turnover_20d < min_avg_turnover_20d:
+            return None
 
     pct_change = ((close_t - close_prev) / close_prev) * 100.0
     trade_date_str = pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d")
@@ -1028,7 +1207,7 @@ def _suggest_hkex_expiry_month(ref_date: date) -> Tuple[str, int]:
 
 
 def build_hk_option_guidance(ticker: str, close_price: float, ref_date: date) -> HKOptionGuidance:
-    """根據港股是否屬於 Top 30 期權白名單，生成對應的輕微價外 Call 參考位或操作提示。"""
+    """根據港股是否屬於 Top 30 期權白名單，生成對應的輕微價外 Call 參考位、操作提示與月尾結算警示。"""
     if ticker not in HK_TOP30_OPTIONS_WHITELIST:
         return HKOptionGuidance(in_whitelist=False)
 
@@ -1043,12 +1222,22 @@ def build_hk_option_guidance(ticker: str, close_price: float, ref_date: date) ->
         strike_high = strike_low
 
     expiry_label, dte = _suggest_hkex_expiry_month(ref_date)
+    settlement_warning: Optional[str] = None
+    if dte is not None and dte <= HK_SETTLEMENT_WARN_DAYS:
+        settlement_warning = f"接近月結（剩餘 {dte} 日），留意時間值加速衰減與轉倉"
+    else:
+        curr_expiry = _hkex_monthly_expiry_date(ref_date.year, ref_date.month)
+        days_to_month_end = (curr_expiry - ref_date).days
+        if 0 <= days_to_month_end <= HK_SETTLEMENT_WARN_DAYS:
+            settlement_warning = f"接近月結（剩餘 {days_to_month_end} 日），留意時間值加速衰減與轉倉"
+
     return HKOptionGuidance(
         in_whitelist=True,
         strike_low=strike_low,
         strike_high=strike_high,
         expiry_label=expiry_label,
         dte=dte,
+        settlement_warning=settlement_warning,
     )
 
 
@@ -2083,43 +2272,50 @@ def export_hk_dashboard_snapshot(
     market_regime: Dict[str, object],
     backtest_summary: Dict[str, object],
     data_map: Dict[str, pd.DataFrame],
-) -> None:
+    min_avg_turnover_20d: Optional[float] = None,
+    output_dir: Optional[str] = None,
+) -> Dict[str, object]:
     """輸出港股五維突破與歷史戰績靜態數據檔（docs/data/hk_breakouts_data.json & .js）。"""
     prev = _load_existing_snapshot("hk_breakouts_data.json")
     latest_prices = _latest_prices_from_data_map(data_map)
+    threshold = float(min_avg_turnover_20d) if (min_avg_turnover_20d is not None and min_avg_turnover_20d > 0) else None
 
-    new_hist_entries = [
-        {
-            "ticker": f"{s.display_code}.HK",
-            "name": s.name,
-            "source": "港股五維共振",
-            "entryClose": round(s.close, 2),
-            "detail": f"量比 {s.vol_ratio:.2f}x｜RS {s.rs_63d_pct:+.1f}%" if s.rs_63d_pct is not None else f"量比 {s.vol_ratio:.2f}x",
-            "tvUrl": s.tv_url,
-        }
-        for s in candidates
-    ]
-    signal_history = update_signal_history(
-        existing_history=prev.get("signalHistory") if isinstance(prev.get("signalHistory"), list) else [],
-        trade_date=trade_date,
-        new_entries=new_hist_entries,
-        latest_prices=latest_prices,
-        max_dates=15,
-    )
+    exported_candidates: List[Dict[str, object]] = []
+    filtered_candidates: List[StockCandidate] = []
+    for s in candidates:
+        cand_ticker = f"{s.display_code}.HK"
+        df = data_map.get(s.ticker)
+        if df is None:
+            df = data_map.get(cand_ticker)
 
-    payload = {
-        "meta": {
-            "market": "HK",
-            "tradeDate": trade_date,
-            "generatedAtHKT": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
-            "scannedCount": scanned_count,
-            "hitCount": len(candidates),
-        },
-        "marketRegime": market_regime,
-        "backtest": backtest_summary,
-        "candidates": [
+        avg_turnover_20d = s.avg_turnover_20d
+        turnover_today = s.turnover_today
+        liquidity_tier = s.liquidity_tier
+        liquidity_label_zh = s.liquidity_label_zh
+        passes_liquidity = s.passes_liquidity
+
+        if avg_turnover_20d is None and df is not None:
+            liq = compute_hk_liquidity_metrics(df, min_avg_turnover_20d=threshold)
+            avg_turnover_20d = liq["avgTurnover20d"]
+            turnover_today = liq["turnoverToday"]
+            liquidity_tier = liq["liquidityTier"]
+            liquidity_label_zh = liq["liquidityLabelZh"]
+            passes_liquidity = bool(liq["passesLiquidity"])
+        elif threshold is not None:
+            passes_liquidity = (avg_turnover_20d is not None) and (avg_turnover_20d >= threshold)
+
+        if threshold is not None and not passes_liquidity:
+            continue
+
+        filtered_candidates.append(s)
+        stop_loss_pct = (
+            round(((s.close - s.stop_loss) / s.close) * 100.0, 2)
+            if (s.close and s.stop_loss is not None)
+            else None
+        )
+        exported_candidates.append(
             {
-                "ticker": f"{s.display_code}.HK",
+                "ticker": cand_ticker,
                 "displayCode": s.display_code,
                 "name": s.name,
                 "close": round(s.close, 2),
@@ -2130,18 +2326,55 @@ def export_hk_dashboard_snapshot(
                 "isOverextended": s.is_overextended,
                 "atr14": s.atr14,
                 "stopLoss": s.stop_loss,
+                "stopLossPct": stop_loss_pct,
                 "hv20Pct": s.hv20_pct,
                 "rs63dPct": s.rs_63d_pct,
+                "avgTurnover20d": avg_turnover_20d,
+                "turnoverToday": turnover_today,
+                "liquidityTier": liquidity_tier,
+                "liquidityLabelZh": liquidity_label_zh,
+                "passesLiquidity": passes_liquidity,
                 "tvUrl": s.tv_url,
                 "hkOptionGuide": asdict(s.hk_option_guide) if s.hk_option_guide else None,
             }
-            for s in candidates
-        ],
+        )
+
+    new_hist_entries = [
+        {
+            "ticker": f"{s.display_code}.HK",
+            "name": s.name,
+            "source": "港股五維共振",
+            "entryClose": round(s.close, 2),
+            "detail": f"量比 {s.vol_ratio:.2f}x｜RS {s.rs_63d_pct:+.1f}%" if s.rs_63d_pct is not None else f"量比 {s.vol_ratio:.2f}x",
+            "tvUrl": s.tv_url,
+        }
+        for s in filtered_candidates
+    ]
+    signal_history = update_signal_history(
+        existing_history=prev.get("signalHistory") if isinstance(prev.get("signalHistory"), list) else [],
+        trade_date=trade_date,
+        new_entries=new_hist_entries,
+        latest_prices=latest_prices,
+        max_dates=15,
+    )
+
+    payload: Dict[str, object] = {
+        "meta": {
+            "market": "HK",
+            "tradeDate": trade_date,
+            "generatedAtHKT": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
+            "scannedCount": scanned_count,
+            "hitCount": len(exported_candidates),
+            "minAvgTurnover20d": threshold,
+        },
+        "marketRegime": market_regime,
+        "backtest": backtest_summary,
+        "candidates": exported_candidates,
         "signalHistory": signal_history,
     }
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(base_dir, "docs", "data")
+    data_dir = output_dir if output_dir is not None else os.path.join(base_dir, "docs", "data")
     os.makedirs(data_dir, exist_ok=True)
     json_path = os.path.join(data_dir, "hk_breakouts_data.json")
     js_path = os.path.join(data_dir, "hk_breakouts_data.js")
@@ -2152,7 +2385,8 @@ def export_hk_dashboard_snapshot(
         f.write("window.__HK_BREAKOUTS_DATA__ = ")
         f.write(json_str)
         f.write(";\n")
-    logger.info("已輸出港股五維戰情室數據：%s（命中 %d 隻，歷史追蹤 %d 筆）", json_path, len(candidates), len(signal_history))
+    logger.info("已輸出港股五維戰情室數據：%s（命中 %d 隻，歷史追蹤 %d 筆）", json_path, len(exported_candidates), len(signal_history))
+    return payload
 
 
 def export_us_dashboard_snapshot(
@@ -2676,6 +2910,8 @@ def run_screen(
     market: str,
     batch_size: int = 50,
     delay: float = 1.2,
+    hk_min_turnover: Optional[float] = None,
+    hk_extra_universe_path: Optional[str] = None,
 ) -> Tuple[
     List[StockCandidate],
     int,
@@ -2692,7 +2928,18 @@ def run_screen(
     prev_snap = _load_existing_snapshot("hk_breakouts_data.json" if market == "HK" else "us_options_data.json")
     prev_trade_date = (prev_snap.get("meta") or {}).get("tradeDate") if isinstance(prev_snap.get("meta"), dict) else None
 
-    universe = get_hk_universe() if market == "HK" else get_us_universe()
+    effective_hk_min_turnover = hk_min_turnover
+    if market == "HK" and effective_hk_min_turnover is None:
+        env_min_to = os.environ.get("HK_MIN_AVG_TURNOVER", "").strip()
+        if env_min_to:
+            try:
+                parsed_to = float(env_min_to)
+                if parsed_to > 0:
+                    effective_hk_min_turnover = parsed_to
+            except ValueError:
+                logger.warning("略過無效的 HK_MIN_AVG_TURNOVER 環境變數值：%s", env_min_to)
+
+    universe = get_hk_universe(extra_universe_path=hk_extra_universe_path) if market == "HK" else get_us_universe()
     tickers = list(universe.keys())
     if market == "US":
         for bench_t in ("SPY", "QQQ"):
@@ -2743,7 +2990,10 @@ def run_screen(
         if latest_date is not None and pd.Timestamp(df.index[-1]).normalize() < latest_date:
             continue
 
-        result = check_five_dimensions(df)
+        result = check_five_dimensions(
+            df,
+            min_avg_turnover_20d=effective_hk_min_turnover if market == "HK" else None,
+        )
         if result is None:
             continue
 
@@ -2757,6 +3007,11 @@ def run_screen(
             df["Close"].astype(float).tolist(),
         )
         rs_63d = compute_relative_strength(df["Close"].astype(float).tolist(), bench_closes) if bench_closes else None
+        hk_liq = (
+            compute_hk_liquidity_metrics(df, min_avg_turnover_20d=effective_hk_min_turnover)
+            if market == "HK"
+            else None
+        )
 
         display_code = ticker.replace(".HK", "") if market == "HK" else ticker.replace("-", ".")
         hk_guide = build_hk_option_guidance(ticker, close_t, ref_date) if market == "HK" else None
@@ -2778,6 +3033,11 @@ def run_screen(
                 stop_loss=hv_atr["stopLoss"],
                 hv20_pct=hv_atr["hv20Pct"],
                 rs_63d_pct=rs_63d,
+                avg_turnover_20d=hk_liq["avgTurnover20d"] if hk_liq else None,
+                turnover_today=hk_liq["turnoverToday"] if hk_liq else None,
+                liquidity_tier=hk_liq["liquidityTier"] if hk_liq else None,
+                liquidity_label_zh=hk_liq["liquidityLabelZh"] if hk_liq else None,
+                passes_liquidity=bool(hk_liq["passesLiquidity"]) if hk_liq else True,
             )
         )
 
@@ -2795,6 +3055,7 @@ def run_screen(
                 market_regime=market_regime,
                 backtest_summary=backtest_summary,
                 data_map=data_map,
+                min_avg_turnover_20d=effective_hk_min_turnover,
             )
         except Exception as exc:
             logger.warning("輸出港股戰情室數據檔時發生非致命錯誤：%s", exc)
@@ -2897,10 +3158,17 @@ def build_telegram_messages(
                 )
             else:
                 hk_extra = "   💡 <i>期權流動性一般，建議以正股操作為主</i>\n"
+            if g.settlement_warning:
+                hk_extra += f"   🗓️ <i>⚠️ {html.escape(g.settlement_warning)}</i>\n"
 
         risk_bits: List[str] = []
         if stock.stop_loss is not None:
-            risk_bits.append(f"止損參考 {currency}{stock.stop_loss:,.2f}")
+            dist_pct = ((stock.close - stock.stop_loss) / stock.close) * 100.0 if stock.close > 0 else None
+            dist_str = f" (-{dist_pct:.2f}%)" if dist_pct is not None else ""
+            risk_bits.append(f"止損參考 {currency}{stock.stop_loss:,.2f}{dist_str}")
+        if market == "HK" and stock.avg_turnover_20d is not None:
+            liq_lbl = f" {stock.liquidity_label_zh}" if stock.liquidity_label_zh else ""
+            risk_bits.append(f"20日均額 {_format_hk_turnover(stock.avg_turnover_20d)}{liq_lbl}")
         if stock.rs_63d_pct is not None:
             risk_bits.append(f"RS {stock.rs_63d_pct:+.1f}%")
         if stock.is_overextended:
@@ -2966,6 +3234,9 @@ def format_plain_report(
                 f"量比：{stock.vol_ratio:.2f} 倍"
             )
             entry += f"\n    TradingView：{stock.tv_url}"
+            if market == "HK" and stock.avg_turnover_20d is not None:
+                liq_lbl = f"（{stock.liquidity_label_zh}）" if stock.liquidity_label_zh else ""
+                entry += f"\n    20日均額：{_format_hk_turnover(stock.avg_turnover_20d)}{liq_lbl}"
             if market == "HK" and stock.hk_option_guide is not None:
                 g = stock.hk_option_guide
                 if g.in_whitelist and g.strike_low is not None and g.strike_high is not None and g.expiry_label:
@@ -2980,6 +3251,8 @@ def format_plain_report(
                     )
                 else:
                     entry += "\n    提示：期權流動性一般，建議以正股操作為主"
+                if g.settlement_warning:
+                    entry += f"\n    結算警示：{g.settlement_warning}"
             lines.append(entry)
     lines.append("=" * 68)
     return "\n".join(lines)
@@ -3300,6 +3573,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="即使交易日與上次相同（休市日），仍強制發送 Telegram 通知",
     )
+    parser.add_argument(
+        "--hk-min-turnover",
+        type=float,
+        default=None,
+        help="港股 20 日均額可選門檻（港元，例如 20000000 代表 2,000 萬港元）；未設則僅顯示不阻擋",
+    )
+    parser.add_argument(
+        "--hk-extra-universe",
+        type=str,
+        default=None,
+        help="港股可選本地補充清單 JSON 路徑（預設讀取 docs/data/hk_extra_universe.json）",
+    )
     return parser.parse_args()
 
 
@@ -3328,6 +3613,8 @@ def main() -> int:
         market=args.market,
         batch_size=args.batch_size,
         delay=args.delay,
+        hk_min_turnover=args.hk_min_turnover,
+        hk_extra_universe_path=args.hk_extra_universe,
     )
 
     if args.market == "HK":
