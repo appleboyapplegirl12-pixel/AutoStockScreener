@@ -264,10 +264,16 @@
             <div class="kpi-mini"><span class="kpi-label">交易日</span><strong id="hkKpiDate" class="mono" style="font-size:13px">--</strong></div>
             <div class="kpi-mini"><span class="kpi-label">大市燈號</span><strong id="hkKpiRegime" style="font-size:13px">--</strong></div>
             <div class="kpi-mini"><span class="kpi-label">掃描股數</span><strong id="hkKpiScanned" class="mono">0</strong></div>
-            <div class="kpi-mini"><span class="kpi-label">今日命中</span><strong id="hkKpiHits" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">做多命中</span><strong id="hkKpiHits" class="mono">0</strong></div>
+            <div class="kpi-mini"><span class="kpi-label">影子做淡</span><strong id="hkKpiBearHits" class="mono text-bear">0</strong></div>
           </div>
         </div>
+        <div class="filter-pills" id="hkModePills">
+          <button class="filter-pill active" data-hk-mode="long">🚀 做多突破 (<span id="hkLongCount">0</span>)</button>
+          <button class="filter-pill" data-hk-mode="bear">🐻 做淡破位 · 影子觀察模式 (<span id="hkBearCount">0</span>)</button>
+        </div>
       </div>
+      <div id="hkBearShadowBanner" class="card banner-warn hidden" style="margin-bottom:16px"></div>
       <div id="hkCardsGrid" class="radar-grid"></div>
     </section>
 
@@ -479,6 +485,6 @@
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
   <script src="data/us_options_data.js"></script>
   <script src="data/hk_breakouts_data.js"></script>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

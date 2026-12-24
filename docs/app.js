@@ -16,6 +16,7 @@
   let unusualSide = "CALL";
   let smallOtmSide = "CALL";
   let currentBoard = "radar2";
+  let currentHkMode = "long";
   let currentHistMarket = "ALL";
   let simStrategy = "LONG_CALL";
 
@@ -239,6 +240,9 @@
     renderHkTab,
     setHkDataForTest: (d) => {
       HK_DATA = d;
+    },
+    setHkModeForTest: (mode) => {
+      currentHkMode = mode === "bear" ? "bear" : "long";
     },
   };
 
@@ -492,10 +496,12 @@
     }
     if (!HK_DATA) {
       HK_DATA = {
-        meta: { tradeDate: "--", scannedCount: 0, hitCount: 0 },
+        meta: { tradeDate: "--", scannedCount: 0, hitCount: 0, bearHitCount: 0 },
         marketRegime: null,
         backtest: null,
+        bearBacktest: null,
         candidates: [],
+        bearCandidates: [],
         signalHistory: [],
       };
     }
@@ -551,6 +557,7 @@
       setupSearch();
       setupSideSwitches();
       setupRadarFilters();
+      setupHkModeFilters();
       setupHistoryFilters();
       setupSimulator();
       setupTradingViewLinks();
@@ -1239,19 +1246,133 @@
   }
 
   // -------------------------------------------------------------------------
-  // Tab 3: HK 5-Dimension Breakouts
+  // Tab 3: HK 5-Dimension Breakouts + Shadow Bear Breakdown Mode
   // -------------------------------------------------------------------------
+  function setupHkModeFilters() {
+    const wrap = $("hkModePills");
+    if (!wrap) return;
+    wrap.querySelectorAll(".filter-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        currentHkMode = pill.dataset.hkMode === "bear" ? "bear" : "long";
+        wrap.querySelectorAll(".filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        renderHkTab();
+      });
+    });
+  }
+
   function renderHkTab() {
     const meta = HK_DATA?.meta || {};
     const reg = HK_DATA?.marketRegime || null;
     const cands = HK_DATA?.candidates || [];
+    const bearCands = HK_DATA?.bearCandidates || [];
+    const bearBt = HK_DATA?.bearBacktest || null;
 
     $("hkKpiDate").textContent = meta.tradeDate || "--";
     $("hkKpiRegime").textContent = reg ? reg.labelZh : "待更新";
     $("hkKpiScanned").textContent = meta.scannedCount || 0;
     $("hkKpiHits").textContent = cands.length;
+    if ($("hkKpiBearHits")) $("hkKpiBearHits").textContent = bearCands.length;
+    if ($("hkLongCount")) $("hkLongCount").textContent = cands.length;
+    if ($("hkBearCount")) $("hkBearCount").textContent = bearCands.length;
+
+    const descEl = $("hkMetaDesc");
+    if (descEl) {
+      descEl.textContent =
+        currentHkMode === "bear"
+          ? "🧪 影子觀察模式：收市 < EMA50 < SMA200｜弱勢陰燭(收位 ≤ 40%)｜跌穿 20 日低｜量比 ≥ 1.3x｜近 20 日均額 ≥ HK$2,000 萬（僅寫入快照觀察，不發 Telegram）"
+          : "收市 > EMA50 > SMA200｜強陽收市(≥60%)｜破 20 日高｜量比 ≥ 1.5x｜前 3 日 VCP 縮量";
+    }
+
+    const pillsWrap = $("hkModePills");
+    if (pillsWrap) {
+      pillsWrap.querySelectorAll(".filter-pill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.hkMode === currentHkMode);
+      });
+    }
+
+    const bearBanner = $("hkBearShadowBanner");
+    if (bearBanner) {
+      if (currentHkMode === "bear") {
+        let btSummary = "等待下一次港股收市掃描生成獨立 2 年做淡影子回測。";
+        if (bearBt && bearBt.ok) {
+          const h5 = bearBt.horizon5d || {};
+          const h10 = bearBt.horizon10d || {};
+          const h20 = bearBt.horizon20d || {};
+          btSummary = `獨立做淡回測（${bearBt.totalSignals} 次訊號）：5日勝率 <b>${h5.winRatePct}%</b> (${fmtPct(h5.avgReturnPct, 2)}) ｜ 10日勝率 <b>${h10.winRatePct}%</b> (${fmtPct(h10.avgReturnPct, 2)}) ｜ 20日勝率 <b>${h20.winRatePct}%</b> (${fmtPct(h20.avgReturnPct, 2)})`;
+        }
+        bearBanner.innerHTML = `
+          <div class="banner-body">
+            <div>
+              <strong>🧪 影子觀察模式（做淡破位 Bear Breakdown）</strong>
+              <p class="muted" style="margin-top:4px">與「做多五維共振」完全分離統計，暫不觸發 Telegram 推播。${btSummary}</p>
+            </div>
+            <span class="tag tag-bear">SHADOW ONLY</span>
+          </div>
+        `;
+        bearBanner.classList.remove("hidden");
+      } else {
+        bearBanner.classList.add("hidden");
+      }
+    }
 
     const grid = $("hkCardsGrid");
+    if (currentHkMode === "bear") {
+      if (!bearCands.length) {
+        grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">
+          ${meta.tradeDate && meta.tradeDate !== "--"
+            ? `港股交易日 ${esc(meta.tradeDate)} 暫無符合「做淡破位（影子觀察模式）」條件之股份。`
+            : "等待下一次港股收市後 GitHub Actions 自動生成做淡破位影子數據。"}
+        </div>`;
+        return;
+      }
+
+      grid.innerHTML = bearCands
+        .map((s, i) => {
+          const displayCode = String(s.displayCode || String(s.ticker || "").replace(/\.HK$/i, "")).trim();
+          const closeNum = Number(s.close);
+          const slNum = s.stopLoss != null ? Number(s.stopLoss) : null;
+          const stopUpPct =
+            slNum != null && Number.isFinite(closeNum) && closeNum > 0
+              ? ((slNum - closeNum) / closeNum) * 100
+              : null;
+          const stopText =
+            slNum != null
+              ? `HK$${slNum.toFixed(2)}${stopUpPct != null ? ` (+${stopUpPct.toFixed(2)}%)` : ""}`
+              : "--";
+          const turnoverText =
+            s.avgTurnover20dM != null
+              ? `${fmtHkTurnover(Number(s.avgTurnover20dM) * 1_000_000)} (${Number(s.avgTurnover20dM).toFixed(1)}M)`
+              : "--";
+
+          return `
+            <div class="radar-card">
+              <div class="rc-top">
+                <div>
+                  <div>
+                    <span class="rc-rank">${i + 1}</span>
+                    <span class="rc-sym mono">${esc(s.ticker)}</span>
+                    <span class="mono text-bear">${fmtPct(s.pctChange)}</span>
+                    <span class="tag tag-bear">🐻 做淡破位</span>
+                    <span class="tag tag-muted">🧪 影子觀察</span>
+                  </div>
+                  <div class="rc-name">${esc(s.name)} · 收市 HK$${closeNum.toFixed(2)} · 量比 ${Number(s.volRatio).toFixed(2)}x</div>
+                </div>
+                <span class="rc-score mono">收弱 ${Math.round((s.closePos ?? 0) * 100)}%</span>
+              </div>
+              <div class="rc-contract-box mono">
+                <div style="margin-bottom:4px">🛡️ 做淡止損參考 (+1.5 ATR)：<b>${esc(stopText)}</b> ｜ ATR14：<b>${s.atr14 != null ? `HK$${Number(s.atr14).toFixed(2)}` : "--"}</b></div>
+                <div>💧 近 20 日均成交額：<b>${esc(turnoverText)}</b></div>
+              </div>
+              <div class="rc-actions">
+                <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" onclick="return window.openTradingViewWithCopy('HKEX:${esc(displayCode)}', this.href);" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return;
+    }
+
     if (!cands.length) {
       grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">
         ${meta.tradeDate && meta.tradeDate !== "--"
@@ -1724,12 +1845,33 @@
     `;
   }
 
+  function _bearBtCardHtml(title, bt) {
+    if (!bt || !bt.ok) return "";
+    const h5 = bt.horizon5d || {};
+    const h10 = bt.horizon10d || {};
+    const h20 = bt.horizon20d || {};
+    return `
+      <div class="bt-card">
+        <h3>${title}</h3>
+        <div class="muted" style="font-size:12px">
+          🧪 影子觀察獨立統計 · 檢驗 ${bt.stocksEvaluated} 隻股票 · 共 ${bt.totalSignals} 次做淡破位（做淡方向收益：跌越深回報越正）
+        </div>
+        <div class="bt-metrics mono">
+          <div class="bt-box"><span>5 日做淡勝率 / 均報</span><strong class="${(h5.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h5.winRatePct}%</strong><span>${fmtPct(h5.avgReturnPct, 2)} · PF ${h5.profitFactor}</span></div>
+          <div class="bt-box"><span>10 日做淡勝率 / 均報</span><strong class="${(h10.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h10.winRatePct}%</strong><span>${fmtPct(h10.avgReturnPct, 2)} · PF ${h10.profitFactor}</span></div>
+          <div class="bt-box"><span>20 日做淡勝率 / 均報</span><strong class="${(h20.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h20.winRatePct}%</strong><span>${fmtPct(h20.avgReturnPct, 2)} · PF ${h20.profitFactor}</span></div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderPerformanceTab() {
     const btGrid = $("backtestSummaryGrid");
     if (btGrid) {
       btGrid.innerHTML =
         _btCardHtml("🇺🇸 美股五維量價共振（2 年 Walk-Forward 回測）", DATA?.backtest) +
-        _btCardHtml("🇭🇰 港股五維量價共振（2 年 Walk-Forward 回測）", HK_DATA?.backtest);
+        _btCardHtml("🇭🇰 港股五維量價共振（2 年 Walk-Forward 回測）", HK_DATA?.backtest) +
+        _bearBtCardHtml("🐻 港股做淡破位 · 影子觀察（2 年獨立回測）", HK_DATA?.bearBacktest);
     }
     renderSignalHistoryTable();
   }

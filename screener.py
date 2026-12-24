@@ -38,6 +38,7 @@ import yfinance as yf
 
 from quant_analytics import (
     backtest_five_dim_universe,
+    backtest_hk_bear_breakdown_universe,
     check_earnings_crush_risk,
     compute_hv_and_atr,
     compute_iv_hv_assessment,
@@ -497,6 +498,24 @@ DEFAULT_HK_EXTRA_UNIVERSE_PATH = os.path.join(
 HK_LIQUIDITY_HIGH_HKD = 50_000_000.0
 HK_LIQUIDITY_MEDIUM_HKD = 10_000_000.0
 HK_SETTLEMENT_WARN_DAYS = 5
+HK_BEAR_MIN_VOL_RATIO = 1.3
+HK_BEAR_MIN_AVG_TURNOVER_HKD = 20_000_000.0
+
+
+@dataclass
+class HKBearCandidate:
+    ticker: str
+    display_code: str
+    name: str
+    close: float
+    pct_change: float
+    vol_ratio: float
+    close_pos: float
+    avg_turnover_20d_m: float
+    atr14: Optional[float]
+    stop_loss: Optional[float]
+    tv_url: str
+    trade_date: str
 
 
 @dataclass
@@ -1081,6 +1100,102 @@ def check_five_dimensions(
     )
 
 
+def check_hk_bear_breakdown(
+    df: pd.DataFrame,
+    max_close_pos: float = 0.40,
+) -> Optional[Tuple[float, float, float, str, float, float]]:
+    """
+    港股「做淡破位（Bear Breakdown）」影子掃描條件（與做多五維共振完全分離）：
+    1. 空頭趨勢：收市價 < EMA(50) 且 EMA(50) < SMA(200)
+    2. 弱勢陰燭：收市價 < 昨日收市價、收市價 < 開市價，且收市位置 <= max_close_pos（防長下影線假跌破）
+    3. 跌穿前低：收市價 < 過去 20 個交易日（不含當日）最低價
+    4. 放量破位：當日成交量 >= 過去 20 日均量的 1.3 倍
+    5. 流動性底線：近 20 日均成交額 >= HK$20,000,000
+    若通過，回傳 (close_t, pct_change, vol_ratio, trade_date_str, close_pos, avg_turnover_20d_m)；否則回傳 None。
+    """
+    if df is None or len(df) < 201:
+        return None
+
+    close_series = df["Close"].astype(float)
+    open_series = df["Open"].astype(float)
+    high_series = df["High"].astype(float)
+    low_series = df["Low"].astype(float)
+    vol_series = df["Volume"].astype(float)
+
+    ema50 = close_series.ewm(span=50, adjust=False).mean()
+    sma200 = close_series.rolling(window=200).mean()
+
+    close_t = float(close_series.iloc[-1])
+    open_t = float(open_series.iloc[-1])
+    high_t = float(high_series.iloc[-1])
+    low_t = float(low_series.iloc[-1])
+    vol_t = float(vol_series.iloc[-1])
+    close_prev = float(close_series.iloc[-2])
+
+    ema50_t = float(ema50.iloc[-1])
+    sma200_t = float(sma200.iloc[-1])
+
+    # 過去 20 個交易日（不含當日）：iloc[-21:-1]
+    prev_20_low = float(low_series.iloc[-21:-1].min())
+    prev_20_vol_avg = float(vol_series.iloc[-21:-1].mean())
+    avg_turnover_20d = float((close_series * vol_series).iloc[-20:].mean())
+
+    values = [
+        close_t,
+        open_t,
+        high_t,
+        low_t,
+        vol_t,
+        close_prev,
+        ema50_t,
+        sma200_t,
+        prev_20_low,
+        prev_20_vol_avg,
+        avg_turnover_20d,
+    ]
+    if any(np.isnan(v) or np.isinf(v) for v in values):
+        return None
+    if close_t <= 0 or close_prev <= 0 or prev_20_vol_avg <= 0 or vol_t <= 0:
+        return None
+
+    # 條件 1（空頭趨勢）：收市價 < EMA(50) 且 EMA(50) < SMA(200)
+    if not ((close_t < ema50_t) and (ema50_t < sma200_t)):
+        return None
+
+    # 條件 2（弱勢陰燭）：收市價 < 昨日收市價、收市價 < 開市價，且收市位置處於全日波幅下 40%
+    if not ((close_t < close_prev) and (close_t < open_t)):
+        return None
+    day_rng = max(0.0, high_t - low_t)
+    close_pos_raw = ((close_t - low_t) / day_rng) if day_rng > 1e-8 else 0.0
+    if close_pos_raw > max_close_pos:
+        return None
+
+    # 條件 3（跌穿前低）：收市價 < 過去 20 個交易日（不含當日）最低價
+    if not (close_t < prev_20_low):
+        return None
+
+    # 條件 4（放量破位）：當日成交量 >= 過去 20 日均量的 1.3 倍
+    vol_ratio = vol_t / prev_20_vol_avg
+    if vol_t < HK_BEAR_MIN_VOL_RATIO * prev_20_vol_avg:
+        return None
+
+    # 條件 5（流動性底線）：近 20 日均成交額 >= HK$20,000,000
+    if avg_turnover_20d < HK_BEAR_MIN_AVG_TURNOVER_HKD:
+        return None
+
+    pct_change = ((close_t - close_prev) / close_prev) * 100.0
+    trade_date_str = pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d")
+    avg_turnover_20d_m = round(avg_turnover_20d / 1_000_000.0, 2)
+    return (
+        close_t,
+        pct_change,
+        vol_ratio,
+        trade_date_str,
+        round(close_pos_raw, 2),
+        avg_turnover_20d_m,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Metadata & TradingView URL Builder
 # ---------------------------------------------------------------------------
@@ -1308,6 +1423,28 @@ def _compute_universe_backtest(data_map: Dict[str, pd.DataFrame]) -> Dict[str, o
             "volume": df["Volume"].astype(float).tolist(),
         }
     return backtest_five_dim_universe(series_map, min_close_pos=0.60, cooldown_bars=10)
+
+
+def _compute_hk_bear_backtest(data_map: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    """獨立執行港股「做淡破位」影子策略 2 年歷史回測（完全與做多 backtest 分離）。"""
+    series_map: Dict[str, Dict[str, List[float]]] = {}
+    for ticker, df in data_map.items():
+        if df is None or len(df) < 225:
+            continue
+        series_map[ticker] = {
+            "open": df["Open"].astype(float).tolist(),
+            "high": df["High"].astype(float).tolist(),
+            "low": df["Low"].astype(float).tolist(),
+            "close": df["Close"].astype(float).tolist(),
+            "volume": df["Volume"].astype(float).tolist(),
+        }
+    return backtest_hk_bear_breakdown_universe(
+        series_map,
+        max_close_pos=0.40,
+        min_vol_ratio=HK_BEAR_MIN_VOL_RATIO,
+        min_avg_turnover_hkd=HK_BEAR_MIN_AVG_TURNOVER_HKD,
+        cooldown_bars=10,
+    )
 
 # 網站即時查股核心必收美股與大盤 ETF（確保每日快照皆能直接搜尋分析）
 US_CORE_DASHBOARD_TICKERS: List[str] = [
@@ -2274,6 +2411,8 @@ def export_hk_dashboard_snapshot(
     data_map: Dict[str, pd.DataFrame],
     min_avg_turnover_20d: Optional[float] = None,
     output_dir: Optional[str] = None,
+    bear_candidates: Optional[List[HKBearCandidate]] = None,
+    bear_backtest: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """輸出港股五維突破與歷史戰績靜態數據檔（docs/data/hk_breakouts_data.json & .js）。"""
     prev = _load_existing_snapshot("hk_breakouts_data.json")
@@ -2358,6 +2497,23 @@ def export_hk_dashboard_snapshot(
         max_dates=15,
     )
 
+    exported_bear_candidates: List[Dict[str, object]] = [
+        {
+            "ticker": f"{b.display_code}.HK",
+            "displayCode": b.display_code,
+            "name": b.name,
+            "close": round(b.close, 2),
+            "pctChange": round(b.pct_change, 2),
+            "volRatio": round(b.vol_ratio, 2),
+            "closePos": round(b.close_pos, 2),
+            "avgTurnover20dM": round(b.avg_turnover_20d_m, 2),
+            "atr14": b.atr14,
+            "stopLoss": b.stop_loss,
+            "tvUrl": b.tv_url,
+        }
+        for b in (bear_candidates or [])
+    ]
+
     payload: Dict[str, object] = {
         "meta": {
             "market": "HK",
@@ -2365,11 +2521,14 @@ def export_hk_dashboard_snapshot(
             "generatedAtHKT": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
             "scannedCount": scanned_count,
             "hitCount": len(exported_candidates),
+            "bearHitCount": len(exported_bear_candidates),
             "minAvgTurnover20d": threshold,
         },
         "marketRegime": market_regime,
         "backtest": backtest_summary,
+        "bearBacktest": bear_backtest,
         "candidates": exported_candidates,
+        "bearCandidates": exported_bear_candidates,
         "signalHistory": signal_history,
     }
 
@@ -3045,8 +3204,60 @@ def run_screen(
     matches.sort(key=lambda item: item.vol_ratio, reverse=True)
     logger.info("五維篩選完成：共掃描 %d 隻有效股票，命中 %d 隻符合五維共振。", len(data_map), len(matches))
 
-    # 港股模式：同步輸出港股戰情室靜態數據檔供網頁顯示
+    # 港股模式：另外執行「做淡破位」影子掃描（不發 Telegram、不混入做多統計），並輸出港股戰情室靜態數據檔
     if market == "HK":
+        bear_candidates: List[HKBearCandidate] = []
+        for ticker, df in data_map.items():
+            if latest_date is not None and pd.Timestamp(df.index[-1]).normalize() < latest_date:
+                continue
+            bear_res = check_hk_bear_breakdown(df)
+            if bear_res is None:
+                continue
+            b_close, b_pct, b_vol_ratio, b_trade_date, b_close_pos, b_avg_to_m = bear_res
+            fallback_name, exchange_hint = universe.get(ticker, (ticker, "HKEX"))
+            b_name, b_tv_url = enrich_candidate_metadata(ticker, "HK", fallback_name, exchange_hint)
+            b_hv_atr = compute_hv_and_atr(
+                df["High"].astype(float).tolist(),
+                df["Low"].astype(float).tolist(),
+                df["Close"].astype(float).tolist(),
+            )
+            b_atr14 = b_hv_atr["atr14"]
+            b_stop_loss = round(b_close + 1.5 * b_atr14, 2) if b_atr14 is not None else None
+            b_display_code = ticker.replace(".HK", "")
+            bear_candidates.append(
+                HKBearCandidate(
+                    ticker=ticker,
+                    display_code=b_display_code,
+                    name=b_name,
+                    close=b_close,
+                    pct_change=b_pct,
+                    vol_ratio=b_vol_ratio,
+                    close_pos=b_close_pos,
+                    avg_turnover_20d_m=b_avg_to_m,
+                    atr14=b_atr14,
+                    stop_loss=b_stop_loss,
+                    tv_url=b_tv_url,
+                    trade_date=b_trade_date,
+                )
+            )
+        bear_candidates.sort(key=lambda item: item.vol_ratio, reverse=True)
+        logger.info(
+            "【港股影子做淡掃描】命中 %d 隻做淡破位候選（純寫入快照觀察，不發送 Telegram）",
+            len(bear_candidates),
+        )
+
+        bear_backtest = _compute_hk_bear_backtest(data_map)
+        if bear_backtest.get("ok"):
+            bh10 = bear_backtest.get("horizon10d", {})
+            logger.info(
+                "【2年港股做淡影子回測】共檢驗 %s 隻／%s 次訊號｜10日做淡勝率 %s%%｜均報 %s%%｜Profit Factor %s",
+                bear_backtest.get("stocksEvaluated"),
+                bear_backtest.get("totalSignals"),
+                bh10.get("winRatePct"),
+                bh10.get("avgReturnPct"),
+                bh10.get("profitFactor"),
+            )
+
         try:
             export_hk_dashboard_snapshot(
                 trade_date=latest_date_str,
@@ -3056,6 +3267,8 @@ def run_screen(
                 backtest_summary=backtest_summary,
                 data_map=data_map,
                 min_avg_turnover_20d=effective_hk_min_turnover,
+                bear_candidates=bear_candidates,
+                bear_backtest=bear_backtest,
             )
         except Exception as exc:
             logger.warning("輸出港股戰情室數據檔時發生非致命錯誤：%s", exc)

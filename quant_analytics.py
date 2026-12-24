@@ -570,6 +570,115 @@ def backtest_five_dim_universe(
     }
 
 
+def backtest_hk_bear_breakdown_universe(
+    ohlcv_series_map: Mapping[str, Dict[str, Sequence[float]]],
+    max_close_pos: float = 0.40,
+    min_vol_ratio: float = 1.3,
+    min_avg_turnover_hkd: float = 20_000_000.0,
+    cooldown_bars: int = 10,
+) -> Dict[str, Any]:
+    """Run strictly causal 2-year shadow backtest for HK Bear Breakdown (short direction).
+
+    Completely isolated from the long 5-Dimension backtest.
+    Short return at horizon h is ((close_t - close_{t+h}) / close_t) * 100.
+    """
+    rets_5: List[float] = []
+    rets_10: List[float] = []
+    rets_20: List[float] = []
+    stocks_tested = 0
+    total_signals = 0
+
+    alpha50 = 2.0 / 51.0
+
+    for _, cols in ohlcv_series_map.items():
+        opens = cols.get("open") or ()
+        highs = cols.get("high") or ()
+        lows = cols.get("low") or ()
+        closes = cols.get("close") or ()
+        vols = cols.get("volume") or ()
+        n = min(len(opens), len(highs), len(lows), len(closes), len(vols))
+        if n < 225:
+            continue
+        stocks_tested += 1
+
+        ema50 = [0.0] * n
+        ema50[0] = float(closes[0])
+        c_prefix = [0.0] * (n + 1)
+        v_prefix = [0.0] * (n + 1)
+        to_prefix = [0.0] * (n + 1)
+        c_prefix[1] = float(closes[0])
+        v_prefix[1] = float(vols[0])
+        to_prefix[1] = float(closes[0]) * float(vols[0])
+        for i in range(1, n):
+            ci = float(closes[i])
+            vi = float(vols[i])
+            ema50[i] = alpha50 * ci + (1.0 - alpha50) * ema50[i - 1]
+            c_prefix[i + 1] = c_prefix[i] + ci
+            v_prefix[i + 1] = v_prefix[i] + vi
+            to_prefix[i + 1] = to_prefix[i] + (ci * vi)
+
+        last_sig_idx = -999
+        for i in range(200, n - 20):
+            close_t = float(closes[i])
+            close_prev = float(closes[i - 1])
+            open_t = float(opens[i])
+            high_t = float(highs[i])
+            low_t = float(lows[i])
+            vol_t = float(vols[i])
+            if close_t <= 0 or close_prev <= 0 or vol_t <= 0:
+                continue
+
+            # 1. Bear trend: Close < EMA50 < SMA200
+            sma200_t = (c_prefix[i + 1] - c_prefix[i + 1 - 200]) / 200.0
+            if not (close_t < ema50[i] and ema50[i] < sma200_t):
+                continue
+
+            # 2. Weak bearish candle: Close < prev close, Close < Open, close_pos <= max_close_pos
+            if not (close_t < close_prev and close_t < open_t):
+                continue
+            day_rng = max(0.0, high_t - low_t)
+            close_pos = ((close_t - low_t) / day_rng) if day_rng > 1e-8 else 0.0
+            if close_pos > max_close_pos:
+                continue
+
+            # 3. Breakdown below prior 20-day low (excluding today)
+            prev_20_low = min(float(lows[j]) for j in range(i - 20, i))
+            if close_t >= prev_20_low:
+                continue
+
+            # 4. Volume expansion >= 1.3x prior 20-day avg volume
+            prev_20_vol_avg = (v_prefix[i] - v_prefix[i - 20]) / 20.0
+            if prev_20_vol_avg <= 0 or vol_t < min_vol_ratio * prev_20_vol_avg:
+                continue
+
+            # 5. Liquidity floor: recent 20-day avg turnover >= HK$20M
+            avg_turnover_20d = (to_prefix[i + 1] - to_prefix[i + 1 - 20]) / 20.0
+            if avg_turnover_20d < min_avg_turnover_hkd:
+                continue
+
+            if i - last_sig_idx < cooldown_bars:
+                continue
+            last_sig_idx = i
+            total_signals += 1
+
+            # Short-direction forward returns (profit when price falls)
+            rets_5.append(((close_t - float(closes[i + 5])) / close_t) * 100.0)
+            rets_10.append(((close_t - float(closes[i + 10])) / close_t) * 100.0)
+            rets_20.append(((close_t - float(closes[i + 20])) / close_t) * 100.0)
+
+    return {
+        "ok": total_signals > 0,
+        "direction": "SHORT",
+        "stocksEvaluated": stocks_tested,
+        "totalSignals": total_signals,
+        "maxClosePos": max_close_pos,
+        "minAvgTurnoverM": round(min_avg_turnover_hkd / 1_000_000.0, 2),
+        "horizon5d": _summarize_horizon(rets_5),
+        "horizon10d": _summarize_horizon(rets_10),
+        "horizon20d": _summarize_horizon(rets_20),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 8. Rolling Signal History Tracker & Holiday Anti-Duplicate Guard
 # ---------------------------------------------------------------------------

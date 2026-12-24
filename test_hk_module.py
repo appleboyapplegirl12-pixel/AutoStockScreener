@@ -115,6 +115,9 @@ def _install_stdlib_stubs_if_needed() -> bool:
         def max(self):
             return max(self._vals)
 
+        def min(self):
+            return min(self._vals)
+
         def tail(self, n):
             return _Series(self._vals[-n:])
 
@@ -310,6 +313,61 @@ def _make_five_dim_df(
     highs[-1] = base_lvl + 4.20
     closes[-1] = base_lvl + 4.00
     vols[-1] = breakout_vol
+
+    return pd.DataFrame(
+        {
+            "Open": opens,
+            "High": highs,
+            "Low": lows,
+            "Close": closes,
+            "Volume": vols,
+        },
+        index=dates,
+    )
+
+
+def _make_bear_breakdown_df(
+    n: int = 230,
+    start_price: float = 200.0,
+    base_vol: float = 400_000.0,
+    breakdown_vol: float = 700_000.0,
+    long_lower_wick: bool = False,
+    break_prev_low: bool = True,
+) -> pd.DataFrame:
+    """Build a deterministic 230-bar downtrending OHLCV DataFrame whose last bar tests bear breakdown."""
+    dates = pd.bdate_range(end="2026-12-23", periods=n)
+    # Steady downtrend so Close < EMA50 < SMA200
+    closes = [start_price - i * 0.45 for i in range(n)]
+    opens = [c + 0.15 for c in closes]
+    highs = [c + 0.35 for c in closes]
+    lows = [c - 0.35 for c in closes]
+    vols = [base_vol] * n
+
+    # Flat support base over previous 20 bars (indices -21 .. -2)
+    base_lvl = closes[-22]
+    for i in range(n - 21, n - 1):
+        closes[i] = base_lvl
+        opens[i] = base_lvl + 0.10
+        highs[i] = base_lvl + 0.40
+        lows[i] = base_lvl - 0.40
+        vols[i] = base_vol
+
+    # Breakdown bar (last bar)
+    opens[-1] = base_lvl - 0.10
+    highs[-1] = base_lvl + 0.10
+    if long_lower_wick:
+        # Fake breakdown with long lower wick: close_pos = (close - low) / (high - low) > 0.40
+        closes[-1] = base_lvl - 1.50
+        lows[-1] = base_lvl - 6.00  # close_pos = 4.5 / 6.1 = 0.74 > 0.40
+    elif break_prev_low:
+        # Clean bearish breakdown closing near the low: close_pos <= 0.40
+        closes[-1] = base_lvl - 3.60
+        lows[-1] = base_lvl - 4.00  # close_pos = 0.4 / 4.1 = 0.097 <= 0.40
+    else:
+        # Does not close below prior 20-day low (base_lvl - 0.40)
+        closes[-1] = base_lvl - 0.30
+        lows[-1] = base_lvl - 0.35
+    vols[-1] = breakdown_vol
 
     return pd.DataFrame(
         {
@@ -555,6 +613,133 @@ class TestHkModuleUpgrades(unittest.TestCase):
         plain = screener.format_plain_report("HK", [cand], 225, "2026-12-28")
         self.assertIn("20日均額：HK$12.50億（高流動性）", plain)
         self.assertIn("結算警示：接近月結（剩餘 2 日），留意時間值加速衰減與轉倉", plain)
+
+    def test_check_hk_bear_breakdown_positive_and_negative_cases(self) -> None:
+        # 1. Valid bear breakdown (Close ~ 103, avg vol ~ 415k -> 20d avg turnover ~ HK$43M >= HK$20M)
+        valid_df = _make_bear_breakdown_df(start_price=200.0, base_vol=400_000.0, breakdown_vol=700_000.0)
+        res = screener.check_hk_bear_breakdown(valid_df)
+        self.assertIsNotNone(res)
+        self.assertEqual(len(res), 6)
+        close_t, pct_change, vol_ratio, trade_date_str, close_pos, avg_to_m = res
+        self.assertLess(pct_change, 0.0)
+        self.assertGreaterEqual(vol_ratio, 1.3)
+        self.assertEqual(trade_date_str, "2026-12-23")
+        self.assertLessEqual(close_pos, 0.40)
+        self.assertGreaterEqual(avg_to_m, 20.0)
+
+        # 2. Negative: liquidity below HK$20M floor (avg turnover ~ HK$4.3M)
+        low_liq_df = _make_bear_breakdown_df(start_price=200.0, base_vol=40_000.0, breakdown_vol=70_000.0)
+        self.assertIsNone(screener.check_hk_bear_breakdown(low_liq_df))
+
+        # 3. Negative: long lower wick fake breakdown (close_pos ~ 0.74 > 0.40)
+        wick_df = _make_bear_breakdown_df(
+            start_price=200.0,
+            base_vol=400_000.0,
+            breakdown_vol=700_000.0,
+            long_lower_wick=True,
+        )
+        self.assertIsNone(screener.check_hk_bear_breakdown(wick_df))
+
+        # 4. Negative: volume ratio < 1.3x
+        low_vol_df = _make_bear_breakdown_df(start_price=200.0, base_vol=400_000.0, breakdown_vol=480_000.0)
+        self.assertIsNone(screener.check_hk_bear_breakdown(low_vol_df))
+
+        # 5. Negative: does not break below prior 20-day low
+        no_break_df = _make_bear_breakdown_df(
+            start_price=200.0,
+            base_vol=400_000.0,
+            breakdown_vol=700_000.0,
+            break_prev_low=False,
+        )
+        self.assertIsNone(screener.check_hk_bear_breakdown(no_break_df))
+
+        # 6. Negative: uptrending stock fails Close < EMA50 < SMA200
+        bull_df = _make_five_dim_df(base_price=100.0, base_vol=400_000.0, breakout_vol=800_000.0)
+        self.assertIsNone(screener.check_hk_bear_breakdown(bull_df))
+
+        # 7. Negative: fewer than 201 bars
+        short_df = _make_bear_breakdown_df(n=150)
+        self.assertIsNone(screener.check_hk_bear_breakdown(short_df))
+
+    def test_hk_bear_shadow_export_and_independent_bear_backtest(self) -> None:
+        # Build 260-bar series with clean bear breakdown at bar 220 followed by further decline
+        n = 260
+        closes = [220.0 - i * 0.40 for i in range(n)]
+        opens = [c + 0.15 for c in closes]
+        highs = [c + 0.35 for c in closes]
+        lows = [c - 0.35 for c in closes]
+        vols = [400_000.0] * n
+
+        base_lvl = closes[199]
+        for i in range(200, 220):
+            closes[i] = base_lvl
+            opens[i] = base_lvl + 0.10
+            highs[i] = base_lvl + 0.40
+            lows[i] = base_lvl - 0.40
+            vols[i] = 400_000.0
+        opens[220] = base_lvl - 0.10
+        highs[220] = base_lvl + 0.10
+        closes[220] = base_lvl - 3.60
+        lows[220] = base_lvl - 4.00
+        vols[220] = 720_000.0
+        for i in range(221, n):
+            closes[i] = closes[220] - (i - 220) * 0.60
+            opens[i] = closes[i] + 0.20
+            highs[i] = closes[i] + 0.30
+            lows[i] = closes[i] - 0.30
+
+        bear_df = pd.DataFrame(
+            {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols},
+            index=pd.bdate_range(end="2026-12-23", periods=n),
+        )
+        bear_bt = screener._compute_hk_bear_backtest({"0981.HK": bear_df})
+        self.assertTrue(bear_bt["ok"])
+        self.assertEqual(bear_bt["direction"], "SHORT")
+        self.assertGreaterEqual(bear_bt["totalSignals"], 1)
+        self.assertEqual(bear_bt["horizon10d"]["winRatePct"], 100.0)
+        self.assertGreater(bear_bt["horizon10d"]["avgReturnPct"], 0.0)
+
+        bear_cand = screener.HKBearCandidate(
+            ticker="0981.HK",
+            display_code="0981",
+            name="中芯國際",
+            close=20.0,
+            pct_change=-4.2,
+            vol_ratio=1.85,
+            close_pos=0.12,
+            avg_turnover_20d_m=65.4,
+            atr14=1.20,
+            stop_loss=round(20.0 + 1.5 * 1.20, 2),
+            tv_url="https://www.tradingview.com/chart/?symbol=HKEX:981",
+            trade_date="2026-12-23",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            payload = screener.export_hk_dashboard_snapshot(
+                trade_date="2026-12-23",
+                scanned_count=225,
+                candidates=[],
+                market_regime={"regime": "BEAR", "labelZh": "🔴 熊市防守"},
+                backtest_summary={"ok": False},
+                data_map={"0981.HK": bear_df},
+                output_dir=tmpdir,
+                bear_candidates=[bear_cand],
+                bear_backtest=bear_bt,
+            )
+            # Long candidates and backtest remain completely untouched
+            self.assertEqual(payload["meta"]["hitCount"], 0)
+            self.assertEqual(payload["meta"]["bearHitCount"], 1)
+            self.assertEqual(payload["candidates"], [])
+            self.assertEqual(payload["backtest"], {"ok": False})
+            # Shadow bearCandidates and bearBacktest exported cleanly at top level
+            self.assertEqual(len(payload["bearCandidates"]), 1)
+            b0 = payload["bearCandidates"][0]
+            self.assertEqual(b0["ticker"], "0981.HK")
+            self.assertEqual(b0["displayCode"], "0981")
+            self.assertEqual(b0["avgTurnover20dM"], 65.4)
+            self.assertEqual(b0["atr14"], 1.20)
+            self.assertEqual(b0["stopLoss"], 21.8)
+            self.assertEqual(b0["tvUrl"], "https://www.tradingview.com/chart/?symbol=HKEX:981")
+            self.assertTrue(payload["bearBacktest"]["ok"])
 
 
 if __name__ == "__main__":
