@@ -1452,6 +1452,271 @@ class TestRacingModelV2(unittest.TestCase):
             self.assertIn(race_date, tg_msgs[0])
             self.assertIn("沙田", tg_msgs[0])
 
+    def test_anti_overbet_banker_gate_downgrade_and_loss_taxonomy(self) -> None:
+        import tempfile
+        from datetime import datetime, timedelta
+        from models import evaluate_banker_overbet_gate
+        from post_race_review import (
+            HKT,
+            build_and_save_post_race_review,
+            save_prediction_snapshot,
+        )
+        from telegram_notifier import build_post_race_review_messages
+
+        # 1. Low-odds hot favorite (< 1.8) with solid place prob -> OVERBET_NO_EDGE & routed to PQ_BANKER_ONLY
+        clean_race = {
+            "race_no": 1,
+            "race_name": "低水熱膽測試讓賽",
+            "post_time": "13:00",
+            "venue": "沙田",
+            "venue_code": "ST",
+            "surface": "草地",
+            "track": "A",
+            "going": "好地",
+            "distance": 1200,
+            "race_class": "第三班",
+            "rating_band": "80-60",
+            "runners": [
+                {"horse_no": 1, "horse_name": "超低水大熱", "brand_no": "OB01", "draw": 2, "weight": 124, "jockey": "潘頓", "trainer": "蔡約翰", "last6": ["2", "1", "2", "1"], "rating": 78, "rating_change": 2},
+                {"horse_no": 2, "horse_name": "次選對手", "brand_no": "OB02", "draw": 5, "weight": 126, "jockey": "布文", "trainer": "呂健威", "last6": ["4", "5", "4", "3"], "rating": 71, "rating_change": 0},
+                {"horse_no": 3, "horse_name": "三選對手", "brand_no": "OB03", "draw": 7, "weight": 127, "jockey": "田泰安", "trainer": "賀賢", "last6": ["6", "5", "7", "6"], "rating": 68, "rating_change": -1},
+                {"horse_no": 4, "horse_name": "四選冷馬", "brand_no": "OB04", "draw": 9, "weight": 128, "jockey": "艾兆禮", "trainer": "告東尼", "last6": ["8", "9", "7", "8"], "rating": 65, "rating_change": -2},
+                {"horse_no": 5, "horse_name": "五選冷馬", "brand_no": "OB05", "draw": 10, "weight": 128, "jockey": "梁家俊", "trainer": "方嘉柏", "last6": ["9", "10", "8", "9"], "rating": 63, "rating_change": -2},
+                {"horse_no": 6, "horse_name": "六選冷馬", "brand_no": "OB06", "draw": 11, "weight": 129, "jockey": "何澤堯", "trainer": "羅富全", "last6": ["10", "9", "11", "10"], "rating": 61, "rating_change": -2},
+                {"horse_no": 7, "horse_name": "七選冷馬", "brand_no": "OB07", "draw": 12, "weight": 129, "jockey": "班德禮", "trainer": "伍鵬志", "last6": ["11", "10", "9", "11"], "rating": 60, "rating_change": -2},
+                {"horse_no": 8, "horse_name": "八選冷馬", "brand_no": "OB08", "draw": 13, "weight": 130, "jockey": "董明朗", "trainer": "蘇偉賢", "last6": ["12", "11", "10", "12"], "rating": 60, "rating_change": -2},
+            ],
+        }
+        empty_hist = {"jockeys": {}, "trainers": {}, "combos": {}, "dominant_style": {}, "avg_late_gain": {}, "horse_runs": {}}
+        an_r1 = analyze_race(clean_race, empty_hist)
+        # Active probabilities strictly normalized to 1.0
+        self.assertAlmostEqual(sum(r["win_prob"] for r in an_r1["runners"]), 1.0, delta=0.01)
+
+        meeting_ob = {"meeting": {"date": "2026-12-26", "venue": "沙田", "venue_code": "ST"}, "races": [an_r1]}
+        low_odds_payload = {
+            "fetched_at": "2026-12-26 12:00 HKT",
+            "by_race": {
+                1: {
+                    "race_no": 1,
+                    "available": True,
+                    "sell_status": "SELLING",
+                    "updated_at": "2026-12-26 12:00 HKT",
+                    "win_odds": {1: 1.45, 2: 7.5, 3: 11.0, 4: 18.0, 5: 25.0, 6: 35.0, 7: 45.0, 8: 60.0},
+                    "place_odds": {1: 1.1, 2: 2.2, 3: 3.1, 4: 4.5, 5: 6.0, 6: 8.0, 7: 10.0, 8: 12.0},
+                    "hot_favs": [1],
+                    "odds_drops": {},
+                }
+            },
+        }
+        enr_ob = enrich_meeting_with_live_odds(meeting_ob, low_odds_payload)
+        bk_ob = enr_ob["races"][0]["recommendations"]["banker"]
+        self.assertEqual(bk_ob["gate_status"], "OVERBET_NO_EDGE")
+        self.assertTrue(bk_ob["is_overbet_no_edge"])
+        self.assertFalse(bk_ob["allow_win_q_banker"])
+        self.assertFalse(bk_ob["is_safe_anchor"])
+        self.assertEqual(bk_ob["recommended_action"], "PQ_BANKER_ONLY")
+        self.assertIn("OVERBET_NO_EDGE", enr_ob["races"][0]["recommendations"]["banker_legs_str"])
+        self.assertIn("位置Q膽", enr_ob["races"][0]["recommendations"]["banker_legs_str"])
+        self.assertAlmostEqual(
+            sum(r["blended_win_prob_norm"] for r in enr_ob["races"][0]["runners"]),
+            1.0,
+            delta=0.01,
+        )
+
+        # 2. Multi-condition downgrade: WEIGHT_TAX + PACE_LOCK + CHAOS_FIELD + SCRATCHING_PACE_SHIFT
+        multi_risk_runner = {
+            "horse_no": 1,
+            "horse_name": "高危熱膽",
+            "win_prob": 0.28,
+            "place_prob": 0.54,
+            "blended_win_prob_norm": 0.30,
+            "blended_place_prob": 0.55,
+            "effective_weight": 134,
+            "rating_change": 8,
+            "post_win_heavy_weight": True,
+            "style": "後上",
+            "draw": 11,
+            "starts_count": 2,
+            "factors": {"pace": 36.0},
+            "tags": [{"text": "贏後加磅考驗", "tone": "amber"}],
+        }
+        multi_risk_race = {
+            "pace": {"type": "偏慢步速"},
+            "debutants_count": 4,
+            "competitiveness": "新馬混戰",
+            "entropy": 0.96,
+            "scratched_count": 2,
+            "scratched_front_runners_count": 1,
+            "runners": [multi_risk_runner],
+        }
+        gate_multi = evaluate_banker_overbet_gate(
+            multi_risk_runner,
+            multi_risk_race,
+            live_win_odds=2.3,  # < model_fair (3.57) * 0.78 = 2.78 AND negative EV
+            live_ev=-0.18,
+            base_is_safe_anchor=True,
+            margin_over_2nd=5.5,
+            avg_eff_weight=125.0,
+        )
+        self.assertEqual(gate_multi["gate_status"], "OVERBET_NO_EDGE")
+        self.assertEqual(gate_multi["recommended_action"], "SKIP_RACE")
+        self.assertEqual(gate_multi["confidence_tier"], "SKIP")
+        self.assertEqual(gate_multi["downgrade_count"], 4)
+        for code in ("WEIGHT_TAX", "PACE_LOCK", "CHAOS_FIELD", "SCRATCHING_PACE_SHIFT"):
+            self.assertIn(code, gate_multi["downgrade_codes"])
+
+        # Same multi-risk race WITHOUT live odds still auto-downgrades via DOWNGRADED_MULTI_RISK
+        gate_pre = evaluate_banker_overbet_gate(
+            multi_risk_runner,
+            multi_risk_race,
+            live_win_odds=None,
+            base_is_safe_anchor=True,
+            margin_over_2nd=5.5,
+            avg_eff_weight=125.0,
+        )
+        self.assertEqual(gate_pre["gate_status"], "DOWNGRADED_MULTI_RISK")
+        self.assertFalse(gate_pre["allow_win_q_banker"])
+        self.assertFalse(gate_pre["is_safe_anchor"])
+        self.assertIn(gate_pre["confidence_tier"], ("C", "SKIP"))
+
+        # 3. Post-race review hot-banker loss taxonomy + 4-layer snapshot lock preservation
+        race_date = "2026-12-26"
+        # Construct 4 distinct losing hot-banker races (one per taxonomy bucket)
+        def _build_analyzed_stub(
+            rno: int,
+            *,
+            bk_name: str,
+            brand: str,
+            odds: float,
+            gate_status: str = "PASS",
+            dg_codes: list[str] | None = None,
+            pace_type: str = "正常步速",
+            style: str = "跟前",
+            eff_w: int = 125,
+            deb_cnt: int = 0,
+            comp: str = "重心分明",
+        ) -> dict[str, object]:
+            return {
+                "race_no": rno,
+                "race_name": f"敗因測試第{rno}場",
+                "post_time": f"{12 + rno}:00",
+                "venue": "沙田",
+                "venue_code": "ST",
+                "surface": "草地",
+                "track": "A",
+                "going": "好地",
+                "distance": 1400,
+                "race_class": "第三班",
+                "rating_band": "80-60",
+                "field_size": 8,
+                "active_field_size": 8,
+                "place_spots": 3,
+                "debutants_count": deb_cnt,
+                "competitiveness": comp,
+                "entropy": 0.88,
+                "pace": {"type": pace_type, "hint": "", "buckets": {}},
+                "live_odds_meta": {"available": True, "updated_at": "2026-12-26 11:30 HKT"},
+                "recommendations": {
+                    "banker": {
+                        "horse_no": 1,
+                        "horse_name": bk_name,
+                        "score": 72.0,
+                        "win_prob": 0.30,
+                        "place_prob": 0.65,
+                        "blended_win_prob": 0.32,
+                        "blended_place_prob": 0.66,
+                        "fair_win_odds": 3.1,
+                        "model_fair_win_odds": 3.3,
+                        "live_win_odds": odds,
+                        "mkt_rank": 1,
+                        "margin_over_2nd": 5.0,
+                        "starts_count": 1 if "CHAOS_FIELD" in (dg_codes or []) else 5,
+                        "style": style,
+                        "effective_weight": eff_w,
+                        "post_win_heavy_weight": "WEIGHT_TAX" in (dg_codes or []),
+                        "is_safe_anchor": gate_status == "PASS" and not dg_codes,
+                        "anchor_risk_flags": [],
+                        "gate_status": gate_status,
+                        "is_overbet_no_edge": gate_status == "OVERBET_NO_EDGE",
+                        "allow_win_q_banker": gate_status != "OVERBET_NO_EDGE",
+                        "recommended_action": "PQ_BANKER_ONLY" if gate_status == "OVERBET_NO_EDGE" else "WIN_Q_BANKER",
+                        "downgrade_codes": dg_codes or [],
+                        "downgrade_count": len(dg_codes or []),
+                    },
+                    "legs": [{"horse_no": 2, "horse_name": f"對手{rno}A"}, {"horse_no": 3, "horse_name": f"對手{rno}B"}],
+                },
+                "runners": [
+                    {"horse_no": 1, "horse_name": bk_name, "brand_no": brand, "draw": 3, "model_rank": 1, "score": 72.0, "win_prob": 0.30, "place_prob": 0.65, "blended_win_prob_norm": 0.32, "blended_place_prob": 0.66, "fair_win_odds": 3.3, "live_win_odds": odds, "live_ev": round(0.32 * odds - 1.0, 4), "hot_favourite": True},
+                    {"horse_no": 2, "horse_name": f"對手{rno}A", "brand_no": f"R{rno}B2", "draw": 4, "model_rank": 2, "score": 66.0, "win_prob": 0.25, "place_prob": 0.55, "blended_win_prob_norm": 0.25, "blended_place_prob": 0.55, "fair_win_odds": 4.0, "live_win_odds": 4.5, "live_ev": 0.125},
+                    {"horse_no": 3, "horse_name": f"對手{rno}B", "brand_no": f"R{rno}B3", "draw": 5, "model_rank": 3, "score": 62.0, "win_prob": 0.20, "place_prob": 0.45, "blended_win_prob_norm": 0.20, "blended_place_prob": 0.45, "fair_win_odds": 5.0, "live_win_odds": 6.0, "live_ev": 0.20},
+                    {"horse_no": 4, "horse_name": f"對手{rno}C", "brand_no": f"R{rno}B4", "draw": 6, "model_rank": 4, "score": 58.0, "win_prob": 0.25, "place_prob": 0.40, "blended_win_prob_norm": 0.23, "blended_place_prob": 0.40, "fair_win_odds": 4.3, "live_win_odds": 8.0, "live_ev": 0.84},
+                ],
+            }
+
+        analyzed_4 = {
+            "meeting": {"date": race_date, "weekday": "星期六", "venue": "沙田", "venue_code": "ST"},
+            "races": [
+                _build_analyzed_stub(1, bk_name="低水陷阱馬", brand="L001", odds=1.5, gate_status="OVERBET_NO_EDGE"),
+                _build_analyzed_stub(2, bk_name="慢步速受困馬", brand="L002", odds=3.2, dg_codes=["PACE_LOCK"], pace_type="偏慢步速", style="後上"),
+                _build_analyzed_stub(3, bk_name="負重加磅馬", brand="L003", odds=3.3, dg_codes=["WEIGHT_TAX"], eff_w=134),
+                _build_analyzed_stub(4, bk_name="混戰新馬膽", brand="L004", odds=3.4, dg_codes=["CHAOS_FIELD"], deb_cnt=4, comp="新馬混戰"),
+            ],
+        }
+        # All 4 hot bankers lose (finish 4th -> missed place as well)
+        results_4: list[dict[str, object]] = []
+        for rno, (bk_name, brand, odds) in enumerate(
+            [("低水陷阱馬", "L001", 1.5), ("慢步速受困馬", "L002", 3.2), ("負重加磅馬", "L003", 3.3), ("混戰新馬膽", "L004", 3.4)],
+            start=1,
+        ):
+            results_4.extend(
+                [
+                    {"date": race_date, "venue_code": "ST", "race_no": rno, "field_size": 8, "place": 1, "horse_name": f"對手{rno}A", "brand_no": f"R{rno}B2", "win_odds": 4.5},
+                    {"date": race_date, "venue_code": "ST", "race_no": rno, "field_size": 8, "place": 2, "horse_name": f"對手{rno}B", "brand_no": f"R{rno}B3", "win_odds": 6.0},
+                    {"date": race_date, "venue_code": "ST", "race_no": rno, "field_size": 8, "place": 3, "horse_name": f"對手{rno}C", "brand_no": f"R{rno}B4", "win_odds": 8.0},
+                    {"date": race_date, "venue_code": "ST", "race_no": rno, "field_size": 8, "place": 4, "horse_name": bk_name, "brand_no": brand, "win_odds": odds},
+                ]
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_dir = Path(tmpdir) / "snapshots"
+            out_json = Path(tmpdir) / "post_race_review.json"
+            pre_dt = datetime(2026, 12, 26, 11, 0, tzinfo=HKT)
+            s_res = save_prediction_snapshot(analyzed_4, recent_results=[], snapshots_dir=snap_dir, now_hkt=pre_dt)
+            self.assertTrue(s_res["saved"])
+
+            rev = build_and_save_post_race_review(
+                recent_results=results_4,
+                snapshots_dir=snap_dir,
+                output_path=out_json,
+                archives_dir=Path(tmpdir) / "no_archives",
+            )
+            self.assertEqual(rev["cumulative"]["hot_banker_losses"], 4)
+            self.assertEqual(rev["cumulative"]["overbet_gate_blocked"], 1)
+            by_code = {x["code"]: x for x in rev["hot_banker_loss_breakdown"]}
+            for code in ("PRICE_TRAP", "PACE_LOCK", "WEIGHT_TAX", "CHAOS_FIELD"):
+                self.assertEqual(by_code[code]["win_losses"], 1)
+                self.assertEqual(by_code[code]["primary_count"], 1)
+
+            day_by_code = {x["code"]: x for x in rev["daily_reviews"][0]["hot_banker_loss_breakdown"]}
+            self.assertEqual(day_by_code["PRICE_TRAP"]["win_losses"], 1)
+
+            # 4-layer snapshot overwrite protection must still lock & refuse overwrite after settlement
+            s_after = save_prediction_snapshot(
+                analyzed_4,
+                recent_results=results_4,
+                snapshots_dir=snap_dir,
+                now_hkt=pre_dt + timedelta(hours=8),
+            )
+            self.assertFalse(s_after["saved"])
+            self.assertEqual(s_after["reason"], "meeting_locked_settled")
+
+            tg_msgs = build_post_race_review_messages(review_data=rev)
+            joined = "\n".join(tg_msgs)
+            self.assertIn("PRICE_TRAP", joined)
+            self.assertIn("PACE_LOCK", joined)
+            self.assertIn("WEIGHT_TAX", joined)
+            self.assertIn("CHAOS_FIELD", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

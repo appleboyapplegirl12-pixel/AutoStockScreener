@@ -174,9 +174,14 @@ def build_racing_telegram_messages(
         lines.append("<b>🔥 全日 Top 3 重心場次</b>")
         for idx, b in enumerate(best_bets, 1):
             review_tag = " ⚠️原膽退出需重審" if b.get("needs_review") else ""
+            gate_tag = (
+                f" 🚫OVERBET_NO_EDGE"
+                if b.get("gate_status") == "OVERBET_NO_EDGE"
+                else (" ⚠️多項降級風險" if b.get("gate_status") == "DOWNGRADED_MULTI_RISK" else "")
+            )
             leg_note = f"\n   🔄 {_esc(b['legs_replacement_note'])}" if b.get("legs_replacement_note") else ""
             lines.append(
-                f"{idx}. <b>R{b['race_no']} {_esc(b['race_name'])}</b> ({_esc(b['post_time'])} HKT, {b['distance']}m, {_esc(b.get('competitiveness', ''))}){review_tag}\n"
+                f"{idx}. <b>R{b['race_no']} {_esc(b['race_name'])}</b> ({_esc(b['post_time'])} HKT, {b['distance']}m, {_esc(b.get('competitiveness', ''))}){review_tag}{gate_tag}\n"
                 f"   🛡️ 重心膽：<b>#{b['horse_no']} {_esc(b['horse_name'])}</b> "
                 f"(獨贏 {b['win_prob']*100:.0f}% / 位置 {b['place_prob']*100:.0f}% / 公平 {b['fair_win_odds']})\n"
                 f"   🎯 {_esc(b['legs_str'])}{leg_note}"
@@ -323,10 +328,17 @@ def build_post_race_review_messages(
             badge_str = " ".join(badges) if badges else "—"
             pla_s = f"第{bk['actual_place']}名" if bk.get("actual_place") else "未入位"
             odd_s = f" @{bk['official_odds']:.1f}" if bk.get("official_odds") else ""
+            hl = r.get("hot_banker_loss") or {}
+            cause_s = f" [{','.join(hl['causes'])}]" if hl.get("causes") else ""
             lines.append(
                 f"• <b>R{r['race_no']}</b> [{_esc(r.get('tier', 'C'))}] "
-                f"#{bk.get('horse_no', '-')} {_esc(bk.get('horse_name', '-'))}{odd_s} → {pla_s} ｜ {badge_str}"
+                f"#{bk.get('horse_no', '-')} {_esc(bk.get('horse_name', '-'))}{odd_s} → {pla_s} ｜ {badge_str}{_esc(cause_s)}"
             )
+
+    day_losses = [x for x in (target.get("hot_banker_loss_breakdown") or []) if x.get("win_losses", 0) > 0]
+    if day_losses:
+        dl_parts = [f"{x['code']}:{x['win_losses']}場(位失{x['place_losses']})" for x in day_losses]
+        lines.append(f"• 本日熱膽敗因：{_esc(' ｜ '.join(dl_parts))}")
 
     # Cumulative metrics + Tier / EV breakdown
     lines.append("")
@@ -362,6 +374,11 @@ def build_post_race_review_messages(
             for e in pos_evs
         ]
         lines.append(f"• 正EV表現：{_esc(' ｜ '.join(e_parts))}")
+
+    cum_losses = [x for x in (rev.get("hot_banker_loss_breakdown") or []) if x.get("win_losses", 0) > 0]
+    if cum_losses:
+        cl_parts = [f"{x['code']}:{x['win_losses']}場({x['share_pct']:.0f}%)" for x in cum_losses]
+        lines.append(f"• 累計熱膽敗因：{_esc(' ｜ '.join(cl_parts))}")
 
     lines.append("")
     lines.append("<i>📌 所有賽後檢討均以賽前鎖定預測快照對照官方賽果結算，絕不事後覆蓋。</i>")

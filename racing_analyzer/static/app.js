@@ -1369,13 +1369,34 @@ function renderRaceDetail(raceNo) {
 
       <div class="rec-grid">
         <div class="rec-card banker">
-          <div class="kpi-label">${rec.needs_review ? "⚠️ 候補重心（原膽退出・需重審）" : "🛡️ 本場重心穩膽 (Model #1)"}</div>
-          <div style="font-size:18px; font-weight:800; color:var(--gold); margin:4px 0;">
+          <div class="kpi-label">${
+            rec.needs_review
+              ? "⚠️ 候補重心（原膽退出・需重審）"
+              : bk?.gate_status === "OVERBET_NO_EDGE"
+                ? "⚠️ 熱膽無值博（OVERBET_NO_EDGE）"
+                : bk?.gate_status === "DOWNGRADED_MULTI_RISK"
+                  ? "⚠️ 熱膽已降級（多項風險）"
+                  : "🛡️ 本場重心穩膽 (Model #1)"
+          }</div>
+          <div style="font-size:18px; font-weight:800; color:${bk?.gate_status === "OVERBET_NO_EDGE" ? "var(--rose)" : "var(--gold)"}; margin:4px 0;">
             ${bk ? `#${bk.horse_no} ${esc(bk.horse_name)}` : "-"}
+            ${bk?.confidence_tier ? `<span class="grade-badge ${_tierGradeClass(bk.confidence_tier)}" style="margin-left:6px; vertical-align:middle;">${esc(bk.confidence_tier)}</span>` : ""}
           </div>
           <div class="text-muted" style="font-size:12px;">
-            ${bk ? `評分 ${bk.score}（領先次名 +${bk.margin_over_2nd}）｜ 獨贏 ${pct(bk.win_prob)}（公平 ${bk.fair_win_odds}）｜ 位置 ${pct(bk.place_prob)}` : ""}
+            ${bk ? `評分 ${bk.score}（領先次名 +${bk.margin_over_2nd}）｜ 獨贏 ${pct(bk.blended_win_prob ?? bk.win_prob)}（公平 ${bk.fair_win_odds}）｜ 位置 ${pct(bk.blended_place_prob ?? bk.place_prob)}` : ""}
           </div>
+          ${
+            bk?.gate_status === "OVERBET_NO_EDGE"
+              ? `<div style="margin-top:5px;"><span class="tag tag-rose">🚫 ${esc(bk.recommended_play || "OVERBET_NO_EDGE｜建議轉作位置Q膽或跳過")}</span></div>`
+              : bk?.gate_status === "DOWNGRADED_MULTI_RISK"
+                ? `<div style="margin-top:5px;"><span class="tag tag-amber">⚠️ ${esc(bk.recommended_play || "多項降級風險｜建議降級轉作位置Q膽")}</span></div>`
+                : ""
+          }
+          ${
+            bk?.downgrade_conditions?.length
+              ? `<div class="tags-row" style="margin-top:5px;">${bk.downgrade_conditions.map((c) => `<span class="tag tag-amber">${esc(c.label)}</span>`).join("")}</div>`
+              : ""
+          }
         </div>
         <div class="rec-card dark">
           <div class="kpi-label">💎 潛力冷腳 / 變倍黑馬</div>
@@ -1442,7 +1463,9 @@ function renderBestBets() {
   }
   box.innerHTML = list
     .map((b, idx) => {
-      const isSafe = Boolean(b.is_safe_anchor) && !b.needs_review;
+      const isSafe = Boolean(b.is_safe_anchor) && !b.needs_review && b.gate_status !== "OVERBET_NO_EDGE";
+      const isOverbet = b.gate_status === "OVERBET_NO_EDGE" || Boolean(b.is_overbet_no_edge);
+      const isMultiRisk = b.gate_status === "DOWNGRADED_MULTI_RISK";
       const flags = b.anchor_risk_flags || [];
       const wpShow = b.blended_win_prob ?? b.win_prob;
       const ppShow = b.blended_place_prob ?? b.place_prob;
@@ -1452,9 +1475,18 @@ function renderBestBets() {
         : "";
       const safetyBadge = b.needs_review
         ? `<span class="tag tag-rose">⚠️ 原膽退出・需重新審視（勿用舊飛）</span>`
+        : isOverbet
+          ? `<span class="tag tag-rose">🚫 ${esc(b.recommended_play || "OVERBET_NO_EDGE｜建議轉作位置Q膽或跳過")}</span>`
+          : isMultiRisk
+            ? `<span class="tag tag-amber">⚠️ ${esc(b.recommended_play || "多項降級風險｜建議降級")}</span>`
+            : isSafe
+              ? `<span class="tag tag-emerald">🛡️ 穩健重心（已過風控）</span>`
+              : `<span class="tag tag-rose">⚠️ 具變數（宜輕注／勿重手）</span>`;
+      const tierBadgeLbl = isOverbet
+        ? (b.recommended_action === "PQ_BANKER_ONLY" ? "位Q參考" : "SKIP")
         : isSafe
-          ? `<span class="tag tag-emerald">🛡️ 穩健重心（已過風控）</span>`
-          : `<span class="tag tag-rose">⚠️ 具變數（宜輕注／勿重手）</span>`;
+          ? `穩膽 #${idx + 1}`
+          : (b.confidence_tier ? `降級 ${b.confidence_tier}` : `參考 #${idx + 1}`);
       const legRepHtml = b.legs_replacement_note
         ? `<div class="tags-row" style="margin-top:2px;"><span class="tag tag-sky">🔄 ${esc(b.legs_replacement_note)}</span></div>`
         : "";
@@ -1469,7 +1501,7 @@ function renderBestBets() {
             <span>${esc(b.post_time)} HKT</span>
             ${compBadgeHtml(b.competitiveness)}
           </div>
-          <span class="grade-badge ${isSafe && idx === 0 ? "grade-S" : (isSafe ? "grade-A" : "grade-C")}">${isSafe ? `穩膽 #${idx + 1}` : `參考 #${idx + 1}`}</span>
+          <span class="grade-badge ${isSafe && idx === 0 ? "grade-S" : (isSafe ? "grade-A" : "grade-C")}">${esc(tierBadgeLbl)}</span>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
           <div>
@@ -1545,6 +1577,7 @@ function renderPostRaceReview() {
   const daily = rev.daily_reviews || [];
   const tiers = rev.tier_breakdown || [];
   const evs = rev.ev_breakdown || [];
+  const lossBreakdown = rev.hot_banker_loss_breakdown || [];
   const curve = rev.equity_curve || [];
   const cal = cum.calibration || {};
 
@@ -1823,6 +1856,37 @@ function renderPostRaceReview() {
         </div>
       </div>
     </div>
+
+    ${
+      lossBreakdown.length
+        ? `<div class="card">
+             <div class="card-title" style="flex-wrap:wrap;">
+               <span>🚨 熱膽倒灶敗因分類統計（PRICE_TRAP / PACE_LOCK / WEIGHT_TAX / CHAOS_FIELD）</span>
+               <span class="text-muted" style="font-size:12px;">累計熱膽失手 ${cum.hot_banker_losses || 0} 場（三甲不入 ${cum.hot_banker_place_losses || 0} 場）｜ 閘門攔截低水無值博 ${cum.overbet_gate_blocked || 0} 場</span>
+             </div>
+             <div class="table-wrap">
+               <table>
+                 <thead><tr><th>敗因代碼</th><th>說明</th><th>倒灶場次</th><th>三甲不入</th><th>主因次數</th><th>佔比</th><th>平注虧損</th></tr></thead>
+                 <tbody>
+                   ${lossBreakdown
+                     .map(
+                       (l) => `<tr>
+                         <td><span class="tag ${l.win_losses > 0 ? "tag-rose" : "tag-slate"}">${esc(l.code)}</span></td>
+                         <td>${esc(l.label)}</td>
+                         <td><b>${l.win_losses}</b></td>
+                         <td class="${l.place_losses > 0 ? "text-neg" : "text-muted"}">${l.place_losses}</td>
+                         <td>${l.primary_count}</td>
+                         <td>${l.share_pct.toFixed(1)}%</td>
+                         <td class="${l.flat_loss_units > 0 ? "text-neg" : "text-muted"}">${l.flat_loss_units > 0 ? `-${l.flat_loss_units.toFixed(2)}u` : "0.00u"}</td>
+                       </tr>`
+                     )
+                     .join("")}
+                 </tbody>
+               </table>
+             </div>
+           </div>`
+        : ""
+    }
 
     ${
       curveRows
@@ -2271,7 +2335,6 @@ async function fetchLiveRacingOddsFromWorker() {
             cache: "no-store",
             headers: {
               "Content-Type": "application/json",
-              "X-Normalize-Scratchings": "1",
             },
             body: JSON.stringify({
               operationName: "sp4e_racing_pmPool",
@@ -2653,6 +2716,134 @@ async function handleRaceScreenshot(ev) {
   }
 }
 
+function evaluateBankerOverbetGateJS(top, race, { liveOdd, liveEv, baseSafe, bMargin, bankerInvalidated }) {
+  const MIN_ODDS = 1.8;
+  const FAIR_RATIO = 0.78;
+  const MAX_NEG_EV = -0.12;
+  const LADDER = ["S", "A", "B", "C", "SKIP"];
+
+  const modelWp = Number(top.win_prob || 0.05);
+  const effWp = Number(top._nbp ?? top.blended_win_prob_norm ?? modelWp);
+  const effPp = Number(top._bpp ?? top.blended_place_prob ?? top.place_prob ?? 0.2);
+  const modelFairOdds = +(1 / Math.max(modelWp, 0.005)).toFixed(2);
+
+  const actRunners = filterScratchedRunners(race.runners || []);
+  const avgEffW = actRunners.length
+    ? actRunners.reduce((s, r) => s + Number(r.effective_weight ?? r.weight ?? 125), 0) / actRunners.length
+    : 125;
+
+  const downgradeConditions = [];
+  const effW = Number(top.effective_weight ?? top.weight ?? 125);
+  const rcVal = Number(top.rating_change || 0);
+  const tagsTxt = (top.tags || []).map((t) => t.text || "").join(" ");
+  if (top.post_win_heavy_weight || effW >= Math.max(130, avgEffW + 5) || effW >= 133 || rcVal >= 6 || tagsTxt.includes("升班")) {
+    downgradeConditions.push({ code: "WEIGHT_TAX", label: "負重／升班加磅" });
+  }
+
+  const paceType = race.pace?.type || "";
+  const style = top.style || "未知";
+  const draw = Number(top.draw || 0);
+  const paceFactor = top.factors?.pace;
+  if (
+    (paceType === "偏慢步速" && (style === "後上" || style === "居中")) ||
+    (paceType === "偏快步速" && style === "領放" && draw >= 8) ||
+    (paceFactor != null && Number(paceFactor) <= 42)
+  ) {
+    downgradeConditions.push({ code: "PACE_LOCK", label: "慢步速／走位受困" });
+  }
+
+  const debCnt = Number(race.debutants_count || 0);
+  const starts = Number(top.starts_count ?? (top.last6 || []).length);
+  const comp = race.competitiveness || "";
+  const ent = Number(race.live_entropy ?? race.entropy ?? 0);
+  if (debCnt >= 3 || starts < 3 || comp === "新馬混戰" || comp === "混戰場次" || ent >= 0.945) {
+    downgradeConditions.push({ code: "CHAOS_FIELD", label: "新馬／混戰變數" });
+  }
+
+  const scrCnt = Number(race.scratched_count || (race.scratched_nos || []).length);
+  const scrFront = Number(race.scratched_front_runners_count || 0);
+  if (scrFront >= 1 || scrCnt >= 2 || bankerInvalidated) {
+    downgradeConditions.push({ code: "SCRATCHING_PACE_SHIFT", label: "退出馬影響步速" });
+  }
+
+  const overbetReasons = [];
+  let blendedEv = liveEv != null ? Number(liveEv) : null;
+  if (liveOdd && Number(liveOdd) > 1.0) {
+    const odd = Number(liveOdd);
+    if (blendedEv == null) blendedEv = +(effWp * odd - 1).toFixed(4);
+    if (odd < MIN_ODDS) overbetReasons.push(`實盤獨贏 ${odd.toFixed(2)}倍低於門檻 ${MIN_ODDS.toFixed(1)}倍`);
+    if (odd < modelFairOdds * FAIR_RATIO && blendedEv < 0) {
+      overbetReasons.push(`實盤 ${odd.toFixed(2)}倍明顯低於模型公平 ${modelFairOdds.toFixed(1)}倍`);
+    }
+    if (blendedEv <= MAX_NEG_EV && odd <= 4.5) {
+      overbetReasons.push(`35/65 融合 EV ${(blendedEv * 100).toFixed(1)}% 明顯偏負`);
+    }
+  }
+  const isOverbet = overbetReasons.length > 0;
+  const dgCnt = downgradeConditions.length;
+
+  let baseIdx = baseSafe ? (effWp >= 0.25 || bMargin >= 0.08 ? 0 : 1) : (effWp >= 0.18 && !bankerInvalidated ? 2 : 3);
+  let gateStatus = "PASS";
+  let allowWinQ = !bankerInvalidated;
+  let isSafeAfter = baseSafe;
+  let recAction = "WIN_Q_BANKER";
+  let recPlay = "可作獨贏／連贏膽";
+  let tierIdx = baseIdx;
+  let confPenalty = 0;
+
+  if (isOverbet) {
+    gateStatus = "OVERBET_NO_EDGE";
+    allowWinQ = false;
+    isSafeAfter = false;
+    if (effPp >= 0.58 && dgCnt <= 1 && !bankerInvalidated) {
+      recAction = "PQ_BANKER_ONLY";
+      recPlay = "OVERBET_NO_EDGE｜建議轉作位置Q膽（勿作獨贏／連贏膽）";
+      tierIdx = 3;
+    } else {
+      recAction = "SKIP_RACE";
+      recPlay = "OVERBET_NO_EDGE｜低水無值博且具倒灶風險，建議跳過";
+      tierIdx = 4;
+    }
+    confPenalty = 18 + dgCnt * 7;
+  } else if (dgCnt >= 2) {
+    gateStatus = "DOWNGRADED_MULTI_RISK";
+    allowWinQ = false;
+    isSafeAfter = false;
+    if (effPp >= 0.56 && dgCnt === 2 && !bankerInvalidated) {
+      recAction = "PQ_BANKER_ONLY";
+      recPlay = `觸發${dgCnt}項熱膽降級條件｜建議降級轉作位置Q膽`;
+      tierIdx = 3;
+    } else {
+      recAction = "SKIP_RACE";
+      recPlay = `觸發${dgCnt}項熱膽降級條件｜建議輕注或跳過`;
+      tierIdx = 4;
+    }
+    confPenalty = dgCnt * 8.5;
+  } else if (dgCnt === 1) {
+    gateStatus = "CAUTION";
+    tierIdx = Math.min(3, baseIdx + 1);
+    recAction = "WIN_Q_BANKER_CAUTION";
+    recPlay = `留意1項熱膽風險（${downgradeConditions[0].label}），宜控注`;
+    confPenalty = 5;
+  }
+
+  return {
+    gate_status: gateStatus,
+    is_overbet_no_edge: isOverbet,
+    overbet_reasons: overbetReasons,
+    allow_win_q_banker: allowWinQ,
+    is_safe_anchor: isSafeAfter,
+    recommended_action: recAction,
+    recommended_play: recPlay,
+    confidence_tier: LADDER[tierIdx],
+    downgrade_conditions: downgradeConditions,
+    downgrade_codes: downgradeConditions.map((c) => c.code),
+    downgrade_count: dgCnt,
+    confidence_penalty: confPenalty,
+    model_fair_win_odds: modelFairOdds,
+  };
+}
+
 function recomputeBestBetsWithLiveOddsJS() {
   if (!RACING_DATA?.races?.length) return;
   const rebuilt = [];
@@ -2716,10 +2907,23 @@ function recomputeBestBetsWithLiveOddsJS() {
     }
 
     const marketAgrees = !hasOdds || (mktRank <= 2 && bkOdd && bkOdd < 6.5);
-    const isSafe = !bankerInvalidated && flags.length === 0 && marketAgrees && top._nbp >= 0.20 && bMargin >= 0.04;
+    const baseSafe = !bankerInvalidated && flags.length === 0 && marketAgrees && top._nbp >= 0.20 && bMargin >= 0.04;
+    const gate = evaluateBankerOverbetGateJS(top, race, {
+      liveOdd: bkOdd,
+      liveEv: liveMap[bkNo]?.ev ?? top.live_ev,
+      baseSafe,
+      bMargin,
+      bankerInvalidated,
+    });
+    if (gate.is_overbet_no_edge) {
+      flags.unshift(`防熱膽倒灶：OVERBET_NO_EDGE（${gate.overbet_reasons.join("；")}）`);
+    } else if (gate.downgrade_count >= 2) {
+      flags.push(`防熱膽倒灶降級（符合${gate.downgrade_count}項：${gate.downgrade_conditions.map((c) => c.label).join("＋")}）`);
+    }
+    const isSafe = Boolean(gate.is_safe_anchor);
     const conf = Math.max(
       5,
-      +(top._nbp * 100 + bMargin * 110 + (1 - liveEnt) * 35 - flags.length * 10 - (bankerInvalidated ? 20 : 0)).toFixed(1)
+      +(top._nbp * 100 + bMargin * 110 + (1 - liveEnt) * 35 - flags.length * 10 - gate.confidence_penalty - (bankerInvalidated ? 20 : 0)).toFixed(1)
     );
     const newLegsArr = enriched.slice(1, 4);
     const newLegsObjs = newLegsArr.map((x) => ({ horse_no: Number(x.horse_no), horse_name: x.horse_name }));
@@ -2766,11 +2970,35 @@ function recomputeBestBetsWithLiveOddsJS() {
       starts_count: starts,
       is_safe_anchor: isSafe,
       anchor_risk_flags: flags,
+      gate_status: gate.gate_status,
+      is_overbet_no_edge: gate.is_overbet_no_edge,
+      overbet_reasons: gate.overbet_reasons,
+      allow_win_q_banker: gate.allow_win_q_banker,
+      recommended_action: gate.recommended_action,
+      recommended_play: gate.recommended_play,
+      confidence_tier: gate.confidence_tier,
+      downgrade_conditions: gate.downgrade_conditions,
+      downgrade_codes: gate.downgrade_codes,
+      downgrade_count: gate.downgrade_count,
+      model_fair_win_odds: gate.model_fair_win_odds,
       needs_review: bankerInvalidated,
     };
-    const legsStr = legs
-      ? (bankerInvalidated ? `⚠️ 需重新審視｜候補 ${bkNo} ${top.horse_name} 膽拖 ${legs}` : `${bkNo} ${top.horse_name} 膽拖 ${legs}`)
-      : "";
+    let legsStr = "";
+    if (legs) {
+      if (bankerInvalidated) {
+        legsStr = `⚠️ 需重新審視｜候補 ${bkNo} ${top.horse_name} 膽拖 ${legs}`;
+      } else if (gate.gate_status === "OVERBET_NO_EDGE") {
+        legsStr = gate.recommended_action === "PQ_BANKER_ONLY"
+          ? `⚠️ OVERBET_NO_EDGE｜改作位置Q膽：${bkNo} ${top.horse_name} 位Q拖 ${legs}`
+          : `🚫 OVERBET_NO_EDGE｜低水無值博建議跳過（原參考：${bkNo} ${top.horse_name}）`;
+      } else if (gate.gate_status === "DOWNGRADED_MULTI_RISK") {
+        legsStr = gate.recommended_action === "PQ_BANKER_ONLY"
+          ? `⚠️ 多項熱膽風險｜改作位置Q膽：${bkNo} ${top.horse_name} 位Q拖 ${legs}`
+          : `⚠️ 多項熱膽風險｜建議輕注或跳過（原參考：${bkNo} ${top.horse_name}）`;
+      } else {
+        legsStr = `${bkNo} ${top.horse_name} 膽拖 ${legs}`;
+      }
+    }
     rec.banker = bkObj;
     rec.legs = newLegsObjs;
     rec.banker_legs_str = legsStr;
@@ -2799,6 +3027,7 @@ function recomputeBestBetsWithLiveOddsJS() {
     (a, b) =>
       (a.needs_review ? 1 : 0) - (b.needs_review ? 1 : 0) ||
       (b.is_safe_anchor ? 1 : 0) - (a.is_safe_anchor ? 1 : 0) ||
+      (b.allow_win_q_banker !== false ? 1 : 0) - (a.allow_win_q_banker !== false ? 1 : 0) ||
       b.confidence - a.confidence
   );
   RACING_DATA.best_bets = rebuilt;

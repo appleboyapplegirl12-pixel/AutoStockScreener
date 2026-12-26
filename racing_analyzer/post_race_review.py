@@ -70,6 +70,16 @@ EV_BUCKETS: tuple[dict[str, Any], ...] = (
     {"key": "ultra", "label": "≥ +25%（高值博）", "lo": 0.25, "hi": 999.0},
 )
 
+HOT_BANKER_LOSS_ORDER = ("PRICE_TRAP", "PACE_LOCK", "WEIGHT_TAX", "CHAOS_FIELD")
+HOT_BANKER_LOSS_LABELS: dict[str, str] = {
+    "PRICE_TRAP": "低水陷阱（OVERBET／無值博）",
+    "PACE_LOCK": "步速受困（慢步速／退出改步速）",
+    "WEIGHT_TAX": "負重加磅（重磅／贏後加分／升班）",
+    "CHAOS_FIELD": "混戰變數（多新馬／高熵／少經驗）",
+}
+HOT_BANKER_MAX_ODDS = 4.5
+MIN_BANKER_FAIR_RATIO = 0.78
+
 
 def _now_hkt() -> datetime:
     return datetime.now(HKT)
@@ -135,6 +145,11 @@ def classify_recommendation_tier(
     - C: High variance / debutants / open field / multiple risk flags
     """
     if not banker:
+        return "C", TIER_LABELS["C"]
+
+    if banker.get("is_overbet_no_edge") or banker.get("gate_status") == "OVERBET_NO_EDGE":
+        return "C", TIER_LABELS["C"]
+    if int(banker.get("downgrade_count") or 0) >= 2:
         return "C", TIER_LABELS["C"]
 
     is_safe = bool(banker.get("is_safe_anchor"))
@@ -271,15 +286,33 @@ def _build_race_snapshot_entry(
             "blended_win_prob": _safe_float(bk.get("blended_win_prob")),
             "blended_place_prob": _safe_float(bk.get("blended_place_prob")),
             "fair_win_odds": _safe_float(bk.get("fair_win_odds")),
+            "model_fair_win_odds": _safe_float(bk.get("model_fair_win_odds")) or _safe_float(bk_runner.get("fair_win_odds")),
             "fair_place_odds": _safe_float(bk_runner.get("fair_place_odds")),
             "live_win_odds": _safe_float(bk.get("live_win_odds") or bk_runner.get("live_win_odds")),
             "live_place_odds": _safe_float(bk.get("live_place_odds") or bk_runner.get("live_place_odds")),
+            "mkt_rank": bk.get("mkt_rank"),
+            "hot_favourite": bool(bk_runner.get("hot_favourite")),
             "ev": round(bk_ev, 4) if bk_ev is not None else None,
             "kelly_pct": round(bk_kelly, 2),
             "margin_over_2nd": _safe_float(bk.get("margin_over_2nd")) or 0.0,
             "blended_margin": _safe_float(bk.get("blended_margin")),
+            "starts_count": int(bk.get("starts_count") or bk_runner.get("starts_count") or 0),
+            "style": bk.get("style") or bk_runner.get("style") or "未知",
+            "effective_weight": bk.get("effective_weight") or bk_runner.get("effective_weight") or bk_runner.get("weight"),
+            "rating_change": int(bk.get("rating_change") or bk_runner.get("rating_change") or 0),
+            "post_win_heavy_weight": bool(bk.get("post_win_heavy_weight") or bk_runner.get("post_win_heavy_weight")),
             "is_safe_anchor": bool(bk.get("is_safe_anchor")),
             "anchor_risk_flags": list(bk.get("anchor_risk_flags") or []),
+            "gate_status": bk.get("gate_status", "PASS"),
+            "is_overbet_no_edge": bool(bk.get("is_overbet_no_edge")),
+            "overbet_reasons": list(bk.get("overbet_reasons") or []),
+            "allow_win_q_banker": bool(bk.get("allow_win_q_banker", True)),
+            "recommended_action": bk.get("recommended_action", "WIN_Q_BANKER"),
+            "recommended_play": bk.get("recommended_play", ""),
+            "confidence_tier": bk.get("confidence_tier", tier),
+            "downgrade_conditions": list(bk.get("downgrade_conditions") or []),
+            "downgrade_codes": list(bk.get("downgrade_codes") or []),
+            "downgrade_count": int(bk.get("downgrade_count") or 0),
             "tier": tier,
             "tier_label": tier_label,
         }
@@ -336,6 +369,9 @@ def _build_race_snapshot_entry(
         "place_spots": int(race.get("place_spots") or (3 if len(runner_snaps) >= 8 else 2)),
         "scratched_nos": scratched_nos,
         "scratched_hash": r_scr_hash,
+        "scratched_front_runners_count": int(race.get("scratched_front_runners_count") or 0),
+        "pace_type": str((race.get("pace") or {}).get("type") or ""),
+        "debutants_count": int(race.get("debutants_count") or 0),
         "needs_review": bool(race.get("needs_review") or rec.get("needs_review")),
         "banker_invalidated": bool(rec.get("banker_invalidated")),
         "legs_replacement_note": str(rec.get("legs_replacement_note") or ""),
@@ -853,6 +889,147 @@ def _finalize_ev_acc(acc: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _init_loss_acc() -> dict[str, dict[str, Any]]:
+    return {
+        code: {
+            "code": code,
+            "label": HOT_BANKER_LOSS_LABELS[code],
+            "win_losses": 0,
+            "place_losses": 0,
+            "primary_count": 0,
+            "flat_loss_units": 0.0,
+        }
+        for code in HOT_BANKER_LOSS_ORDER
+    }
+
+
+def _finalize_loss_acc(acc: dict[str, dict[str, Any]], total_hot_losses: int) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for code in HOT_BANKER_LOSS_ORDER:
+        d = acc[code]
+        out.append(
+            {
+                "code": code,
+                "label": d["label"],
+                "win_losses": d["win_losses"],
+                "place_losses": d["place_losses"],
+                "primary_count": d["primary_count"],
+                "share_pct": round((d["win_losses"] / total_hot_losses) * 100.0, 1) if total_hot_losses > 0 else 0.0,
+                "flat_loss_units": round(d["flat_loss_units"], 2),
+            }
+        )
+    return out
+
+
+def classify_hot_banker_loss_causes(
+    race_snap: dict[str, Any],
+    banker_snap: dict[str, Any],
+    *,
+    bk_win: bool,
+    bk_place: bool,
+    eval_odds: float | None,
+    official_odds: float | None,
+    bk_ev: float | None,
+    bk_result_row: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Classify why a hot banker failed to win (or missed places) into standardized causes:
+      - PRICE_TRAP  : overbet / low odds (<1.8) / well below model fair odds / deep negative EV
+      - PACE_LOCK   : slow-pace trap for closer/midfield, wide-draw pace burn, or scratching pace shift
+      - WEIGHT_TAX  : heavy carried weight, post-win weight/rating hike, or class step-up
+      - CHAOS_FIELD : >=3 debutants, lightly raced (<3 starts), open/high-entropy race
+    Returns None if banker won or did not qualify as a hot banker.
+    """
+    if not banker_snap or bk_win:
+        return None
+
+    ref_odds = eval_odds if (eval_odds is not None and eval_odds > 1.0) else official_odds
+    eff_wp = _safe_float(banker_snap.get("blended_win_prob")) or _safe_float(banker_snap.get("win_prob")) or 0.0
+    mkt_rank = banker_snap.get("mkt_rank")
+    is_hot = bool(
+        (ref_odds is not None and ref_odds <= HOT_BANKER_MAX_ODDS)
+        or (mkt_rank is not None and int(mkt_rank) <= 2)
+        or banker_snap.get("hot_favourite")
+        or banker_snap.get("is_overbet_no_edge")
+        or (ref_odds is None and eff_wp >= 0.22)
+    )
+    if not is_hot:
+        return None
+
+    downgrade_codes = set(banker_snap.get("downgrade_codes") or [])
+    flags_txt = " ".join(str(x) for x in (banker_snap.get("anchor_risk_flags") or []))
+    causes: list[str] = []
+
+    # 1. PRICE_TRAP
+    model_fair = _safe_float(banker_snap.get("model_fair_win_odds"))
+    if model_fair is None:
+        m_wp = _safe_float(banker_snap.get("win_prob"))
+        model_fair = round(1.0 / max(m_wp, 0.005), 2) if (m_wp and m_wp > 0) else _safe_float(banker_snap.get("fair_win_odds"))
+    is_price_trap = bool(
+        banker_snap.get("is_overbet_no_edge")
+        or banker_snap.get("gate_status") == "OVERBET_NO_EDGE"
+        or (ref_odds is not None and ref_odds < DEFAULT_MIN_ODDS)
+        or (ref_odds is not None and model_fair is not None and ref_odds < model_fair * MIN_BANKER_FAIR_RATIO and (bk_ev is None or bk_ev < 0.0))
+        or (bk_ev is not None and bk_ev <= -0.10 and ref_odds is not None and ref_odds <= HOT_BANKER_MAX_ODDS)
+    )
+    if is_price_trap:
+        causes.append("PRICE_TRAP")
+
+    # 2. PACE_LOCK (including scratching pace shift)
+    pace_type = str(race_snap.get("pace_type") or "")
+    style = str(banker_snap.get("style") or (bk_result_row or {}).get("style") or "")
+    scr_front = int(race_snap.get("scratched_front_runners_count") or 0)
+    scr_cnt = len(race_snap.get("scratched_nos") or [])
+    is_pace_lock = bool(
+        "PACE_LOCK" in downgrade_codes
+        or "SCRATCHING_PACE_SHIFT" in downgrade_codes
+        or (pace_type == "偏慢步速" and style in ("後上", "居中"))
+        or scr_front >= 1
+        or scr_cnt >= 2
+    )
+    if is_pace_lock:
+        causes.append("PACE_LOCK")
+
+    # 3. WEIGHT_TAX
+    eff_w = _safe_float(banker_snap.get("effective_weight")) or _safe_float((bk_result_row or {}).get("actual_weight"))
+    rc_val = int(banker_snap.get("rating_change") or 0)
+    is_weight_tax = bool(
+        "WEIGHT_TAX" in downgrade_codes
+        or banker_snap.get("post_win_heavy_weight")
+        or (eff_w is not None and eff_w >= 132.0)
+        or rc_val >= 6
+        or any(k in flags_txt for k in ("負重磅", "加分", "升班"))
+    )
+    if is_weight_tax:
+        causes.append("WEIGHT_TAX")
+
+    # 4. CHAOS_FIELD
+    deb_cnt = int(race_snap.get("debutants_count") or 0)
+    bk_starts = banker_snap.get("starts_count")
+    comp = str(race_snap.get("competitiveness") or "")
+    ent = _safe_float(race_snap.get("live_entropy")) or _safe_float(race_snap.get("entropy")) or 0.0
+    is_chaos = bool(
+        "CHAOS_FIELD" in downgrade_codes
+        or deb_cnt >= 3
+        or (bk_starts is not None and int(bk_starts) < 3)
+        or comp in ("新馬混戰", "混戰場次")
+        or ent >= 0.945
+        or any(k in flags_txt for k in ("初出新馬", "混戰", "少賽經驗"))
+    )
+    if is_chaos:
+        causes.append("CHAOS_FIELD")
+
+    primary_cause = causes[0] if causes else "UNCLASSIFIED"
+    return {
+        "is_hot_banker": True,
+        "missed_place": not bk_place,
+        "ref_odds": round(ref_odds, 2) if ref_odds is not None else None,
+        "primary_cause": primary_cause,
+        "causes": causes,
+        "labels": [HOT_BANKER_LOSS_LABELS[c] for c in causes if c in HOT_BANKER_LOSS_LABELS],
+    }
+
+
 def evaluate_post_race_review(
     snapshots: list[dict[str, Any]],
     recent_results: list[dict[str, Any]],
@@ -915,6 +1092,10 @@ def evaluate_post_race_review(
 
     cum_tier_acc = _init_tier_acc()
     cum_ev_acc = _init_ev_acc()
+    cum_loss_acc = _init_loss_acc()
+    cum_hot_banker_losses = 0
+    cum_hot_banker_place_losses = 0
+    cum_overbet_gate_blocked = 0
 
     daily_reviews: list[dict[str, Any]] = []
     pending_snapshots: list[dict[str, Any]] = []
@@ -948,6 +1129,10 @@ def evaluate_post_race_review(
         day_val_flat_profit = 0.0
         day_kelly_start = kelly_bankroll
         day_tier_acc = _init_tier_acc()
+        day_loss_acc = _init_loss_acc()
+        day_hot_banker_losses = 0
+        day_hot_banker_place_losses = 0
+        day_overbet_gate_blocked = 0
         day_odds_sources: set[str] = set()
 
         for sr in sorted(snap_races, key=lambda x: int(x.get("race_no") or 0)):
@@ -1270,6 +1455,38 @@ def evaluate_post_race_review(
             if bk_ev_eff is None and bk_hno_int is not None and bk_hno_int in blended_map:
                 bk_ev_eff = blended_map[bk_hno_int]["ev"]
 
+            if bk and (bk.get("is_overbet_no_edge") or bk.get("gate_status") == "OVERBET_NO_EDGE"):
+                cum_overbet_gate_blocked += 1
+                day_overbet_gate_blocked += 1
+
+            bk_eval_odd = eval_odds_map.get(bk_hno_int) if bk_hno_int is not None else _safe_float(bk.get("live_win_odds"))
+            hot_loss = classify_hot_banker_loss_causes(
+                sr,
+                bk,
+                bk_win=bk_win,
+                bk_place=bk_place,
+                eval_odds=bk_eval_odd,
+                official_odds=bk_actual_odds,
+                bk_ev=bk_ev_eff,
+                bk_result_row=bk_res_row,
+            )
+            if hot_loss is not None:
+                cum_hot_banker_losses += 1
+                day_hot_banker_losses += 1
+                if hot_loss["missed_place"]:
+                    cum_hot_banker_place_losses += 1
+                    day_hot_banker_place_losses += 1
+                loss_u = abs(bk_flat_pnl) if (bk_flat_pnl is not None and bk_flat_pnl < 0) else 1.0
+                for c_code in hot_loss["causes"]:
+                    if c_code in cum_loss_acc:
+                        for l_acc in (cum_loss_acc[c_code], day_loss_acc[c_code]):
+                            l_acc["win_losses"] += 1
+                            if hot_loss["missed_place"]:
+                                l_acc["place_losses"] += 1
+                            if c_code == hot_loss["primary_cause"]:
+                                l_acc["primary_count"] += 1
+                            l_acc["flat_loss_units"] += loss_u
+
             day_races_settled.append(
                 {
                     "race_no": rno,
@@ -1294,7 +1511,11 @@ def evaluate_post_race_review(
                         "actual_place": bk_actual_place,
                         "flat_profit": bk_flat_pnl,
                         "is_safe_anchor": bool(bk.get("is_safe_anchor")),
+                        "gate_status": bk.get("gate_status", "PASS"),
+                        "recommended_action": bk.get("recommended_action", "WIN_Q_BANKER"),
+                        "downgrade_count": int(bk.get("downgrade_count") or 0),
                     } if bk else None,
+                    "hot_banker_loss": hot_loss,
                     "legs": [f"#{lg['horse_no']} {lg['horse_name']}" for lg in legs],
                     "actual_top3": actual_top3,
                     "hits": {
@@ -1397,8 +1618,12 @@ def evaluate_post_race_review(
                     "flat_roi_pct": day_flat_roi_pct,
                     "kelly_roi_pct": day_kelly_roi_pct,
                     "kelly_end_bankroll": round(kelly_bankroll, 2),
+                    "hot_banker_losses": day_hot_banker_losses,
+                    "hot_banker_place_losses": day_hot_banker_place_losses,
+                    "overbet_gate_blocked": day_overbet_gate_blocked,
                 },
                 "tier_breakdown": _finalize_tier_acc(day_tier_acc),
+                "hot_banker_loss_breakdown": _finalize_loss_acc(day_loss_acc, day_hot_banker_losses),
                 "value_bets": day_val_bets,
                 "races": day_races_settled,
             }
@@ -1465,6 +1690,9 @@ def evaluate_post_race_review(
             "kelly_final_bankroll": round(kelly_bankroll, 2),
             "kelly_roi_pct": cum_kelly_roi,
             "kelly_max_drawdown_pct": round(kelly_max_dd, 2),
+            "hot_banker_losses": cum_hot_banker_losses,
+            "hot_banker_place_losses": cum_hot_banker_place_losses,
+            "overbet_gate_blocked": cum_overbet_gate_blocked,
             "calibration": {
                 "races": cal_races,
                 "model_logloss": round(model_ll / cal_races, 4) if cal_races else None,
@@ -1477,6 +1705,7 @@ def evaluate_post_race_review(
         },
         "tier_breakdown": _finalize_tier_acc(cum_tier_acc),
         "ev_breakdown": _finalize_ev_acc(cum_ev_acc),
+        "hot_banker_loss_breakdown": _finalize_loss_acc(cum_loss_acc, cum_hot_banker_losses),
         "equity_curve": equity_curve,
         "daily_reviews": daily_reviews_desc,
         "recent_value_bets": all_settled_value_bets[-30:],

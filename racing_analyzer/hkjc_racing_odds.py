@@ -41,6 +41,8 @@ from models import (
     analyze_full_meeting,
     apply_scratchings_to_race,
     blend_with_market_odds,
+    evaluate_banker_overbet_gate,
+    format_banker_legs_str,
 )
 
 HKT = timezone(timedelta(hours=8))
@@ -673,13 +675,42 @@ def enrich_meeting_with_live_odds(
                 risk_flags.append(f"市場未完全認同（實盤第{mkt_rank}熱 @{bk_odd:.1f}倍）" if bk_odd else "市場未確認")
 
             market_agrees = mkt_rank <= 2 and (bk_odd is not None and bk_odd < 6.5)
-            is_safe_anchor = bool(
+            base_safe_anchor = bool(
                 not banker_invalidated
                 and len(risk_flags) == 0
                 and market_agrees
                 and float(top_b.get("blended_win_prob_norm", 0.0)) >= 0.20
                 and b_margin >= 0.04
             )
+            margin_score = round(
+                float(top_b["score"]) - (float(sec_b["score"]) if sec_b else 0.0), 1
+            )
+
+            # Anti-Overbet Banker Gate: block low-odds / negative-edge Win/Q bankers & tally multi-risk downgrades
+            gate_info = evaluate_banker_overbet_gate(
+                top_b,
+                race,
+                live_win_odds=bk_odd,
+                live_ev=top_b.get("live_ev"),
+                base_is_safe_anchor=base_safe_anchor,
+                margin_over_2nd=margin_score,
+                blended_margin=b_margin,
+                banker_invalidated=banker_invalidated,
+            )
+            if gate_info["is_overbet_no_edge"]:
+                ob_flag = "防熱膽倒灶：OVERBET_NO_EDGE（" + "；".join(gate_info["overbet_reasons"]) + "）"
+                if not any("OVERBET_NO_EDGE" in x for x in risk_flags):
+                    risk_flags.insert(0, ob_flag)
+            elif gate_info["downgrade_count"] >= 2:
+                dg_flag = (
+                    f"防熱膽倒灶降級（符合{gate_info['downgrade_count']}項："
+                    + "＋".join(c["label"] for c in gate_info["downgrade_conditions"])
+                    + "）"
+                )
+                if not any("防熱膽倒灶降級" in x for x in risk_flags):
+                    risk_flags.append(dg_flag)
+
+            is_safe_anchor = bool(gate_info["is_safe_anchor"])
 
             rec_bk = {
                 "horse_no": bk_no,
@@ -694,25 +725,42 @@ def enrich_meeting_with_live_odds(
                 "mkt_rank": mkt_rank,
                 "market_agrees": market_agrees,
                 "fair_win_odds": round(1.0 / max(top_b["blended_win_prob_norm"], 0.005), 1),
-                "margin_over_2nd": round(
-                    float(top_b["score"]) - (float(sec_b["score"]) if sec_b else 0.0), 1
-                ),
+                "model_fair_win_odds": gate_info["model_fair_win_odds"],
+                "odds_vs_fair_ratio": gate_info["odds_vs_fair_ratio"],
+                "model_ev": gate_info["model_ev"],
+                "blended_ev": gate_info["blended_ev"],
+                "margin_over_2nd": margin_score,
                 "blended_margin": b_margin,
                 "starts_count": bk_starts,
+                "style": top_b.get("style", "未知"),
+                "effective_weight": top_b.get("effective_weight"),
+                "rating_change": int(top_b.get("rating_change") or 0),
+                "post_win_heavy_weight": bool(top_b.get("post_win_heavy_weight")),
                 "is_safe_anchor": is_safe_anchor,
                 "anchor_risk_flags": risk_flags,
+                "gate_status": gate_info["gate_status"],
+                "is_overbet_no_edge": gate_info["is_overbet_no_edge"],
+                "overbet_reasons": gate_info["overbet_reasons"],
+                "allow_win_q_banker": gate_info["allow_win_q_banker"],
+                "recommended_action": gate_info["recommended_action"],
+                "recommended_play": gate_info["recommended_play"],
+                "confidence_tier": gate_info["confidence_tier"],
+                "base_confidence_tier": gate_info["base_confidence_tier"],
+                "downgrade_conditions": gate_info["downgrade_conditions"],
+                "downgrade_codes": gate_info["downgrade_codes"],
+                "downgrade_count": gate_info["downgrade_count"],
                 "needs_review": banker_invalidated,
             }
             rec_cur["banker"] = rec_bk
             rec_cur["legs"] = new_legs_objs
             pq_legs = [f"{x['horse_no']} {x['horse_name']}" for x in new_legs_runners]
-            if pq_legs:
-                base_legs_str = f"{bk_no} {top_b['horse_name']} 膽拖 " + "、".join(pq_legs)
-                rec_cur["banker_legs_str"] = (
-                    f"⚠️ 需重新審視｜候補 {base_legs_str}" if banker_invalidated else base_legs_str
-                )
-            else:
-                rec_cur["banker_legs_str"] = ""
+            rec_cur["banker_legs_str"] = format_banker_legs_str(
+                bk_no,
+                top_b["horse_name"],
+                pq_legs,
+                gate_info=gate_info,
+                banker_invalidated=banker_invalidated,
+            )
 
         # Recompute dark horse strictly from active runners
         dark_horse = None
@@ -769,7 +817,8 @@ def enrich_meeting_with_live_odds(
             eff_ent = float(r.get("live_entropy") if r.get("live_entropy") is not None else (r.get("entropy") or 0.92))
             b_margin = float(bk.get("blended_margin") or 0.0)
             risk_flags = list(bk.get("anchor_risk_flags") or [])
-            risk_penalty = len(risk_flags) * 10.0 + (20.0 if r.get("needs_review") else 0.0)
+            gate_penalty = 18.0 if bk.get("is_overbet_no_edge") else (int(bk.get("downgrade_count") or 0) * 7.0)
+            risk_penalty = len(risk_flags) * 10.0 + gate_penalty + (20.0 if r.get("needs_review") else 0.0)
             conf = round(
                 max(5.0, eff_wp * 100.0 + b_margin * 110.0 + (1.0 - eff_ent) * 35.0 - risk_penalty),
                 1,
@@ -802,6 +851,7 @@ def enrich_meeting_with_live_odds(
             key=lambda x: (
                 0 if x.get("needs_review") else 1,
                 1 if x.get("is_safe_anchor") else 0,
+                1 if x.get("allow_win_q_banker", True) else 0,
                 x["confidence"],
             ),
             reverse=True,
