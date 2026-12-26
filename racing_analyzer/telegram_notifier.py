@@ -139,6 +139,22 @@ def build_racing_telegram_messages(
         if t_info.get("rain_alert"):
             lines.append(f"🌧️ <i>{_esc(t_info['rain_alert'])}</i>")
 
+    scr_summ = analyzed.get("scratched_summary") or {}
+    if scr_summ.get("total_scratched"):
+        scr_parts = [
+            f"R{rno} #{','.join(str(x) for x in nos)}"
+            for rno, nos in sorted((scr_summ.get("by_race") or {}).items(), key=lambda kv: int(kv[0]))
+            if nos
+        ]
+        if scr_parts:
+            lines.append("")
+            lines.append(
+                f"🚫 <b>退出馬同步（已剔除並重算機率）</b>：{_esc(' ｜ '.join(scr_parts))}"
+            )
+            if scr_summ.get("needs_review_races"):
+                nr_s = "、".join(f"R{x}" for x in scr_summ["needs_review_races"])
+                lines.append(f"⚠️ <b>原重心膽退出需重審</b>：{_esc(nr_s)}（請勿沿用舊飛）")
+
     live_summ = analyzed.get("live_odds_summary") or {}
     live_picks = live_summ.get("value_picks") or []
     if live_summ.get("available") and live_picks:
@@ -157,11 +173,13 @@ def build_racing_telegram_messages(
     if best_bets:
         lines.append("<b>🔥 全日 Top 3 重心場次</b>")
         for idx, b in enumerate(best_bets, 1):
+            review_tag = " ⚠️原膽退出需重審" if b.get("needs_review") else ""
+            leg_note = f"\n   🔄 {_esc(b['legs_replacement_note'])}" if b.get("legs_replacement_note") else ""
             lines.append(
-                f"{idx}. <b>R{b['race_no']} {_esc(b['race_name'])}</b> ({_esc(b['post_time'])} HKT, {b['distance']}m, {_esc(b.get('competitiveness', ''))})\n"
+                f"{idx}. <b>R{b['race_no']} {_esc(b['race_name'])}</b> ({_esc(b['post_time'])} HKT, {b['distance']}m, {_esc(b.get('competitiveness', ''))}){review_tag}\n"
                 f"   🛡️ 重心膽：<b>#{b['horse_no']} {_esc(b['horse_name'])}</b> "
                 f"(獨贏 {b['win_prob']*100:.0f}% / 位置 {b['place_prob']*100:.0f}% / 公平 {b['fair_win_odds']})\n"
-                f"   🎯 {_esc(b['legs_str'])}"
+                f"   🎯 {_esc(b['legs_str'])}{leg_note}"
             )
 
     lines.append("")
@@ -178,10 +196,14 @@ def build_racing_telegram_messages(
         going_note = f", {_esc(going_s)}" if (going_s and "待掛牌" not in going_s) else ""
         qp_top = (rec.get("qp_top") or [])[:1]
         qp_str = f" ｜ 位置Q：{ _esc(qp_top[0]['pair']) } ({qp_top[0]['prob']*100:.0f}%)" if qp_top else ""
+        scr_nos = r.get("scratched_nos") or []
+        scr_note = f" ｜ 🚫退出#{','.join(str(x) for x in scr_nos)}" if scr_nos else ""
+        review_prefix = "⚠️原膽退出需重審｜候補 " if rec.get("needs_review") else ""
+        leg_rep = f"\n  🔄 {_esc(rec['legs_replacement_note'])}" if rec.get("legs_replacement_note") else ""
         lines.append(
-            f"• <b>R{r['race_no']}</b> ({_esc(r['post_time'])}, {r['distance']}m{going_note}, {_esc(r['pace']['type'])}{comp_str})\n"
-            f"  🛡️ <b>#{bk['horse_no']} {_esc(bk['horse_name'])}</b> ({bk['win_prob']*100:.0f}%){dk_str}\n"
-            f"  🎯 {_esc(rec.get('banker_legs_str', ''))}{qp_str}"
+            f"• <b>R{r['race_no']}</b> ({_esc(r['post_time'])}, {r['distance']}m{going_note}, {_esc(r['pace']['type'])}{comp_str}{scr_note})\n"
+            f"  🛡️ {review_prefix}<b>#{bk['horse_no']} {_esc(bk['horse_name'])}</b> ({bk['win_prob']*100:.0f}%){dk_str}\n"
+            f"  🎯 {_esc(rec.get('banker_legs_str', ''))}{qp_str}{leg_rep}"
         )
 
     if include_review_snippet:
@@ -384,7 +406,7 @@ def main() -> None:
         default="briefing",
         help="Message mode: pre-race briefing, post-race review, or both",
     )
-    parser.add_argument("--review-date", default="", help="Specific settled meeting date (YYYY-MM-DD) for review")
+    parser.add_argument("--review-date", "--date", dest="review_date", default="", help="Specific settled meeting date (YYYY-MM-DD) for review")
     parser.add_argument("--force-review", action="store_true", help="Send review even if already notified")
     parser.add_argument("--dry-run", action="store_true", help="Print without sending")
     args = parser.parse_args()
@@ -410,8 +432,9 @@ def main() -> None:
             print(f"已成功發送 {len(msgs)} 則香港賽馬 Telegram 簡報。")
 
     if args.mode in ("review", "both"):
-        rev = load_post_race_review() or build_and_save_post_race_review()
-        target_date = args.review_date.strip() or (rev.get("latest_settled_date") or "")
+        target_date = args.review_date.strip()
+        rev = build_and_save_post_race_review() if target_date else (load_post_race_review() or build_and_save_post_race_review())
+        target_date = target_date or (rev.get("latest_settled_date") or "")
         review_msgs = build_post_race_review_messages(
             dashboard_url=url,
             review_date=target_date or None,

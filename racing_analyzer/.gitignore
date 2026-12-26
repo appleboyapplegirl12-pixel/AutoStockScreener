@@ -3,6 +3,11 @@ __pycache__/
 data/*
 !data/prediction_snapshots/
 !data/prediction_snapshots/*.json
+!data/archives/
+!data/archives/*/
+!data/archives/*/*.json
+!data/archives/*/audit/
+!data/archives/*/audit/*.json
 !data/post_race_review.json
 !data/last_review_notified.json
 dist/

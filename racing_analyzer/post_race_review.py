@@ -29,12 +29,21 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from data_fetcher import DATA_DIR, fetch_recent_results, load_racecard, load_recent_results
+from data_fetcher import (
+    DATA_DIR,
+    build_cache_key,
+    compute_scratched_hash,
+    fetch_recent_results,
+    filter_scratched_runners,
+    load_racecard,
+    load_recent_results,
+)
 from models import analyze_full_meeting, blend_with_market_odds
 
 HKT = timezone(timedelta(hours=8))
 
 SNAPSHOTS_DIR = DATA_DIR / "prediction_snapshots"
+ARCHIVES_DIR = DATA_DIR / "archives"
 REVIEW_OUTPUT_PATH = DATA_DIR / "post_race_review.json"
 REVIEW_NOTIFIED_PATH = DATA_DIR / "last_review_notified.json"
 
@@ -165,10 +174,20 @@ def _build_race_snapshot_entry(
     # Index runner metadata for brand_no / fair_place_odds lookup
     by_hno: dict[int, dict[str, Any]] = {int(r["horse_no"]): r for r in runners if r.get("horse_no") is not None}
 
-    # Determine effective ranking order (blended when live odds present, else pure model)
+    # Partition active vs scratched runners so scratched horses never enter legs/top3/value picks
+    active_runners, scratched_runners = filter_scratched_runners(runners)
+    scratched_nos = sorted(
+        {
+            *(int(x) for x in (race.get("scratched_nos") or []) if int(x) > 0),
+            *(int(s["horse_no"]) for s in scratched_runners if s.get("horse_no") is not None),
+        }
+    )
+    r_scr_hash = compute_scratched_hash({int(race["race_no"]): scratched_nos})
+
+    # Determine effective ranking order across ACTIVE runners only
     if has_live:
         ordered_runners = sorted(
-            runners,
+            active_runners,
             key=lambda x: (
                 _safe_float(x.get("blended_win_prob_norm"))
                 if x.get("blended_win_prob_norm") is not None
@@ -177,7 +196,7 @@ def _build_race_snapshot_entry(
             reverse=True,
         )
     else:
-        ordered_runners = sorted(runners, key=lambda x: int(x.get("model_rank") or 99))
+        ordered_runners = sorted(active_runners, key=lambda x: int(x.get("model_rank") or 99))
 
     value_picks_count = 0
     runner_snaps: list[dict[str, Any]] = []
@@ -313,8 +332,13 @@ def _build_race_snapshot_entry(
         "distance": int(race.get("distance") or 1200),
         "race_class": race.get("race_class", ""),
         "rating_band": race.get("rating_band", ""),
-        "field_size": int(race.get("field_size") or len(runner_snaps)),
+        "field_size": int(race.get("active_field_size") or race.get("field_size") or len(runner_snaps)),
         "place_spots": int(race.get("place_spots") or (3 if len(runner_snaps) >= 8 else 2)),
+        "scratched_nos": scratched_nos,
+        "scratched_hash": r_scr_hash,
+        "needs_review": bool(race.get("needs_review") or rec.get("needs_review")),
+        "banker_invalidated": bool(rec.get("banker_invalidated")),
+        "legs_replacement_note": str(rec.get("legs_replacement_note") or ""),
         "competitiveness": race.get("competitiveness", "形勢均勻"),
         "entropy": _safe_float(race.get("entropy")),
         "live_entropy": _safe_float(race.get("live_entropy")),
@@ -449,6 +473,7 @@ def save_prediction_snapshot(
     merged_races: list[dict[str, Any]] = []
     updated_count = 0
     preserved_count = 0
+    scratched_changed_races: list[int] = []
 
     for rno in sorted(set(existing_by_rno.keys()) | set(incoming_by_rno.keys())):
         old_r = existing_by_rno.get(rno)
@@ -465,15 +490,23 @@ def save_prediction_snapshot(
                 preserved_count += 1
                 continue
 
+            old_scr_hash = old_r.get("scratched_hash") or compute_scratched_hash({rno: old_r.get("scratched_nos") or []})
+            new_scr_hash = new_r.get("scratched_hash") or compute_scratched_hash({rno: new_r.get("scratched_nos") or []})
+            scratched_changed = old_scr_hash != new_scr_hash
+
             # Rule 4: Never downgrade an existing live-odds snapshot to a no-odds snapshot
-            if old_r.get("live_odds_available") and not new_r.get("live_odds_available"):
+            # UNLESS scratchings changed (scratched_hash mismatch forces pre-race refresh).
+            if old_r.get("live_odds_available") and not new_r.get("live_odds_available") and not scratched_changed:
                 merged_races.append(old_r)
                 preserved_count += 1
                 continue
 
-            # Safe pre-race update (e.g. upgrading pre-odds -> live odds before post time)
+            # Safe pre-race update (e.g. upgrading pre-odds -> live odds or refreshing on scratching change)
             new_r["first_captured_at"] = old_r.get("first_captured_at") or old_r.get("captured_at") or now_str
             new_r["pre_race_updates"] = int(old_r.get("pre_race_updates") or 0) + 1
+            if scratched_changed:
+                new_r["scratched_refresh"] = True
+                scratched_changed_races.append(rno)
             merged_races.append(new_r)
             updated_count += 1
         elif new_r is not None:
@@ -497,14 +530,21 @@ def save_prediction_snapshot(
     live_open = sum(1 for r in merged_races if r.get("live_odds_available"))
     all_locked = all(bool(r.get("locked")) for r in merged_races)
 
+    meeting_scr_hash = compute_scratched_hash(merged_races)
+    snapshot_key = build_cache_key(m_date, m_venue_code, meeting_scr_hash)
+
     snapshot_doc: dict[str, Any] = {
         "snapshot_version": 1,
+        "snapshot_key": snapshot_key,
+        "scratched_hash": meeting_scr_hash,
         "meeting": {
             "date": m_date,
             "weekday": meeting.get("weekday") or ((existing or {}).get("meeting") or {}).get("weekday", ""),
             "venue": meeting.get("venue") or ((existing or {}).get("meeting") or {}).get("venue", ""),
             "venue_code": m_venue_code,
             "total_races": len(merged_races),
+            "scratched_hash": meeting_scr_hash,
+            "cache_key": snapshot_key,
         },
         "model_version": analyzed.get("model_version") or (existing or {}).get("model_version", ""),
         "first_captured_at": (existing or {}).get("first_captured_at") or now_str,
@@ -533,12 +573,19 @@ def save_prediction_snapshot(
             "meeting_date": m_date,
             "path": str(snap_path),
             "preserved_races": preserved_count,
+            "scratched_hash": meeting_scr_hash,
+            "snapshot_key": snapshot_key,
+            "scratched_changed_races": [],
         }
 
     _atomic_write_json(snap_path, snapshot_doc)
     return {
         "saved": True,
-        "reason": "created" if existing is None else "updated_pre_race",
+        "reason": (
+            "created"
+            if existing is None
+            else ("updated_scratched_refresh" if scratched_changed_races else "updated_pre_race")
+        ),
         "meeting_date": m_date,
         "venue_code": m_venue_code,
         "path": str(snap_path),
@@ -546,25 +593,99 @@ def save_prediction_snapshot(
         "updated_races": updated_count,
         "preserved_races": preserved_count,
         "live_odds_open_races": live_open,
+        "scratched_hash": meeting_scr_hash,
+        "snapshot_key": snapshot_key,
+        "scratched_changed_races": scratched_changed_races,
     }
 
 
-def load_all_prediction_snapshots(snapshots_dir: Path = SNAPSHOTS_DIR) -> list[dict[str, Any]]:
-    """Load all archived pre-race snapshots chronologically (oldest -> newest)."""
-    if not snapshots_dir.exists():
-        return []
-    docs: list[dict[str, Any]] = []
-    for p in sorted(snapshots_dir.glob("*.json")):
+def _snapshot_priority_key(doc: dict[str, Any]) -> tuple[int, int, int, str]:
+    """Ranking key when deduplicating snapshots for the same race date across snapshots_dir & archives_dir."""
+    locked = 1 if doc.get("locked") else 0
+    live_open = int(doc.get("live_odds_open_races") or 0)
+    races_n = len(doc.get("races") or [])
+    ts = str(doc.get("snapshot_timestamp") or doc.get("updated_at") or "")
+    return (locked, live_open, races_n, ts)
+
+
+def load_all_prediction_snapshots(
+    snapshots_dir: Path = SNAPSHOTS_DIR,
+    archives_dir: Path | None = ARCHIVES_DIR,
+) -> list[dict[str, Any]]:
+    """
+    Load all archived pre-race snapshots chronologically (oldest -> newest),
+    seamlessly merging `prediction_snapshots/*.json` and `archives/<date>/pre_race_snapshot.json`.
+    """
+    candidates: list[Path] = []
+    if snapshots_dir and snapshots_dir.exists():
+        candidates.extend(sorted(snapshots_dir.glob("*.json")))
+    if archives_dir and archives_dir.exists():
+        candidates.extend(sorted(archives_dir.glob("*/pre_race_snapshot.json")))
+
+    by_date: dict[str, dict[str, Any]] = {}
+    for p in candidates:
         if not p.is_file() or p.name.endswith(".tmp"):
             continue
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(doc, dict) and (doc.get("meeting") or {}).get("date") and doc.get("races"):
-                docs.append(doc)
+            m_date = str((doc.get("meeting") or {}).get("date") or "").strip()
+            if isinstance(doc, dict) and m_date and doc.get("races"):
+                prev = by_date.get(m_date)
+                if prev is None or _snapshot_priority_key(doc) >= _snapshot_priority_key(prev):
+                    by_date[m_date] = doc
         except Exception:
             continue
+    docs = list(by_date.values())
     docs.sort(key=lambda d: str((d.get("meeting") or {}).get("date", "")))
     return docs
+
+
+def load_archived_race_results(
+    race_date: str | None = None,
+    archives_dir: Path | None = ARCHIVES_DIR,
+) -> list[dict[str, Any]]:
+    """Load official race result rows from `archives/<YYYY-MM-DD>/race_results.json`."""
+    if not archives_dir or not archives_dir.exists():
+        return []
+    paths: list[Path] = []
+    if race_date:
+        p = archives_dir / str(race_date).strip() / "race_results.json"
+        if p.exists():
+            paths.append(p)
+    else:
+        paths.extend(sorted(archives_dir.glob("*/race_results.json")))
+
+    rows: list[dict[str, Any]] = []
+    for p in paths:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("results"), list):
+                rows.extend(r for r in doc["results"] if isinstance(r, dict))
+        except Exception:
+            continue
+    return rows
+
+
+def _merge_result_rows(
+    base_results: list[dict[str, Any]],
+    extra_results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge recent_results with archived race_results.json rows without duplicates."""
+    if not extra_results:
+        return list(base_results or [])
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in list(base_results or []) + list(extra_results or []):
+        if not isinstance(row, dict):
+            continue
+        key = (
+            str(row.get("date") or "").strip(),
+            int(row.get("race_no") or 0),
+            int(row["horse_no"]) if row.get("horse_no") is not None else -1,
+            _norm_brand(row.get("brand_no")),
+            _norm_name(row.get("horse_name")),
+        )
+        merged[key] = row
+    return list(merged.values())
 
 
 def _match_result_row(
@@ -1366,9 +1487,10 @@ def evaluate_post_race_review(
 def lock_settled_snapshots(
     recent_results: list[dict[str, Any]],
     snapshots_dir: Path = SNAPSHOTS_DIR,
+    archives_dir: Path | None = ARCHIVES_DIR,
 ) -> int:
     """Mark any snapshot meeting whose races are all in recent_results as locked."""
-    if not snapshots_dir.exists() or not recent_results:
+    if not recent_results:
         return 0
     settled_by_date: dict[str, set[int]] = defaultdict(set)
     for row in recent_results:
@@ -1377,8 +1499,14 @@ def lock_settled_snapshots(
         if d and rno is not None:
             settled_by_date[d].add(int(rno))
 
+    targets: list[Path] = []
+    if snapshots_dir and snapshots_dir.exists():
+        targets.extend(sorted(snapshots_dir.glob("*.json")))
+    if archives_dir and archives_dir.exists():
+        targets.extend(sorted(archives_dir.glob("*/pre_race_snapshot.json")))
+
     locked_count = 0
-    for p in sorted(snapshots_dir.glob("*.json")):
+    for p in targets:
         if not p.is_file() or p.name.endswith(".tmp"):
             continue
         try:
@@ -1412,16 +1540,19 @@ def lock_settled_snapshots(
 def build_and_save_post_race_review(
     recent_results: list[dict[str, Any]] | None = None,
     snapshots_dir: Path = SNAPSHOTS_DIR,
+    archives_dir: Path | None = ARCHIVES_DIR,
     output_path: Path = REVIEW_OUTPUT_PATH,
     model_weight: float = DEFAULT_MODEL_WEIGHT,
     min_ev: float = DEFAULT_MIN_EV,
     min_odds: float = DEFAULT_MIN_ODDS,
     max_odds: float = DEFAULT_MAX_ODDS,
 ) -> dict[str, Any]:
-    """Load all archived snapshots, reconcile with recent results, and write post_race_review.json."""
-    results = recent_results if recent_results is not None else load_recent_results()
-    lock_settled_snapshots(results, snapshots_dir=snapshots_dir)
-    snapshots = load_all_prediction_snapshots(snapshots_dir=snapshots_dir)
+    """Load all archived snapshots, reconcile with recent + archived results, and write post_race_review.json."""
+    base_results = recent_results if recent_results is not None else load_recent_results()
+    archived_results = load_archived_race_results(archives_dir=archives_dir)
+    results = _merge_result_rows(base_results, archived_results)
+    lock_settled_snapshots(results, snapshots_dir=snapshots_dir, archives_dir=archives_dir)
+    snapshots = load_all_prediction_snapshots(snapshots_dir=snapshots_dir, archives_dir=archives_dir)
     review = evaluate_post_race_review(
         snapshots=snapshots,
         recent_results=results,
@@ -1443,6 +1574,67 @@ def build_and_save_post_race_review(
             pass
     _atomic_write_json(output_path, review, compact=False)
     return review
+
+
+def review_for_date(
+    race_date: str | None = None,
+    recent_results: list[dict[str, Any]] | None = None,
+    snapshots_dir: Path = SNAPSHOTS_DIR,
+    archives_dir: Path | None = ARCHIVES_DIR,
+    output_path: Path = REVIEW_OUTPUT_PATH,
+    dist_dir: Path | None = None,
+    min_ev: float = DEFAULT_MIN_EV,
+) -> dict[str, Any]:
+    """
+    Reconcile post-race review using archived pre-race snapshot + race results (optionally
+    targeting a specific `race_date`), save `post_race_review.json`, and optionally update
+    a static site dist directory (`dist/data/post_race_review.json` & inline `racing_snapshot.json`).
+    """
+    target_date = str(race_date or "").strip() or None
+    base_results = recent_results if recent_results is not None else load_recent_results()
+    if target_date and archives_dir:
+        date_rows = load_archived_race_results(race_date=target_date, archives_dir=archives_dir)
+        base_results = _merge_result_rows(base_results, date_rows)
+
+    review = build_and_save_post_race_review(
+        recent_results=base_results,
+        snapshots_dir=snapshots_dir,
+        archives_dir=archives_dir,
+        output_path=output_path,
+        min_ev=min_ev,
+    )
+
+    daily_list = review.get("daily_reviews") or []
+    daily_review = (
+        next((d for d in daily_list if d.get("date") == target_date), None)
+        if target_date
+        else (daily_list[0] if daily_list else None)
+    )
+    settled_races_count = int((daily_review or {}).get("races_settled") or 0)
+
+    dist_updated = False
+    if dist_dir is not None:
+        data_out = Path(dist_dir) / "data"
+        data_out.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(data_out / "post_race_review.json", review, compact=True)
+        snap_p = data_out / "racing_snapshot.json"
+        if snap_p.exists():
+            try:
+                snap = json.loads(snap_p.read_text(encoding="utf-8"))
+                if isinstance(snap, dict):
+                    snap["post_race_review"] = review
+                    _atomic_write_json(snap_p, snap, compact=True)
+            except Exception:
+                pass
+        dist_updated = True
+
+    return {
+        "race_date": target_date or (daily_review or {}).get("date") or "",
+        "settled_races_count": settled_races_count,
+        "daily_review": daily_review,
+        "review": review,
+        "dist_updated": dist_updated,
+    }
 
 
 def load_post_race_review(path: Path = REVIEW_OUTPUT_PATH) -> dict[str, Any] | None:
@@ -1479,9 +1671,12 @@ def mark_review_notified_date(meeting_date: str, path: Path = REVIEW_NOTIFIED_PA
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HKJC Post-Race Review & Pre-Race Snapshot Manager")
+    parser.add_argument("--date", default="", help="Specific race date (YYYY-MM-DD) to reconcile from archive")
     parser.add_argument("--refresh-results", action="store_true", help="Fetch latest official HKJC results first")
     parser.add_argument("--max-meetings", type=int, default=16, help="Number of past meetings to fetch on refresh")
     parser.add_argument("--save-current", action="store_true", help="Save snapshot from cached racecard.json")
+    parser.add_argument("--update-dist", default="", help="Optional static dist/racing path to update review JSON")
+    parser.add_argument("--telegram-dry-run", action="store_true", help="Print Telegram post-race review dry-run summary")
     parser.add_argument("--min-ev", type=float, default=DEFAULT_MIN_EV, help="Minimum EV threshold for value bets")
     args = parser.parse_args()
 
@@ -1506,13 +1701,32 @@ def main() -> None:
             res = save_prediction_snapshot(analyzed, recent_results=results)
             print("預測快照狀態：", res)
 
-    review = build_and_save_post_race_review(recent_results=results, min_ev=args.min_ev)
+    target_date = args.date.strip() or None
+    dist_path = Path(args.update_dist) if args.update_dist.strip() else None
+    rev_out = review_for_date(
+        race_date=target_date,
+        recent_results=results,
+        dist_dir=dist_path,
+        min_ev=args.min_ev,
+    )
+    review = rev_out["review"]
     cum = review["cumulative"]
     print(f"=== HKJC 賽後檢討報告（已輸出至 {REVIEW_OUTPUT_PATH}）===")
     print(
         f"累計已結算：{cum['meetings_settled']} 個賽日 / {cum['races_settled']} 場"
         f"（待結算快照：{cum['pending_meetings_count']} 個）"
     )
+    if target_date:
+        dr = rev_out.get("daily_review")
+        if dr:
+            ds = dr.get("summary") or {}
+            print(
+                f"指定賽日 {target_date}（{dr.get('venue', '')}）：已結算 {dr.get('races_settled', 0)} 場 | "
+                f"獨贏 {ds.get('banker_wins', 0)} | 位置 {ds.get('banker_places', 0)} | "
+                f"入Q {ds.get('banker_3legs_q_hits', 0)} | 位置Q {ds.get('banker_3legs_qp_hits', 0)}"
+            )
+        else:
+            print(f"指定賽日 {target_date}：暫無已結算賽果（待結算或未有歸檔快照）。")
     if cum["races_settled"] > 0:
         print(
             f"命中率：獨贏 {cum['banker_win_rate']*100:.1f}% | 位置 {cum['banker_place_rate']*100:.1f}% | "
@@ -1525,6 +1739,17 @@ def main() -> None:
         )
     else:
         print("暫未有已完場且有賽前快照比對的賽日，待賽果公佈後會自動結算。")
+
+    if args.telegram_dry_run:
+        from telegram_notifier import build_post_race_review_messages
+
+        msgs = build_post_race_review_messages(review_date=target_date, review_data=review)
+        if msgs:
+            for idx, m_txt in enumerate(msgs, 1):
+                print(f"--- TELEGRAM REVIEW DRY-RUN MSG {idx} ({len(m_txt)} chars) ---")
+                print(m_txt)
+        else:
+            print(f"賽日 {target_date or '-'} 暫未有已結算賽後檢討可推送。")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,15 @@ import re
 from collections import Counter, defaultdict
 from typing import Any
 
-from data_fetcher import parse_running_style_and_kick
+from data_fetcher import (
+    build_cache_key,
+    compute_scratched_hash,
+    filterScratchedRunners,
+    filter_scratched_runners,
+    is_runner_scratched,
+    is_scratched_marker,
+    parse_running_style_and_kick,
+)
 from weather_track import (
     classify_going_condition,
     compile_weather_track_summary,
@@ -611,17 +619,51 @@ def _harville_place_probs(win_probs: list[float], place_spots: int = 3) -> list[
     return _discounted_harville_place_probs(win_probs, place_spots=place_spots)
 
 
+def _make_scratched_runner_entry(runner: dict[str, Any], reason: str = "") -> dict[str, Any]:
+    """Normalize a scratched runner so downstream consumers always see zeroed probs and scratched=True."""
+    out = dict(runner)
+    out["scratched"] = True
+    out["status"] = "SCRATCHED"
+    if reason or not out.get("scratched_reason"):
+        out["scratched_reason"] = reason or out.get("scratched_reason") or "已退出"
+    out["model_rank"] = None
+    out["score"] = None
+    out["win_prob"] = 0.0
+    out["place_prob"] = 0.0
+    out["blended_win_prob"] = 0.0
+    out["blended_win_prob_norm"] = 0.0
+    out["blended_place_prob"] = 0.0
+    out["fair_win_odds"] = None
+    out["fair_place_odds"] = None
+    out["live_win_odds"] = None
+    out["live_place_odds"] = None
+    out["live_ev"] = None
+    out["live_kelly_pct"] = 0.0
+    out["mkt_win_prob"] = 0.0
+    out["hot_favourite"] = False
+    out["odds_drop_value"] = None
+    out["tags"] = [{"text": "已退出 (SCR)", "tone": "rose"}]
+    return out
+
+
 def _discounted_harville_exotics(
     runners_scored: list[dict[str, Any]],
     top_k: int = 6,
     gamma2: float = HARVILLE_GAMMA_2,
     gamma3: float = HARVILLE_GAMMA_3,
+    prob_key: str = "win_prob",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Compute top Quinella (連贏: top 2 in either order) and Quinella Place (位置Q: both in top 3)
-    probabilities using Discounted Harville.
+    probabilities using Discounted Harville strictly on active (non-scratched) runners.
     """
-    all_wp = [r["win_prob"] for r in runners_scored]
+    active, _ = filter_scratched_runners(runners_scored)
+    if len(active) < 2:
+        return [], []
+    raw_wp = [max(1e-9, float(r.get(prob_key) if r.get(prob_key) is not None else r.get("win_prob", 0.0))) for r in active]
+    wp_sum = sum(raw_wp) or 1.0
+    all_wp = [p / wp_sum for p in raw_wp]
+    runners_scored = active
     n = len(all_wp)
     w2 = [max(1e-9, p) ** gamma2 for p in all_wp]
     w3 = [max(1e-9, p) ** gamma3 for p in all_wp]
@@ -691,26 +733,42 @@ def blend_with_market_odds(
     default_overround: float = 1.21,
 ) -> dict[int, dict[str, float]]:
     """
-    De-vig HKJC Win odds and blend with model Win probabilities.
+    De-vig HKJC Win odds and blend with re-normalized active model Win probabilities.
+    Excludes scratched runners before overround & probability blending.
     Used identically in backtester.py and frontend live-odds calculator.
     """
-    entered = [r for r in runners if (odds_map.get(r["horse_no"]) or 0) > 1.0]
+    active_runners, _ = filter_scratched_runners(runners)
+    if not active_runners:
+        return {}
+
+    # Re-normalize active runners' model win probabilities in case a runner was newly scratched
+    raw_wp_sum = sum(max(0.0, float(r.get("win_prob") or 0.0)) for r in active_runners)
+    wp_norm = {
+        int(r["horse_no"]): (
+            max(0.0, float(r.get("win_prob") or 0.0)) / raw_wp_sum
+            if raw_wp_sum > 0
+            else (1.0 / len(active_runners))
+        )
+        for r in active_runners
+    }
+
+    entered = [r for r in active_runners if (odds_map.get(int(r["horse_no"])) or 0) > 1.0]
     overround = default_overround
-    if len(entered) >= max(6, int(len(runners) * 0.75)):
-        inv_sum = sum(1.0 / odds_map[r["horse_no"]] for r in entered)
+    if len(entered) >= max(6, int(len(active_runners) * 0.75)):
+        inv_sum = sum(1.0 / float(odds_map[int(r["horse_no"])]) for r in entered)
         if inv_sum > 1.0:
             overround = inv_sum
 
     out: dict[int, dict[str, float]] = {}
-    for r in runners:
-        hno = r["horse_no"]
+    for r in active_runners:
+        hno = int(r["horse_no"])
         odd = odds_map.get(hno)
         if not odd or odd <= 1.0:
             continue
-        mkt_p = min(0.85, (1.0 / odd) / overround)
-        blended_p = model_weight * float(r["win_prob"]) + (1.0 - model_weight) * mkt_p
-        ev = blended_p * odd - 1.0
-        kelly_pct = min(0.05, (ev / max(0.05, odd - 1.0)) * 0.25) * 100.0 if ev > 0 else 0.0
+        mkt_p = min(0.85, (1.0 / float(odd)) / overround)
+        blended_p = model_weight * wp_norm[hno] + (1.0 - model_weight) * mkt_p
+        ev = blended_p * float(odd) - 1.0
+        kelly_pct = min(0.05, (ev / max(0.05, float(odd) - 1.0)) * 0.25) * 100.0 if ev > 0 else 0.0
         out[hno] = {
             "odd": round(float(odd), 2),
             "mkt_prob": round(mkt_p, 4),
@@ -813,12 +871,33 @@ def analyze_race(
     beta: float = DEFAULT_BETA,
     weather_track: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Score every runner in one HKJC race and output Win/Place/Quinella/QP predictions + Pace Map."""
-    runners = race.get("runners", [])
+    """Score every active runner in one HKJC race and output Win/Place/Quinella/QP predictions + Pace Map."""
+    raw_runners = race.get("runners", [])
+    runners, scratched_raw = filter_scratched_runners(raw_runners)
+    scratched_entries = sorted(
+        [_make_scratched_runner_entry(s) for s in scratched_raw],
+        key=lambda x: int(x.get("horse_no") or 0),
+    )
+    scratched_nos = sorted(int(s["horse_no"]) for s in scratched_entries if s.get("horse_no") is not None)
+    rno = int(race.get("race_no") or 0)
+    r_scr_hash = compute_scratched_hash({rno: scratched_nos}) if rno else compute_scratched_hash({})
     n = len(runners)
     track_profile = _build_race_track_profile(race, weather_track)
     if n == 0:
-        return {**race, "track_profile": track_profile, "runners": [], "pace": {}, "recommendations": {}}
+        return {
+            **race,
+            "track_profile": track_profile,
+            "field_size": 0,
+            "active_field_size": 0,
+            "declared_field_size": len(scratched_entries),
+            "scratched_nos": scratched_nos,
+            "scratched_count": len(scratched_entries),
+            "scratched_hash": r_scr_hash,
+            "needs_review": len(scratched_entries) > 0,
+            "runners": scratched_entries,
+            "pace": {},
+            "recommendations": {},
+        }
 
     w_cfg = dict(DEFAULT_WEIGHTS)
     if weights:
@@ -1238,12 +1317,19 @@ def analyze_race(
 
     quinellas, qp_pairs = _discounted_harville_exotics(ranked, top_k=min(6, n))
     pq_legs = [f"{r['horse_no']} {r['horse_name']}" for r in ranked[1:4]]
+    legs_objs = [{"horse_no": int(r["horse_no"]), "horse_name": r["horse_name"]} for r in ranked[1:4]]
 
     return {
         **race,
         "going": track_profile["going_label"],
         "track_profile": track_profile,
         "field_size": n,
+        "active_field_size": n,
+        "declared_field_size": n + len(scratched_entries),
+        "scratched_nos": scratched_nos,
+        "scratched_count": len(scratched_entries),
+        "scratched_hash": r_scr_hash,
+        "needs_review": False,
         "debutants_count": debutants_count,
         "place_spots": place_spots,
         "entropy": round(norm_entropy, 4),
@@ -1265,7 +1351,9 @@ def analyze_race(
                 "starts_count": int(banker.get("starts_count") or 0),
                 "is_safe_anchor": is_safe_anchor,
                 "anchor_risk_flags": anchor_risk_flags,
+                "needs_review": False,
             } if banker else None,
+            "legs": legs_objs,
             "dark_horse": {
                 "horse_no": dark_horse["horse_no"],
                 "horse_name": dark_horse["horse_name"],
@@ -1282,9 +1370,233 @@ def analyze_race(
                 if (banker and pq_legs)
                 else ""
             ),
+            "needs_review": False,
+            "banker_invalidated": False,
+            "scratched_banker": None,
+            "review_alert": "",
+            "legs_replaced": False,
+            "scratched_legs": [],
+            "replacement_legs": [],
+            "legs_replacement_note": "",
         },
-        "runners": ranked,
+        "runners": ranked + scratched_entries,
     }
+
+
+def apply_scratchings_to_race(
+    race: dict[str, Any],
+    extra_scratched_nos: set[int] | list[int] | None = None,
+    scratched_reasons: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Mark any newly scratched runners, exclude them via `filter_scratched_runners()`,
+    re-normalize active model win & Discounted Harville place probabilities, recompute
+    Quinella / QP exotics & banker/legs recommendations, and flag banker/leg invalidation.
+    """
+    reasons = scratched_reasons or {}
+    extra_set = {int(x) for x in (extra_scratched_nos or []) if int(x) > 0}
+    rec_prev = dict(race.get("recommendations") or {})
+    prev_bk = rec_prev.get("banker") if isinstance(rec_prev.get("banker"), dict) else None
+    prev_bk_no = int(prev_bk["horse_no"]) if (prev_bk and prev_bk.get("horse_no") is not None) else None
+    prev_bk_name = str(prev_bk.get("horse_name") or "") if prev_bk else ""
+
+    prev_legs_raw = rec_prev.get("legs")
+    if isinstance(prev_legs_raw, list) and prev_legs_raw:
+        prev_legs = [
+            {"horse_no": int(x["horse_no"]), "horse_name": str(x.get("horse_name") or "")}
+            for x in prev_legs_raw
+            if isinstance(x, dict) and x.get("horse_no") is not None
+        ]
+    else:
+        # Derive previous legs from pre-update active ranking order
+        prev_active = [r for r in (race.get("runners") or []) if not r.get("scratched")]
+        prev_legs = [
+            {"horse_no": int(r["horse_no"]), "horse_name": str(r.get("horse_name") or "")}
+            for r in prev_active
+            if int(r["horse_no"]) != prev_bk_no
+        ][:3]
+
+    # Mark extra scratchings before filtering
+    marked_runners: list[dict[str, Any]] = []
+    for r in race.get("runners") or []:
+        hno = int(r["horse_no"])
+        if hno in extra_set or is_runner_scratched(r):
+            marked_runners.append(_make_scratched_runner_entry(r, reason=reasons.get(hno, "")))
+        else:
+            item = dict(r)
+            item["scratched"] = False
+            item["status"] = "ACTIVE"
+            marked_runners.append(item)
+
+    active, scratched = filter_scratched_runners(marked_runners)
+    scratched_entries = sorted(
+        [_make_scratched_runner_entry(s, reason=reasons.get(int(s["horse_no"]), "")) for s in scratched],
+        key=lambda x: int(x.get("horse_no") or 0),
+    )
+    scratched_set = {int(s["horse_no"]) for s in scratched_entries}
+    scratched_nos = sorted(scratched_set)
+    rno = int(race.get("race_no") or 0)
+    r_scr_hash = compute_scratched_hash({rno: scratched_nos}) if rno else compute_scratched_hash({})
+
+    # Prune scratched horses from pace buckets
+    pace = race.get("pace")
+    if isinstance(pace, dict) and isinstance(pace.get("buckets"), dict):
+        for bucket_name, items in pace["buckets"].items():
+            if isinstance(items, list):
+                pace["buckets"][bucket_name] = [
+                    x for x in items if int(x.get("horse_no") or 0) not in scratched_set
+                ]
+
+    n = len(active)
+    place_spots = 3 if n >= 8 else 2
+
+    if n > 0:
+        # Re-normalize active model win probabilities to sum strictly to 1.0
+        raw_wp = [max(1e-6, float(r.get("win_prob") or 0.0)) for r in active]
+        wp_sum = sum(raw_wp) or 1.0
+        norm_wp = [p / wp_sum for p in raw_wp]
+        place_probs = _discounted_harville_place_probs(norm_wp, place_spots=place_spots)
+
+        for r_obj, wp, pp in zip(active, norm_wp, place_probs):
+            r_obj["win_prob"] = round(wp, 4)
+            r_obj["place_prob"] = round(pp, 4)
+            r_obj["fair_win_odds"] = round(1.0 / max(wp, 0.005), 1)
+            r_obj["fair_place_odds"] = round(1.0 / max(pp, 0.01), 2)
+
+        active.sort(key=lambda x: (float(x.get("score") or 0.0), float(x.get("win_prob") or 0.0)), reverse=True)
+        for idx, r_obj in enumerate(active, start=1):
+            r_obj["model_rank"] = idx
+
+        entropy = -sum(p * math.log(max(p, 1e-12)) for p in norm_wp)
+        norm_entropy = entropy / math.log(max(2, n)) if n > 1 else 0.0
+        race["entropy"] = round(norm_entropy, 4)
+    else:
+        race["entropy"] = 0.0
+
+    # Check banker & leg invalidation
+    banker_invalidated = bool(
+        rec_prev.get("banker_invalidated")
+        or (prev_bk_no is not None and prev_bk_no in scratched_set)
+    )
+    scratched_banker = rec_prev.get("scratched_banker")
+    if prev_bk_no is not None and prev_bk_no in scratched_set:
+        scratched_banker = {"horse_no": prev_bk_no, "horse_name": prev_bk_name}
+
+    review_alert = ""
+    if banker_invalidated and scratched_banker:
+        review_alert = (
+            f"原推薦重心膽 #{scratched_banker['horse_no']} {scratched_banker['horse_name']} 已退出，"
+            f"本場需重新審視（已停用舊飛並改以活躍馬重算）"
+        )
+
+    new_bk_runner = active[0] if active else None
+    sec_runner = active[1] if len(active) > 1 else None
+    new_legs_runners = active[1:4]
+    new_legs_objs = [{"horse_no": int(r["horse_no"]), "horse_name": r["horse_name"]} for r in new_legs_runners]
+    new_legs_nos = {x["horse_no"] for x in new_legs_objs}
+    prev_legs_nos = {x["horse_no"] for x in prev_legs}
+
+    scratched_legs = [x for x in prev_legs if x["horse_no"] in scratched_set]
+    replacement_legs = [x for x in new_legs_objs if x["horse_no"] not in prev_legs_nos] if scratched_legs else []
+    legs_replaced = bool(scratched_legs)
+    legs_replacement_note = ""
+    if scratched_legs:
+        rem_str = "、".join(f"#{x['horse_no']} {x['horse_name']}" for x in scratched_legs)
+        if replacement_legs:
+            rep_str = "、".join(f"#{x['horse_no']} {x['horse_name']}" for x in replacement_legs)
+            legs_replacement_note = f"原拖腳 {rem_str} 已退出，已自動剔除並替換為 {rep_str}"
+        else:
+            legs_replacement_note = f"原拖腳 {rem_str} 已退出，已自動剔除"
+
+    # Recompute exotics & dark horse strictly on active runners
+    quinellas, qp_pairs = _discounted_harville_exotics(active, top_k=min(6, n))
+    dark_horse = None
+    for cand in active[2:6]:
+        if any(t.get("tone") in ("amber", "gold", "emerald") for t in (cand.get("tags") or [])):
+            dark_horse = cand
+            break
+    if not dark_horse and len(active) >= 4:
+        dark_horse = active[3]
+
+    new_banker_obj = None
+    if new_bk_runner is not None:
+        margin = round(
+            float(new_bk_runner.get("score") or 0.0) - (float(sec_runner.get("score") or 0.0) if sec_runner else 0.0),
+            1,
+        )
+        base_flags = list((prev_bk or {}).get("anchor_risk_flags") or []) if (prev_bk_no == int(new_bk_runner["horse_no"])) else []
+        if banker_invalidated:
+            inv_flag = f"原推薦重心膽 #{scratched_banker['horse_no']} {scratched_banker['horse_name']} 已退出（需重新審視，勿沿用舊飛）"
+            if inv_flag not in base_flags:
+                base_flags.insert(0, inv_flag)
+        is_safe = (
+            False
+            if banker_invalidated
+            else bool(
+                len(base_flags) == 0
+                and float(new_bk_runner["win_prob"]) >= 0.18
+                and margin >= 2.0
+            )
+        )
+        new_banker_obj = {
+            "horse_no": int(new_bk_runner["horse_no"]),
+            "horse_name": new_bk_runner["horse_name"],
+            "score": new_bk_runner.get("score"),
+            "win_prob": new_bk_runner["win_prob"],
+            "place_prob": new_bk_runner["place_prob"],
+            "fair_win_odds": new_bk_runner["fair_win_odds"],
+            "margin_over_2nd": margin,
+            "starts_count": int(new_bk_runner.get("starts_count") or 0),
+            "is_safe_anchor": is_safe,
+            "anchor_risk_flags": base_flags,
+            "needs_review": banker_invalidated,
+        }
+
+    pq_legs_str = [f"{r['horse_no']} {r['horse_name']}" for r in new_legs_runners]
+    banker_legs_str = (
+        f"{new_bk_runner['horse_no']} {new_bk_runner['horse_name']} 膽拖 " + "、".join(pq_legs_str)
+        if (new_bk_runner and pq_legs_str)
+        else ""
+    )
+    if banker_invalidated and banker_legs_str:
+        banker_legs_str = f"⚠️ 需重新審視｜候補 {banker_legs_str}"
+
+    race["field_size"] = n
+    race["active_field_size"] = n
+    race["declared_field_size"] = n + len(scratched_entries)
+    race["place_spots"] = place_spots
+    race["scratched_nos"] = scratched_nos
+    race["scratched_count"] = len(scratched_entries)
+    race["scratched_hash"] = r_scr_hash
+    race["needs_review"] = banker_invalidated
+    race["debutants_count"] = sum(1 for x in active if int(x.get("starts_count") or 0) == 0)
+    race["runners"] = active + scratched_entries
+    race["recommendations"] = {
+        **rec_prev,
+        "banker": new_banker_obj,
+        "legs": new_legs_objs,
+        "dark_horse": {
+            "horse_no": int(dark_horse["horse_no"]),
+            "horse_name": dark_horse["horse_name"],
+            "score": dark_horse.get("score"),
+            "win_prob": dark_horse["win_prob"],
+            "place_prob": dark_horse["place_prob"],
+            "fair_win_odds": dark_horse["fair_win_odds"],
+            "tags": [t.get("text", "") for t in (dark_horse.get("tags") or [])[:3]],
+        } if dark_horse else None,
+        "quinella_top": quinellas[:4],
+        "qp_top": qp_pairs[:4],
+        "banker_legs_str": banker_legs_str,
+        "needs_review": banker_invalidated,
+        "banker_invalidated": banker_invalidated,
+        "scratched_banker": scratched_banker,
+        "review_alert": review_alert,
+        "legs_replaced": legs_replaced,
+        "scratched_legs": scratched_legs,
+        "replacement_legs": replacement_legs,
+        "legs_replacement_note": legs_replacement_note,
+    }
+    return race
 
 
 def analyze_full_meeting(
@@ -1352,10 +1664,37 @@ def analyze_full_meeting(
         )
     best_bets.sort(key=lambda x: (1 if x.get("is_safe_anchor") else 0, x["confidence"]), reverse=True)
 
+    meeting_scr_hash = compute_scratched_hash(analyzed_races)
+    m_date = str(m_info.get("date") or "")
+    m_venue_code = str(m_info.get("venue_code") or "HK")
+    meeting_cache_key = build_cache_key(m_date, m_venue_code, meeting_scr_hash)
+    m_out = {
+        **m_info,
+        "scratched_hash": meeting_scr_hash,
+        "cache_key": meeting_cache_key,
+    }
+    scr_by_race = {
+        str(r["race_no"]): r.get("scratched_nos", [])
+        for r in analyzed_races
+        if r.get("scratched_nos")
+    }
+
     return {
         "ok": True,
         "model_version": "v2.2 (Weather & Track Conditions + Bayesian Shrinkage + Anchor Risk Guards + Discounted Harville)",
-        "meeting": m_info,
+        "meeting": m_out,
+        "scratched_hash": meeting_scr_hash,
+        "cache_key": meeting_cache_key,
+        "scratched_summary": {
+            "total_scratched": sum(len(v) for v in scr_by_race.values()),
+            "by_race": scr_by_race,
+            "needs_review_races": [r["race_no"] for r in analyzed_races if r.get("needs_review")],
+            "legs_replaced_races": [
+                r["race_no"]
+                for r in analyzed_races
+                if (r.get("recommendations") or {}).get("legs_replaced")
+            ],
+        },
         "weather_track": effective_wt,
         "history_summary": {
             "total_starts": len(recent_results),

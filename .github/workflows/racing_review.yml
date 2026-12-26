@@ -127,6 +127,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -d racing_analyzer/data/archives ]; then
+            git add racing_analyzer/data/archives/
+          fi
           if [ -d racing_analyzer/data/prediction_snapshots ]; then
             git add racing_analyzer/data/prediction_snapshots/
           fi

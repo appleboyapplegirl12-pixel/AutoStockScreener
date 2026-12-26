@@ -253,6 +253,7 @@ class TestRacingModelV2(unittest.TestCase):
         self.assertEqual(parsed["win_odds"][1], 3.2)
         self.assertEqual(parsed["place_odds"][2], 2.1)
         self.assertNotIn(3, parsed["win_odds"])  # SCR skipped
+        self.assertEqual(parsed["scratched_nos"], [3])
         self.assertEqual(parsed["hot_favs"], [1])
         self.assertEqual(parsed["odds_drops"][2], 24.0)
 
@@ -881,6 +882,575 @@ class TestRacingModelV2(unittest.TestCase):
         bk_live = enriched["races"][0]["recommendations"]["banker"]
         self.assertTrue(bk_live["is_safe_anchor"])
         self.assertEqual(bk_live["anchor_risk_flags"], [])
+
+    def test_scratchings_detection_filter_normalization_invalidation_and_cache_key(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+
+        from data_fetcher import (
+            _parse_racecard_runners,
+            build_cache_key,
+            compute_scratched_hash,
+            filterScratchedRunners,
+        )
+        from models import analyze_full_meeting, analyze_race, apply_scratchings_to_race
+        from post_race_review import save_prediction_snapshot
+
+        empty_hist = {
+            "jockeys": {},
+            "trainers": {},
+            "combos": {},
+            "dominant_style": {},
+            "avg_late_gain": {},
+            "horse_runs": {},
+        }
+
+        # 1. RaceCard HTML parser must keep scratched horse #3 with runners[].scratched = True
+        class _FakeCell:
+            def __init__(self, text: str, style: str = "") -> None:
+                self._text = text
+                self._style = style
+
+            def get_text(self, *_args: object, **_kwargs: object) -> str:
+                return self._text
+
+            def get(self, key: str, default: object = None) -> object:
+                return self._style if key == "style" else default
+
+        class _FakeRow:
+            def __init__(self, cells: list[str], classes: list[str] | None = None, strike: bool = False) -> None:
+                self._cells = [_FakeCell(c) for c in cells]
+                self._classes = classes or []
+                self._strike = strike
+
+            def find_all(self, *_args: object, **_kwargs: object) -> list[_FakeCell]:
+                return self._cells
+
+            def find(self, *_args: object, **_kwargs: object) -> object:
+                return True if self._strike else None
+
+            def get(self, key: str, default: object = None) -> object:
+                if key == "class":
+                    return self._classes
+                if key == "style":
+                    return "text-decoration:line-through;" if self._strike else ""
+                return default
+
+        class _FakeTable:
+            def __init__(self, rows: list[_FakeRow]) -> None:
+                self._rows = rows
+
+            def find_all(self, *_args: object, **_kwargs: object) -> list[_FakeRow]:
+                return self._rows
+
+        class _FakeRacecardSoup:
+            def __init__(self, tbl: _FakeTable) -> None:
+                self._tbl = tbl
+
+            def find(self, *_args: object, **_kwargs: object) -> _FakeTable:
+                return self._tbl
+
+        headers = ["馬匹編號", "馬名", "烙號", "負磅", "騎師", "檔位", "練馬師", "評分", "評分+/-", "6次近績"]
+        fake_tbl = _FakeTable(
+            [
+                _FakeRow(headers),
+                _FakeRow(["1", "頭馬一號", "A001", "128", "潘頓", "3", "蔡約翰", "72", "2", "1/2/1/3"]),
+                _FakeRow(["2", "亞軍二號", "A002", "126", "布文", "4", "呂健威", "70", "1", "2/3/2/4"]),
+                _FakeRow(["3", "退出三號 (退出)", "A003", "125", "田泰安", "-", "告東尼", "69", "0", "1/1/2/2"], classes=["scratched"], strike=True),
+                _FakeRow(["4", "四號實力", "A004", "124", "艾兆禮", "6", "賀賢", "67", "0", "3/4/3/5"]),
+            ]
+        )
+        parsed_runners = _parse_racecard_runners(_FakeRacecardSoup(fake_tbl))
+        self.assertEqual(len(parsed_runners), 4)
+        r3_html = next(r for r in parsed_runners if r["horse_no"] == 3)
+        self.assertTrue(r3_html["scratched"])
+        self.assertEqual(r3_html["status"], "SCRATCHED")
+        self.assertEqual(r3_html["horse_name"], "退出三號")
+        self.assertFalse(next(r for r in parsed_runners if r["horse_no"] == 1)["scratched"])
+
+        # 2. GraphQL pmPools parser detects SCR, empty odds on open pool, and suspended markers
+        raw_pm_r1 = {
+            "data": {
+                "raceMeetings": [
+                    {
+                        "pmPools": [
+                            {
+                                "id": "WIN1",
+                                "status": "SELLINGSTARTED",
+                                "sellStatus": "SELLING",
+                                "oddsType": "WIN",
+                                "oddsLastUpdateTime": "2026-12-26T12:30:00+08:00",
+                                "oddsNodes": [
+                                    {"combString": "01", "oddsValue": "2.4", "hotFavourite": True},
+                                    {"combString": "02", "oddsValue": "4.8"},
+                                    {"combString": "03", "oddsValue": "SCR"},
+                                    {"combString": "04", "oddsValue": "6.5"},
+                                    {"combString": "05", "oddsValue": "9.0"},
+                                    {"combString": "06", "oddsValue": "12.0"},
+                                    {"combString": "07", "oddsValue": "16.0"},
+                                    {"combString": "08", "oddsValue": "22.0"},
+                                    {"combString": "09", "oddsValue": ""},
+                                ],
+                            },
+                            {
+                                "id": "PLA1",
+                                "status": "SELLINGSTARTED",
+                                "sellStatus": "SELLING",
+                                "oddsType": "PLA",
+                                "oddsNodes": [
+                                    {"combString": "01", "oddsValue": "1.3"},
+                                    {"combString": "02", "oddsValue": "1.8"},
+                                    {"combString": "03", "oddsValue": "SCR"},
+                                ],
+                            },
+                        ]
+                    }
+                ]
+            }
+        }
+        pm_parsed = parse_race_pm_pools(raw_pm_r1, race_no=1)
+        self.assertEqual(pm_parsed["scratched_nos"], [3, 9])
+        self.assertNotIn(3, pm_parsed["win_odds"])
+        self.assertNotIn(9, pm_parsed["win_odds"])
+
+        # 3. Race 1 with 8 runners where #3 is initially a LEG (#1 is banker, #2/#3/#4 are legs)
+        def _make_race1(make_h3_banker: bool = False) -> dict[str, object]:
+            runners_spec = [
+                (1, "穩膽一號", 2, 122, ["1", "2", "1", "2"], 76, 1),
+                (2, "強配二號", 3, 124, ["2", "3", "2", "2"], 72, 0),
+                (3, "三號焦點", 4, 125, ["2", "2", "3", "3"], 71, 0),
+                (4, "四號次選", 5, 126, ["3", "4", "3", "4"], 69, -1),
+                (5, "五號替補", 6, 127, ["4", "3", "5", "4"], 67, -1),
+                (6, "六號中游", 7, 128, ["5", "6", "5", "6"], 65, -2),
+                (7, "七號冷門", 8, 129, ["7", "8", "6", "7"], 63, -2),
+                (8, "八號大冷", 9, 130, ["9", "8", "9", "10"], 61, -2),
+            ]
+            if make_h3_banker:
+                # Promote #3 to unmistakable Model #1 banker
+                runners_spec[0] = (1, "原一號退居", 8, 130, ["5", "6", "7", "6"], 65, -1)
+                runners_spec[2] = (3, "超級三號膽", 2, 120, ["1", "1", "1", "2"], 80, 2)
+            return {
+                "race_no": 1,
+                "race_name": "沙田第一場讓賽",
+                "post_time": "13:00",
+                "venue": "沙田",
+                "venue_code": "ST",
+                "surface": "草地",
+                "track": "A",
+                "going": "好地",
+                "distance": 1200,
+                "race_class": "第三班",
+                "rating_band": "80-60",
+                "runners": [
+                    {
+                        "horse_no": hno,
+                        "horse_name": name,
+                        "brand_no": f"T{hno:03d}",
+                        "draw": draw,
+                        "weight": wt,
+                        "jockey": "潘頓" if idx == 0 else "田泰安",
+                        "trainer": "蔡約翰",
+                        "last6": last6,
+                        "rating": rtg,
+                        "rating_change": rc,
+                    }
+                    for idx, (hno, name, draw, wt, last6, rtg, rc) in enumerate(runners_spec)
+                ],
+            }
+
+        # --- Case A: Race 1 #3 is a RECOMMENDED LEG -> scratched via live odds ---
+        r1_leg = analyze_race(_make_race1(make_h3_banker=False), empty_hist)
+        meeting_leg = {"meeting": {"date": "2026-12-26", "venue_code": "ST", "venue": "沙田"}, "races": [r1_leg]}
+        hash_before = compute_scratched_hash(meeting_leg)
+        key_before = build_cache_key("2026-12-26", "ST", hash_before)
+        self.assertEqual(r1_leg["recommendations"]["banker"]["horse_no"], 1)
+        self.assertIn(3, [x["horse_no"] for x in r1_leg["recommendations"]["legs"]])
+        self.assertEqual(r1_leg["place_spots"], 3)  # 8 active -> 3 place spots
+
+        live_leg_scr3 = {
+            "fetched_at": "2026-12-26 12:35 HKT",
+            "by_race": {
+                1: {
+                    "race_no": 1,
+                    "available": True,
+                    "sell_status": "SELLING",
+                    "updated_at": "2026-12-26 12:35 HKT",
+                    "win_odds": {1: 2.3, 2: 4.5, 4: 6.2, 5: 8.5, 6: 14.0, 7: 22.0, 8: 35.0},
+                    "place_odds": {1: 1.3, 2: 1.8, 4: 2.2, 5: 2.8, 6: 4.0, 7: 5.5, 8: 8.0},
+                    "hot_favs": [1],
+                    "odds_drops": {},
+                    "scratched_nos": [3],
+                    "scratched_reasons": {"3": "馬會實盤標示 SCR"},
+                }
+            },
+        }
+        enriched_leg = enrich_meeting_with_live_odds(meeting_leg, live_leg_scr3)
+        r1_after = enriched_leg["races"][0]
+        active_after, scr_after = filterScratchedRunners(r1_after["runners"])
+        self.assertEqual(len(active_after), 7)
+        self.assertEqual([x["horse_no"] for x in scr_after], [3])
+        self.assertTrue(scr_after[0]["scratched"])
+        self.assertEqual(scr_after[0]["win_prob"], 0.0)
+        self.assertEqual(scr_after[0]["place_prob"], 0.0)
+        self.assertEqual(scr_after[0]["blended_win_prob_norm"], 0.0)
+        self.assertEqual(scr_after[0]["blended_place_prob"], 0.0)
+        self.assertIsNone(scr_after[0]["live_win_odds"])
+
+        # Probability normalization: 8 -> 7 active drops place_spots to 2; win sums to 1.0, place sums to ~2.0
+        self.assertEqual(r1_after["place_spots"], 2)
+        self.assertAlmostEqual(sum(x["win_prob"] for x in active_after), 1.0, delta=0.005)
+        self.assertAlmostEqual(sum(x["blended_win_prob_norm"] for x in active_after), 1.0, delta=0.005)
+        self.assertAlmostEqual(sum(x["place_prob"] for x in active_after), 2.0, delta=0.08)
+        self.assertAlmostEqual(sum(x["blended_place_prob"] for x in active_after), 2.0, delta=0.08)
+
+        # Banker intact (#1), leg #3 removed and replaced with notice, #3 absent from exotics
+        rec_leg = r1_after["recommendations"]
+        self.assertFalse(r1_after["needs_review"])
+        self.assertFalse(rec_leg["banker_invalidated"])
+        self.assertEqual(rec_leg["banker"]["horse_no"], 1)
+        self.assertTrue(rec_leg["legs_replaced"])
+        self.assertNotIn(3, [x["horse_no"] for x in rec_leg["legs"]])
+        self.assertEqual(len(rec_leg["legs"]), 3)
+        self.assertIn("已自動剔除", rec_leg["legs_replacement_note"])
+        self.assertIn("替換", rec_leg["legs_replacement_note"])
+        for q in rec_leg["quinella_top"] + rec_leg["qp_top"]:
+            self.assertNotIn(3, q["nos"])
+
+        # Cache key / scratched_hash changed cleanly
+        hash_after = enriched_leg["scratched_hash"]
+        key_after = enriched_leg["cache_key"]
+        self.assertNotEqual(hash_after, hash_before)
+        self.assertNotEqual(key_after, key_before)
+        self.assertIn(hash_after, key_after)
+
+        # --- Case B: Race 1 #3 is the RECOMMENDED BANKER -> scratched -> MUST flag needs_review ---
+        r1_bk = analyze_race(_make_race1(make_h3_banker=True), empty_hist)
+        self.assertEqual(r1_bk["recommendations"]["banker"]["horse_no"], 3)
+        meeting_bk = {"meeting": {"date": "2026-12-26", "venue_code": "ST", "venue": "沙田"}, "races": [r1_bk]}
+        live_bk_scr3 = {
+            "fetched_at": "2026-12-26 12:35 HKT",
+            "by_race": {
+                1: {
+                    "race_no": 1,
+                    "available": True,
+                    "sell_status": "SELLING",
+                    "updated_at": "2026-12-26 12:35 HKT",
+                    "win_odds": {1: 11.0, 2: 2.8, 4: 4.2, 5: 6.5, 6: 12.0, 7: 18.0, 8: 28.0},
+                    "place_odds": {1: 3.1, 2: 1.4, 4: 1.8, 5: 2.3, 6: 3.5, 7: 4.8, 8: 7.0},
+                    "hot_favs": [2],
+                    "odds_drops": {},
+                    "scratched_nos": [3],
+                    "scratched_reasons": {"3": "馬會實盤標示 SCR"},
+                }
+            },
+        }
+        enriched_bk = enrich_meeting_with_live_odds(meeting_bk, live_bk_scr3)
+        r1_bk_after = enriched_bk["races"][0]
+        rec_bk = r1_bk_after["recommendations"]
+        self.assertTrue(r1_bk_after["needs_review"])
+        self.assertTrue(rec_bk["banker_invalidated"])
+        self.assertEqual(rec_bk["scratched_banker"]["horse_no"], 3)
+        self.assertNotEqual(rec_bk["banker"]["horse_no"], 3)
+        self.assertFalse(rec_bk["banker"]["is_safe_anchor"])
+        self.assertIn("需重新審視", rec_bk["review_alert"])
+        self.assertIn("需重新審視", rec_bk["banker_legs_str"])
+        self.assertNotIn("3 超級三號膽", rec_bk["banker_legs_str"])
+        self.assertIn(1, enriched_bk["scratched_summary"]["needs_review_races"])
+
+        # --- Case C: Pre-race snapshot key changes & forces refresh on scratching change ---
+        hkt = timezone(timedelta(hours=8))
+        pre_post_dt = datetime(2026, 12, 26, 11, 30, tzinfo=hkt)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_dir = Path(tmpdir)
+            base_meeting = analyze_full_meeting(
+                {"meeting": {"date": "2026-12-26", "venue_code": "ST", "venue": "沙田"}, "races": [_make_race1(make_h3_banker=False)]},
+                [],
+            )
+            base_with_odds = enrich_meeting_with_live_odds(
+                base_meeting,
+                {
+                    "fetched_at": "2026-12-26 11:20 HKT",
+                    "by_race": {
+                        1: {
+                            "race_no": 1,
+                            "available": True,
+                            "sell_status": "SELLING",
+                            "win_odds": {1: 2.5, 2: 4.5, 3: 5.0, 4: 7.0, 5: 9.0, 6: 14.0, 7: 22.0, 8: 35.0},
+                            "place_odds": {1: 1.3, 2: 1.8, 3: 1.9, 4: 2.3, 5: 2.9, 6: 4.0, 7: 5.5, 8: 8.0},
+                            "scratched_nos": [],
+                        }
+                    },
+                },
+            )
+            res1 = save_prediction_snapshot(base_with_odds, recent_results=[], snapshots_dir=snap_dir, now_hkt=pre_post_dt)
+            self.assertTrue(res1["saved"])
+            snap_key_1 = res1["snapshot_key"]
+
+            # Simulate #3 scratched BEFORE post time (even if live odds temporarily unavailable!)
+            updated_no_odds = analyze_full_meeting(
+                {"meeting": {"date": "2026-12-26", "venue_code": "ST", "venue": "沙田"}, "races": [_make_race1(make_h3_banker=False)]},
+                [],
+            )
+            apply_scratchings_to_race(updated_no_odds["races"][0], extra_scratched_nos=[3])
+            res2 = save_prediction_snapshot(
+                updated_no_odds,
+                recent_results=[],
+                snapshots_dir=snap_dir,
+                now_hkt=datetime(2026, 12, 26, 12, 15, tzinfo=hkt),
+            )
+            self.assertTrue(res2["saved"])
+            self.assertEqual(res2["reason"], "updated_scratched_refresh")
+            self.assertEqual(res2["scratched_changed_races"], [1])
+            self.assertNotEqual(res2["snapshot_key"], snap_key_1)
+
+            # Verify persisted snapshot contains updated scratched_nos=[3] and excludes #3 from legs
+            saved_doc = json.loads(Path(res2["path"]).read_text(encoding="utf-8"))
+            self.assertEqual(saved_doc["snapshot_key"], res2["snapshot_key"])
+            self.assertEqual(saved_doc["races"][0]["scratched_nos"], [3])
+            self.assertNotIn(3, [x["horse_no"] for x in saved_doc["races"][0]["legs"]])
+            self.assertNotIn(3, [x["horse_no"] for x in saved_doc["races"][0]["runners"]])
+
+    def test_race_day_archive_incremental_scratchings_timestamp_guards_and_date_review(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+
+        from models import analyze_full_meeting
+        from post_race_review import review_for_date
+        from race_day_archive import (
+            archive_latest_odds_snapshot,
+            archive_pre_race_snapshot,
+            archive_race_results,
+            archive_scratched_runners,
+            sync_race_day_archive,
+        )
+        from telegram_notifier import build_post_race_review_messages
+
+        hkt = timezone(timedelta(hours=8))
+        race_date = "2026-12-26"
+
+        def _build_meeting_input() -> dict[str, object]:
+            def _race(rno: int, post_time: str) -> dict[str, object]:
+                return {
+                    "race_no": rno,
+                    "race_name": f"沙田第{rno}場",
+                    "post_time": post_time,
+                    "venue": "沙田",
+                    "venue_code": "ST",
+                    "surface": "草地",
+                    "track": "A",
+                    "going": "好地",
+                    "distance": 1200,
+                    "race_class": "第三班",
+                    "rating_band": "80-60",
+                    "runners": [
+                        {"horse_no": 1, "horse_name": f"R{rno}一號膽", "brand_no": f"X{rno}01", "draw": 2, "weight": 122, "jockey": "潘頓", "trainer": "蔡約翰", "last6": ["1", "2", "1", "2"], "rating": 76, "rating_change": 1},
+                        {"horse_no": 2, "horse_name": f"R{rno}二號腳", "brand_no": f"X{rno}02", "draw": 3, "weight": 124, "jockey": "布文", "trainer": "呂健威", "last6": ["2", "3", "2", "2"], "rating": 72, "rating_change": 0},
+                        {"horse_no": 3, "horse_name": f"R{rno}三號焦點", "brand_no": f"X{rno}03", "draw": 4, "weight": 125, "jockey": "田泰安", "trainer": "告東尼", "last6": ["2", "2", "3", "3"], "rating": 71, "rating_change": 0},
+                        {"horse_no": 4, "horse_name": f"R{rno}四號替補", "brand_no": f"X{rno}04", "draw": 5, "weight": 126, "jockey": "艾兆禮", "trainer": "賀賢", "last6": ["3", "4", "3", "4"], "rating": 69, "rating_change": -1},
+                        {"horse_no": 5, "horse_name": f"R{rno}五號黑馬", "brand_no": f"X{rno}05", "draw": 6, "weight": 127, "jockey": "賀銘年", "trainer": "羅富全", "last6": ["4", "5", "4", "3"], "rating": 66, "rating_change": -1},
+                    ],
+                }
+
+            return {
+                "meeting": {"date": race_date, "weekday": "星期六", "venue": "沙田", "venue_code": "ST"},
+                "races": [_race(1, "13:00"), _race(2, "13:30")],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            archives_dir = root / "archives"
+            snapshots_dir = root / "prediction_snapshots"
+            review_out = root / "post_race_review.json"
+            dist_dir = root / "dist_racing"
+            (dist_dir / "data").mkdir(parents=True, exist_ok=True)
+            (dist_dir / "data" / "racing_snapshot.json").write_text(
+                json.dumps({"meeting": {"date": race_date}, "races": []}),
+                encoding="utf-8",
+            )
+
+            # Step 1: Initial 11:00 HKT pre-race archive (no scratchings)
+            t_1100 = datetime(2026, 12, 26, 11, 0, tzinfo=hkt)
+            analyzed_1 = analyze_full_meeting(_build_meeting_input(), [])
+            odds_1 = {
+                "date": race_date,
+                "venue_code": "ST",
+                "snapshot_timestamp": t_1100.isoformat(),
+                "fetched_at": "2026-12-26 11:00 HKT",
+                "by_race": {
+                    1: {"race_no": 1, "available": True, "sell_status": "SELLING", "win_odds": {1: 2.6, 2: 4.5, 3: 5.2, 4: 8.0, 5: 14.0}, "place_odds": {1: 1.3, 2: 1.8, 3: 2.0, 4: 2.6, 5: 3.8}, "scratched_nos": []},
+                    2: {"race_no": 2, "available": True, "sell_status": "SELLING", "win_odds": {1: 2.8, 2: 4.8, 3: 6.0, 4: 9.0, 5: 15.0}, "place_odds": {1: 1.4, 2: 1.9, 3: 2.1, 4: 2.8, 5: 4.0}, "scratched_nos": []},
+                },
+            }
+            sync_1 = sync_race_day_archive(
+                analyzed_1,
+                odds_payload=odds_1,
+                recent_results=[],
+                archives_dir=archives_dir,
+                snapshots_dir=snapshots_dir,
+                now_hkt=t_1100,
+                snapshot_ts=t_1100,
+            )
+            self.assertTrue(sync_1["ok"])
+            self.assertEqual(sync_1["archived_races_count"], 2)
+            self.assertEqual(sync_1["scratched_count"], 0)
+            self.assertEqual(sync_1["settled_races_count"], 0)
+            day_dir = archives_dir / race_date
+            self.assertTrue((day_dir / "pre_race_snapshot.json").exists())
+            self.assertTrue((day_dir / "latest_odds_snapshot.json").exists())
+            self.assertTrue((day_dir / "scratched_runners.json").exists())
+            hash_1 = sync_1["scratched_hash"]
+
+            # Step 2: 12:00 HKT incremental scratching update (Race 1 #3 scratched)
+            t_1200 = datetime(2026, 12, 26, 12, 0, tzinfo=hkt)
+            analyzed_2 = analyze_full_meeting(_build_meeting_input(), [])
+            odds_2 = {
+                "date": race_date,
+                "venue_code": "ST",
+                "snapshot_timestamp": t_1200.isoformat(),
+                "fetched_at": "2026-12-26 12:00 HKT",
+                "by_race": {
+                    1: {"race_no": 1, "available": True, "sell_status": "SELLING", "win_odds": {1: 2.2, 2: 4.0, 4: 6.8, 5: 12.0}, "place_odds": {1: 1.2, 2: 1.6, 4: 2.2, 5: 3.4}, "scratched_nos": [3], "scratched_reasons": {"3": "馬會實盤標示 SCR"}},
+                    2: {"race_no": 2, "available": True, "sell_status": "SELLING", "win_odds": {1: 2.8, 2: 4.8, 3: 6.0, 4: 9.0, 5: 15.0}, "place_odds": {1: 1.4, 2: 1.9, 3: 2.1, 4: 2.8, 5: 4.0}, "scratched_nos": []},
+                },
+            }
+            sync_2 = sync_race_day_archive(
+                analyzed_2,
+                odds_payload=odds_2,
+                recent_results=[],
+                archives_dir=archives_dir,
+                snapshots_dir=snapshots_dir,
+                now_hkt=t_1200,
+                snapshot_ts=t_1200,
+            )
+            self.assertTrue(sync_2["scratched_changed"])
+            self.assertEqual(sync_2["scratched_count"], 1)
+            self.assertNotEqual(sync_2["scratched_hash"], hash_1)
+            self.assertTrue(sync_2["pre_race_result"]["audit_path"])
+            self.assertTrue(Path(sync_2["pre_race_result"]["audit_path"]).exists())
+            self.assertTrue(sync_2["latest_odds_result"]["audit_path"])
+            self.assertTrue(Path(sync_2["latest_odds_result"]["audit_path"]).exists())
+
+            scr_doc = json.loads((day_dir / "scratched_runners.json").read_text(encoding="utf-8"))
+            self.assertEqual(scr_doc["by_race"], {"1": [3]})
+            self.assertEqual(len(scr_doc["history"]), 2)
+            self.assertEqual(scr_doc["history"][-1]["added_by_race"], {"1": [3]})
+
+            odds_doc = json.loads((day_dir / "latest_odds_snapshot.json").read_text(encoding="utf-8"))
+            r1_odds_runners = odds_doc["races"][0]["runners"]
+            active_r1 = [r for r in r1_odds_runners if not r["scratched"]]
+            self.assertEqual(len(active_r1), 4)
+            self.assertAlmostEqual(sum(r["win_prob"] for r in active_r1), 1.0, delta=0.005)
+            self.assertAlmostEqual(sum(r["blended_win_prob_norm"] for r in active_r1), 1.0, delta=0.005)
+            self.assertNotIn(3, [x["horse_no"] for x in odds_doc["races"][0]["legs"]])
+
+            # Step 3: Stale timestamp (11:30 HKT < 12:00 HKT) MUST be rejected across all archive files
+            t_1130_stale = datetime(2026, 12, 26, 11, 30, tzinfo=hkt)
+            stale_pre = archive_pre_race_snapshot(
+                analyzed_1,
+                recent_results=[],
+                archives_dir=archives_dir,
+                snapshots_dir=snapshots_dir,
+                now_hkt=t_1200,
+                snapshot_ts=t_1130_stale,
+            )
+            stale_odds = archive_latest_odds_snapshot(
+                analyzed_1,
+                odds_payload=odds_1,
+                archives_dir=archives_dir,
+                now_hkt=t_1200,
+                snapshot_ts=t_1130_stale,
+            )
+            stale_scr = archive_scratched_runners(
+                race_date,
+                "ST",
+                analyzed_1,
+                archives_dir=archives_dir,
+                now_hkt=t_1200,
+                snapshot_ts=t_1130_stale,
+            )
+            self.assertFalse(stale_pre["saved"])
+            self.assertEqual(stale_pre["reason"], "stale_timestamp_rejected")
+            self.assertFalse(stale_odds["saved"])
+            self.assertEqual(stale_odds["reason"], "stale_timestamp_rejected")
+            self.assertFalse(stale_scr["saved"])
+            self.assertEqual(stale_scr["reason"], "stale_timestamp_rejected")
+            # Confirm newer 12:00 HKT snapshot with #3 scratched was NOT overwritten
+            pre_after_stale = json.loads((day_dir / "pre_race_snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(pre_after_stale["races"][0]["scratched_nos"], [3])
+
+            # Step 4: Archive official race_results.json and run --date 2026-12-26 post-race review
+            t_1900 = datetime(2026, 12, 26, 19, 0, tzinfo=hkt)
+            official_results = [
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 1, "horse_no": 1, "horse_name": "R1一號膽", "brand_no": "X101", "place": 1, "win_odds": 2.2},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 1, "horse_no": 2, "horse_name": "R1二號腳", "brand_no": "X102", "place": 2, "win_odds": 4.0},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 1, "horse_no": 4, "horse_name": "R1四號替補", "brand_no": "X104", "place": 3, "win_odds": 6.8},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 1, "horse_no": 5, "horse_name": "R1五號黑馬", "brand_no": "X105", "place": 4, "win_odds": 12.0},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 2, "horse_no": 2, "horse_name": "R2二號腳", "brand_no": "X202", "place": 1, "win_odds": 4.8},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 2, "horse_no": 1, "horse_name": "R2一號膽", "brand_no": "X201", "place": 2, "win_odds": 2.8},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 2, "horse_no": 3, "horse_name": "R2三號焦點", "brand_no": "X203", "place": 3, "win_odds": 6.0},
+                {"date": race_date, "venue": "沙田", "venue_code": "ST", "race_no": 2, "horse_no": 4, "horse_name": "R2四號替補", "brand_no": "X204", "place": 4, "win_odds": 9.0},
+            ]
+            res_arch = archive_race_results(
+                race_date,
+                official_results,
+                venue="沙田",
+                venue_code="ST",
+                archives_dir=archives_dir,
+                now_hkt=t_1900,
+                snapshot_ts=t_1900,
+            )
+            self.assertTrue(res_arch["saved"])
+            self.assertEqual(res_arch["settled_races_count"], 2)
+            self.assertTrue((day_dir / "race_results.json").exists())
+
+            # Locked post-race snapshot MUST refuse later overwrite even with a newer timestamp!
+            t_2000 = datetime(2026, 12, 26, 20, 0, tzinfo=hkt)
+            locked_try = archive_pre_race_snapshot(
+                analyzed_1,
+                recent_results=official_results,
+                archives_dir=archives_dir,
+                snapshots_dir=snapshots_dir,
+                now_hkt=t_2000,
+                snapshot_ts=t_2000,
+            )
+            self.assertFalse(locked_try["saved"])
+            self.assertEqual(locked_try["reason"], "meeting_locked_settled")
+
+            # Review strictly by --date 2026-12-26 from archives_dir (passing empty snapshots_dir & recent_results!)
+            empty_snaps = root / "empty_snaps"
+            empty_snaps.mkdir()
+            rev_out = review_for_date(
+                race_date=race_date,
+                recent_results=[],
+                snapshots_dir=empty_snaps,
+                archives_dir=archives_dir,
+                output_path=review_out,
+                dist_dir=dist_dir,
+            )
+            self.assertEqual(rev_out["race_date"], race_date)
+            self.assertEqual(rev_out["settled_races_count"], 2)
+            self.assertTrue(rev_out["dist_updated"])
+            self.assertIsNotNone(rev_out["daily_review"])
+            self.assertEqual(rev_out["daily_review"]["summary"]["banker_wins"], 1)
+            self.assertEqual(rev_out["daily_review"]["summary"]["banker_places"], 2)
+
+            # Verify static site review JSON + inline racing_snapshot.json were updated
+            dist_rev = json.loads((dist_dir / "data" / "post_race_review.json").read_text(encoding="utf-8"))
+            self.assertEqual(dist_rev["latest_settled_date"], race_date)
+            dist_snap = json.loads((dist_dir / "data" / "racing_snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(dist_snap["post_race_review"]["latest_settled_date"], race_date)
+
+            # Verify Telegram dry-run summary renders cleanly for the specified date
+            tg_msgs = build_post_race_review_messages(
+                dashboard_url="https://example.github.io/racing/",
+                review_date=race_date,
+                review_data=rev_out["review"],
+            )
+            self.assertTrue(len(tg_msgs) >= 1)
+            self.assertIn(race_date, tg_msgs[0])
+            self.assertIn("沙田", tg_msgs[0])
 
 
 if __name__ == "__main__":

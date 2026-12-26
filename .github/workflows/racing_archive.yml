@@ -1,0 +1,308 @@
+name: HKJC Racing Daily Archive, Scratchings & Settlement
+
+on:
+  schedule:
+    # 賽日開跑前快照＋退出馬檢查（週三夜賽 18:15 HKT / 週末日賽 11:45 HKT）
+    - cron: "15 10 * * 3"
+    - cron: "45 3 * * 6,0"
+    # 完場賽果自動歸檔＋復盤結算（週末日賽 19:00 HKT / 每日夜賽・假期補跑 23:45 HKT）
+    - cron: "0 11 * * 6,0"
+    - cron: "45 15 * * *"
+
+  workflow_dispatch:
+    inputs:
+      race_date:
+        description: "指定賽日復盤／歸檔日期（YYYY-MM-DD，留空則自動使用最新排位日期）"
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "執行模式（full 完整歸檔＋結算 / archive 僅快照與退出馬歸檔 / review 僅賽果歸檔與指定日期復盤）"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - full
+          - archive
+          - review
+      send_telegram:
+        description: "完場結算後是否實際發送 Telegram 檢討通知"
+        required: true
+        default: false
+        type: boolean
+      telegram_dry_run:
+        description: "輸出 Telegram 賽後檢討乾跑摘要（Dry-Run）"
+        required: true
+        default: true
+        type: boolean
+      force_review:
+        description: "即使該賽日已推送過，仍強制重發 Telegram 檢討"
+        required: false
+        default: false
+        type: boolean
+      max_meetings:
+        description: "抓取最近賽馬日數量（預設 16）"
+        required: false
+        default: "16"
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+# 與 football_daily.yml / racing_review.yml / daily_scan.yml 共用 concurrency group，避免 Pages 與 main push 衝突
+concurrency:
+  group: "quant-pages"
+  cancel-in-progress: false
+
+jobs:
+  archive-and-settle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      race_date: ${{ steps.archive.outputs.race_date }}
+      archived_races_count: ${{ steps.archive.outputs.archived_races_count }}
+      scratched_count: ${{ steps.archive.outputs.scratched_count }}
+      settled_races_count: ${{ steps.archive.outputs.settled_races_count }}
+      scratched_hash: ${{ steps.archive.outputs.scratched_hash }}
+      pages_ready: ${{ steps.pages.outputs.pages_ready }}
+      send_telegram: ${{ steps.resolve.outputs.send_telegram }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt lxml
+
+      - name: Resolve Mode & Notification Settings
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_EXPR: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_SEND_TG: ${{ inputs.send_telegram }}
+          INPUT_DRY_RUN: ${{ inputs.telegram_dry_run }}
+        run: |
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            case "${SCHEDULE_EXPR}" in
+              "15 10 * * 3"|"45 3 * * 6,0")
+                MODE="archive"
+                SEND_TG="false"
+                DRY_RUN="false"
+                ;;
+              *)
+                MODE="review"
+                SEND_TG="true"
+                DRY_RUN="false"
+                ;;
+            esac
+          else
+            MODE="${INPUT_MODE:-full}"
+            SEND_TG="${INPUT_SEND_TG:-false}"
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+          fi
+          echo "Resolved mode=${MODE}, send_telegram=${SEND_TG}, telegram_dry_run=${DRY_RUN}"
+          echo "mode=${MODE}" >> "${GITHUB_OUTPUT}"
+          echo "send_telegram=${SEND_TG}" >> "${GITHUB_OUTPUT}"
+          echo "telegram_dry_run=${DRY_RUN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run Race-Day Snapshot, Scratchings & Results Archiver
+        id: archive
+        env:
+          HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          MODE: ${{ steps.resolve.outputs.mode }}
+          RACE_DATE: ${{ inputs.race_date || '' }}
+          MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
+          DRY_RUN: ${{ steps.resolve.outputs.telegram_dry_run }}
+        run: |
+          ARGS="--max-meetings ${MAX_MEETINGS}"
+          if [ "${MODE}" = "archive" ] || [ "${MODE}" = "full" ]; then
+            ARGS="--refresh ${ARGS}"
+          else
+            ARGS="--refresh-results ${ARGS}"
+          fi
+          if [ -n "${RACE_DATE}" ]; then
+            ARGS="${ARGS} --date ${RACE_DATE}"
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS="${ARGS} --telegram-dry-run"
+          fi
+          python racing_analyzer/race_day_archive.py ${ARGS}
+
+      - name: Build Fresh Racing Static Site (When Archiving Pre-Race)
+        if: steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full'
+        env:
+          HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
+        run: |
+          python racing_analyzer/build_static_site.py \
+            --max-meetings "${MAX_MEETINGS}" \
+            --output football_analyzer/dist/racing
+
+      - name: Persist Daily Archives, Snapshots & Post-Race Review
+        id: persist
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in racing_analyzer/data/archives racing_analyzer/data/prediction_snapshots racing_analyzer/data/post_race_review.json; do
+            if [ -e "$p" ]; then
+              git add "$p"
+            fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(racing): archive race-day snapshots, scratchings & results (${{ steps.archive.outputs.race_date }}) [skip ci]"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "No changes in racing archives or review data; skipping commit."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Prepare Unified Pages Bundle (Preserve / and /stocks/, Update /racing/)
+        id: pages
+        env:
+          MODE: ${{ steps.resolve.outputs.mode }}
+          DATA_CHANGED: ${{ steps.persist.outputs.changed }}
+          BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          if [ "${DATA_CHANGED}" != "true" ] && [ "${MODE}" != "archive" ] && [ "${MODE}" != "full" ]; then
+            echo "No archive changes; skipping Pages bundle."
+            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          mkdir -p football_analyzer/dist/static football_analyzer/dist/data
+          cp football_analyzer/static/index.html football_analyzer/dist/index.html
+          cp football_analyzer/static/styles.css football_analyzer/dist/static/styles.css
+          cp football_analyzer/static/app.js football_analyzer/dist/static/app.js
+          touch football_analyzer/dist/.nojekyll
+
+          if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=$(date +%s)" -o football_analyzer/dist/data/snapshot.json; then
+            echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /."
+            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o football_analyzer/dist/manifest.json || true
+          curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o football_analyzer/dist/icon.svg || true
+
+          mkdir -p football_analyzer/dist/racing/static football_analyzer/dist/racing/data
+          cp racing_analyzer/static/index.html football_analyzer/dist/racing/index.html
+          cp racing_analyzer/static/app.js football_analyzer/dist/racing/static/app.js
+          cp football_analyzer/static/styles.css football_analyzer/dist/racing/static/styles.css
+
+          if [ ! -f football_analyzer/dist/racing/data/racing_snapshot.json ]; then
+            curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)" \
+              -o football_analyzer/dist/racing/data/racing_snapshot.json || true
+          fi
+          if [ -f racing_analyzer/data/post_race_review.json ]; then
+            python racing_analyzer/post_race_review.py \
+              --date "${{ steps.archive.outputs.race_date }}" \
+              --update-dist football_analyzer/dist/racing || true
+          fi
+
+          # Preserve Stock War Room (/stocks/) from repo docs/
+          mkdir -p football_analyzer/dist/stocks
+          cp -R docs/. football_analyzer/dist/stocks/
+          rm -f football_analyzer/dist/stocks/.DS_Store
+
+          if [ -f football_analyzer/dist/racing/data/racing_snapshot.json ]; then
+            echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Configure GitHub Pages
+        if: steps.pages.outputs.pages_ready == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Unified GitHub Pages Artifact
+        if: steps.pages.outputs.pages_ready == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: football_analyzer/dist
+
+      - name: Print Daily Archive Metrics Summary
+        run: |
+          echo "當日賽期：${{ steps.archive.outputs.race_date }}"
+          echo "當日已歸檔場次：${{ steps.archive.outputs.archived_races_count }}"
+          echo "退出馬數目：${{ steps.archive.outputs.scratched_count }}"
+          echo "已結算賽次數量：${{ steps.archive.outputs.settled_races_count }}"
+
+  deploy-pages:
+    needs: archive-and-settle
+    if: needs.archive-and-settle.outputs.pages_ready == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Updated Racing Archive to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  notify-review:
+    needs: [archive-and-settle, deploy-pages]
+    if: >-
+      always() &&
+      needs.archive-and-settle.result == 'success' &&
+      (needs.deploy-pages.result == 'success' || needs.deploy-pages.result == 'skipped') &&
+      needs.archive-and-settle.outputs.send_telegram == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt lxml
+
+      - name: Send HKJC Post-Race Review to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/racing/?r=${{ github.run_id }}
+          RACE_DATE: ${{ needs.archive-and-settle.outputs.race_date }}
+          FORCE_REVIEW: ${{ inputs.force_review || false }}
+        run: |
+          EXTRA_ARGS=""
+          if [ -n "${RACE_DATE}" ]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --date ${RACE_DATE}"
+          fi
+          if [ "${FORCE_REVIEW}" = "true" ]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --force-review"
+          fi
+          python racing_analyzer/telegram_notifier.py --mode review ${EXTRA_ARGS}
+
+      - name: Persist Notification State
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f racing_analyzer/data/last_review_notified.json ]; then
+            git add racing_analyzer/data/last_review_notified.json
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(racing): persist last_review_notified state [skip ci]"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          fi

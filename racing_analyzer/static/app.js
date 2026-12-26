@@ -42,15 +42,218 @@ function showToast(msg, duration = 3000) {
   el._timer = setTimeout(() => el.classList.remove("show"), duration);
 }
 
-function _oddsStorageKey() {
+const SCRATCHED_MARKER_RE =
+  /(退出競賽|已退出|退出|退賽|停售|取消|SCRATCHED|WITHDRAWN|NON[- ]?RUNNER|SUSPENDED|\bSCR\b|\bWD\b|\bNR\b|\bSUSP\b)/i;
+
+function isScratchedMarkerJS(val) {
+  if (val === null || val === undefined) return false;
+  const s = String(val).trim();
+  return Boolean(s && SCRATCHED_MARKER_RE.test(s));
+}
+
+function isEmptyOrDashOddsJS(val) {
+  if (val === null || val === undefined) return true;
+  const s = String(val).trim().toUpperCase();
+  return s === "" || s === "-" || s === "---" || s === "N/A" || s === "NULL";
+}
+
+function isRunnerScratchedJS(runner) {
+  if (!runner || typeof runner !== "object") return false;
+  if (runner.scratched === true || runner.is_scratched === true) return true;
+  for (const k of ["status", "runner_status", "sell_status", "horse_name", "draw_raw", "jockey", "jockey_raw", "oddsValue"]) {
+    if (isScratchedMarkerJS(runner[k])) return true;
+  }
+  if (typeof runner.live_win_odds === "string" && isScratchedMarkerJS(runner.live_win_odds)) return true;
+  return false;
+}
+
+/** Filter out scratched runners prior to probability normalization, EV, and Harville calculations. */
+function filterScratchedRunners(runners) {
+  return (runners || []).filter((r) => !isRunnerScratchedJS(r));
+}
+
+// Synchronous pure-JS SHA-256 (matches Python hashlib.sha256 & Cloudflare Worker sha256Hex)
+function sha256HexJS(input) {
+  const rightRotate = (v, amt) => (v >>> amt) | (v << (32 - amt));
+  const maxWord = 4294967296;
+  const utf8 = new TextEncoder().encode(String(input ?? ""));
+  const bitLen = utf8.length * 8;
+  const words = [];
+  const hash = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  const k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  for (let i = 0; i < utf8.length; i++) {
+    words[i >> 2] |= utf8[i] << ((3 - (i % 4)) * 8);
+  }
+  words[utf8.length >> 2] |= 0x80 << ((3 - (utf8.length % 4)) * 8);
+  const paddedLen = (((utf8.length + 8) >> 6) + 1) * 16;
+  while (words.length < paddedLen) words.push(0);
+  words[paddedLen - 2] = Math.floor(bitLen / maxWord);
+  words[paddedLen - 1] = bitLen >>> 0;
+
+  for (let j = 0; j < words.length; j += 16) {
+    const w = words.slice(j, j + 16);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rightRotate(w[i - 15], 7) ^ rightRotate(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rightRotate(w[i - 2], 17) ^ rightRotate(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = hash;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + k[i] + w[i]) >>> 0;
+      const S0 = rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    hash[0] = (hash[0] + a) >>> 0;
+    hash[1] = (hash[1] + b) >>> 0;
+    hash[2] = (hash[2] + c) >>> 0;
+    hash[3] = (hash[3] + d) >>> 0;
+    hash[4] = (hash[4] + e) >>> 0;
+    hash[5] = (hash[5] + f) >>> 0;
+    hash[6] = (hash[6] + g) >>> 0;
+    hash[7] = (hash[7] + h) >>> 0;
+  }
+  return hash.map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+function computeScratchedHashJS(dataOrRaces) {
+  const byRace = {};
+  const addRace = (r) => {
+    if (!r || !r.race_no) return;
+    const rno = Number(r.race_no);
+    const s = new Set((r.scratched_nos || []).map(Number).filter((x) => Number.isInteger(x) && x > 0));
+    for (const runner of r.runners || []) {
+      if (isRunnerScratchedJS(runner) && runner.horse_no) s.add(Number(runner.horse_no));
+    }
+    if (s.size > 0) byRace[rno] = Array.from(s).sort((a, b) => a - b);
+  };
+  if (Array.isArray(dataOrRaces)) {
+    dataOrRaces.forEach(addRace);
+  } else if (dataOrRaces?.races) {
+    dataOrRaces.races.forEach(addRace);
+  } else if (dataOrRaces?.race_no) {
+    addRace(dataOrRaces);
+  }
+  const parts = Object.entries(byRace)
+    .map(([rno, nos]) => [Number(rno), nos])
+    .sort((a, b) => a[0] - b[0])
+    .map(([rno, nos]) => `R${rno}:${nos.join(",")}`);
+  const canonical = parts.length ? parts.join(";") : "NONE";
+  return sha256HexJS(canonical).slice(0, 12);
+}
+
+function discountedHarvillePlaceProbsJS(winProbs, placeSpots = 3) {
+  const n = winProbs.length;
+  if (n <= placeSpots) return winProbs.map(() => 1.0);
+  const w2 = winProbs.map((p) => Math.pow(Math.max(1e-9, p), GAMMA_2));
+  const w3 = winProbs.map((p) => Math.pow(Math.max(1e-9, p), GAMMA_3));
+  const sumW2 = w2.reduce((a, b) => a + b, 0);
+  const sumW3 = w3.reduce((a, b) => a + b, 0);
+  const out = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const pi = winProbs[i];
+    let p2 = 0;
+    let p3 = 0;
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const pj = winProbs[j];
+      const rem2J = Math.max(1e-9, sumW2 - w2[j]);
+      p2 += pj * (w2[i] / rem2J);
+      if (placeSpots >= 3) {
+        for (let k = 0; k < n; k++) {
+          if (k === i || k === j) continue;
+          const rem3JK = Math.max(1e-9, sumW3 - w3[j] - w3[k]);
+          p3 += pj * (w2[k] / rem2J) * (w3[i] / rem3JK);
+        }
+      }
+    }
+    out[i] = Math.max(0.01, Math.min(0.99, pi + p2 + (placeSpots >= 3 ? p3 : 0)));
+  }
+  return out;
+}
+
+function _oddsStoragePrefix() {
   const dt = RACING_DATA?.meeting?.date || "latest";
-  return `hkjc_live_odds_${dt}`;
+  const vc = (RACING_DATA?.meeting?.venue_code || "HK").toUpperCase();
+  return `hkjc_live_odds_${dt}_${vc}_`;
+}
+
+function _oddsStorageKey() {
+  const scrHash = RACING_DATA?.scratched_hash || computeScratchedHashJS(RACING_DATA);
+  return `${_oddsStoragePrefix()}${scrHash}`;
+}
+
+function _purgeStaleOddsStorageKeys(activeKey) {
+  try {
+    const dt = RACING_DATA?.meeting?.date || "latest";
+    const legacyKey = `hkjc_live_odds_${dt}`;
+    const prefix = _oddsStoragePrefix();
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || k === activeKey) continue;
+      if (k === legacyKey || k.startsWith(prefix)) toRemove.push(k);
+    }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 function loadSavedOdds() {
   try {
-    const raw = localStorage.getItem(_oddsStorageKey());
+    const activeKey = _oddsStorageKey();
+    let raw = localStorage.getItem(activeKey);
+    if (!raw) {
+      // Migrate active horses only from any prior scratched_hash key of the same meeting
+      const dt = RACING_DATA?.meeting?.date || "latest";
+      const prefix = _oddsStoragePrefix();
+      let prevKey = null;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith(prefix) || k === `hkjc_live_odds_${dt}`)) {
+          prevKey = k;
+          break;
+        }
+      }
+      if (prevKey) {
+        raw = localStorage.getItem(prevKey);
+        _purgeStaleOddsStorageKeys(activeKey);
+      }
+    }
     LIVE_ODDS_BY_RACE = raw ? JSON.parse(raw) : {};
+    // Strip any scratched runners from loaded odds immediately
+    for (const race of RACING_DATA?.races || []) {
+      const rno = race.race_no;
+      if (!LIVE_ODDS_BY_RACE[rno]) continue;
+      for (const runner of race.runners || []) {
+        if (isRunnerScratchedJS(runner)) {
+          delete LIVE_ODDS_BY_RACE[rno][runner.horse_no];
+        }
+      }
+    }
   } catch {
     LIVE_ODDS_BY_RACE = {};
   }
@@ -58,7 +261,9 @@ function loadSavedOdds() {
 
 function persistOdds() {
   try {
-    localStorage.setItem(_oddsStorageKey(), JSON.stringify(LIVE_ODDS_BY_RACE));
+    const activeKey = _oddsStorageKey();
+    localStorage.setItem(activeKey, JSON.stringify(LIVE_ODDS_BY_RACE));
+    _purgeStaleOddsStorageKeys(activeKey);
   } catch {
     // Ignore storage quota / private-mode errors
   }
@@ -76,11 +281,18 @@ function switchRaceTab(tab) {
 function hydrateAutoLiveOdds() {
   for (const race of RACING_DATA?.races || []) {
     const rno = race.race_no;
+    const scrSet = new Set(
+      (race.runners || []).filter((x) => isRunnerScratchedJS(x)).map((x) => Number(x.horse_no))
+    );
+    if (LIVE_ODDS_BY_RACE[rno]) {
+      for (const hno of scrSet) delete LIVE_ODDS_BY_RACE[rno][hno];
+    }
     const autoWin = race.live_odds_meta?.win_odds;
     if (!autoWin) continue;
     if (!LIVE_ODDS_BY_RACE[rno]) LIVE_ODDS_BY_RACE[rno] = {};
     for (const [hnoStr, oddVal] of Object.entries(autoWin)) {
       const hno = Number(hnoStr);
+      if (scrSet.has(hno)) continue;
       const odd = Number(oddVal);
       // Only fill if user hasn't already manually overridden or OCR'd this horse
       if (!LIVE_ODDS_BY_RACE[rno][hno] && Number.isFinite(odd) && odd > 1.0) {
@@ -598,22 +810,31 @@ function clearRaceLiveOdds(raceNo) {
 
 function computeBlendedMarketForRace(race) {
   const oddsMap = LIVE_ODDS_BY_RACE[race.race_no] || {};
-  const runners = race.runners || [];
-  // Compute overround if user entered >= 75% of field; otherwise use standard HKJC ~17.5% Win takeout (overround ~1.21)
-  const entered = runners.filter((r) => oddsMap[r.horse_no] > 1.0);
+  const runners = filterScratchedRunners(race.runners || []);
+  if (!runners.length) return {};
+
+  // Re-normalize active runners' model win probs before market blending
+  const rawWpSum = runners.reduce((acc, r) => acc + Math.max(0, Number(r.win_prob) || 0), 0);
+  const normWp = {};
+  for (const r of runners) {
+    normWp[r.horse_no] = rawWpSum > 0 ? Math.max(0, Number(r.win_prob) || 0) / rawWpSum : 1 / runners.length;
+  }
+
+  // Compute overround across ACTIVE runners only
+  const entered = runners.filter((r) => Number(oddsMap[r.horse_no]) > 1.0);
   let overround = 1.21;
   if (entered.length >= Math.max(6, Math.floor(runners.length * 0.75))) {
-    const invSum = entered.reduce((acc, r) => acc + 1.0 / oddsMap[r.horse_no], 0);
+    const invSum = entered.reduce((acc, r) => acc + 1.0 / Number(oddsMap[r.horse_no]), 0);
     if (invSum > 1.0) overround = invSum;
   }
 
   const out = {};
   for (const r of runners) {
-    const odd = oddsMap[r.horse_no];
-    if (!odd || odd <= 1.0) continue;
+    const odd = Number(oddsMap[r.horse_no]);
+    if (!Number.isFinite(odd) || odd <= 1.0) continue;
     const mktProb = Math.min(0.85, (1.0 / odd) / overround);
-    // 35% Model Win% + 65% De-vigged Market Win%
-    const blendedP = MODEL_BLEND_WEIGHT * r.win_prob + (1.0 - MODEL_BLEND_WEIGHT) * mktProb;
+    // 35% Re-normalized Active Model Win% + 65% De-vigged Market Win%
+    const blendedP = MODEL_BLEND_WEIGHT * normWp[r.horse_no] + (1.0 - MODEL_BLEND_WEIGHT) * mktProb;
     const ev = blendedP * odd - 1.0;
     const kellyPct = ev > 0 ? Math.min(0.04, (ev / Math.max(0.05, odd - 1.0)) * 0.25) * 100.0 : 0;
     out[r.horse_no] = {
@@ -635,13 +856,13 @@ function selectExoticPool(poolCode) {
 
 /* ---------------- Discounted Harville Exotic Pools Engine (Q / PQ / TCE / F4 / QTT) ---------------- */
 function getEffectiveWinProbs(race, liveMap) {
-  const runners = race.runners || [];
+  const runners = filterScratchedRunners(race.runners || []);
   const raw = runners.map((r) => {
     const lv = liveMap[r.horse_no];
     return {
       horse_no: r.horse_no,
       horse_name: r.horse_name,
-      p: lv ? lv.blendedP : r.win_prob,
+      p: lv ? lv.blendedP : (Number(r.win_prob) || 0),
       isBlended: Boolean(lv),
     };
   });
@@ -1013,6 +1234,29 @@ function renderRaceDetail(raceNo) {
 
   const runnerRows = (race.runners || [])
     .map((r) => {
+      const isScr = isRunnerScratchedJS(r);
+      if (isScr) {
+        return `
+        <tr style="opacity:0.46; background:rgba(244,63,94,0.06);">
+          <td><span class="tag tag-rose">SCR</span></td>
+          <td><s><b>${r.horse_no}</b></s></td>
+          <td>
+            <s><b>${esc(r.horse_name)}</b></s>
+            <div style="margin-top:3px;"><span class="tag tag-rose">已退出 (SCR)</span>${r.scratched_reason ? ` <span class="text-muted" style="font-size:10px;">${esc(r.scratched_reason)}</span>` : ""}</div>
+          </td>
+          <td class="text-muted">-</td>
+          <td class="text-muted">${esc(r.jockey_raw || r.jockey || "-")}</td>
+          <td class="text-muted">${esc(r.trainer || "-")}</td>
+          <td class="text-muted">-</td>
+          <td class="text-muted" style="font-size:12px;">${esc(r.last6_raw || "-")}</td>
+          <td class="text-muted">-</td>
+          <td class="text-muted">-</td>
+          <td class="text-muted">0.0%</td>
+          <td class="text-muted">0.0%</td>
+          <td><input class="odds-mini" type="text" value="SCR" disabled style="opacity:0.6; text-align:center;" /></td>
+          <td class="text-muted">-</td>
+        </tr>`;
+      }
       const rankCls = r.model_rank <= 3 ? `rank-${r.model_rank}` : "rank-other";
       const lv = liveMap[r.horse_no];
       const oddVal = oddsInputMap[r.horse_no] || "";
@@ -1037,21 +1281,21 @@ function renderRaceDetail(raceNo) {
         : "";
       return `
         <tr ${lv && lv.ev > 0.03 ? 'style="background:rgba(16,185,129,0.09);"' : ""}>
-          <td><span class="rank-badge ${rankCls}">${r.model_rank}</span></td>
+          <td><span class="rank-badge ${rankCls}">${r.model_rank ?? "-"}</span></td>
           <td><b>${r.horse_no}</b></td>
           <td>
             <b>${esc(r.horse_name)}</b>
             <div style="margin-top:3px;">${tagsHtml}</div>
           </td>
-          <td class="${drawTone}"><b>${r.draw}</b></td>
+          <td class="${drawTone}"><b>${r.draw ?? "-"}</b></td>
           <td>${esc(r.jockey_raw || r.jockey)}</td>
           <td>${esc(r.trainer)}</td>
           <td>${weightCell}</td>
           <td class="text-muted" style="font-size:12px;">${esc(r.last6_raw || "-")}</td>
-          <td><span class="tag tag-slate">${esc(r.style)}</span></td>
-          <td class="text-gold"><b>${r.score.toFixed(1)}</b></td>
-          <td class="text-pos"><b>${pct(r.win_prob)}</b><div class="text-muted" style="font-size:10px;">公平 ${r.fair_win_odds}</div></td>
-          <td style="color:#38bdf8;"><b>${pct(r.place_prob)}</b><div class="text-muted" style="font-size:10px;">公平 ${r.fair_place_odds}</div></td>
+          <td><span class="tag tag-slate">${esc(r.style || "-")}</span></td>
+          <td class="text-gold"><b>${r.score != null ? Number(r.score).toFixed(1) : "-"}</b></td>
+          <td class="text-pos"><b>${pct(r.win_prob)}</b><div class="text-muted" style="font-size:10px;">公平 ${r.fair_win_odds ?? "-"}</div></td>
+          <td style="color:#38bdf8;"><b>${pct(r.place_prob)}</b><div class="text-muted" style="font-size:10px;">公平 ${r.fair_place_odds ?? "-"}</div></td>
           <td>
             <input class="odds-mini" type="number" step="0.1" min="1.1" placeholder="獨贏"
               value="${oddVal}"
@@ -1062,6 +1306,22 @@ function renderRaceDetail(raceNo) {
         </tr>`;
     })
     .join("");
+
+  const scrNos = race.scratched_nos || [];
+  const scrBadgeHtml = scrNos.length
+    ? `<span class="tag tag-rose" style="margin-left:4px;">🚫 退出 #${scrNos.join(",#")}</span>`
+    : "";
+  const reviewBannerHtml =
+    rec.needs_review || race.needs_review
+      ? `<div class="track-note-bar alert" style="margin-top:0; margin-bottom:12px;">
+           <b>⚠️ 膽馬退出・需重新審視：</b>${esc(rec.review_alert || "原推薦重心膽已退出，已停用舊飛並以活躍馬匹重新歸一化機率與彩池，請重新確認投注策略。")}
+         </div>`
+      : "";
+  const legsRepBannerHtml = rec.legs_replacement_note
+    ? `<div class="track-note-bar wet" style="margin-top:0; margin-bottom:12px;">
+         <b>🔄 拖腳已自動更新：</b>${esc(rec.legs_replacement_note)}
+       </div>`
+    : "";
 
   const tp = race.track_profile || {};
   const raceWetRisk = Boolean(tp.wet_track_risk ?? tp.has_rain_or_storm_warning);
@@ -1098,15 +1358,18 @@ function renderRaceDetail(raceNo) {
           ${dimsBadgeHtml}
           ${goingBadgeHtml}
           ${windBadgeHtml}
+          ${scrBadgeHtml}
         </div>
       </div>
 
+      ${reviewBannerHtml}
+      ${legsRepBannerHtml}
       ${raceTrackNoteHtml}
       ${liveBanner}
 
       <div class="rec-grid">
         <div class="rec-card banker">
-          <div class="kpi-label">🛡️ 本場重心穩膽 (Model #1)</div>
+          <div class="kpi-label">${rec.needs_review ? "⚠️ 候補重心（原膽退出・需重審）" : "🛡️ 本場重心穩膽 (Model #1)"}</div>
           <div style="font-size:18px; font-weight:800; color:var(--gold); margin:4px 0;">
             ${bk ? `#${bk.horse_no} ${esc(bk.horse_name)}` : "-"}
           </div>
@@ -1171,6 +1434,7 @@ function renderRaceDetail(raceNo) {
 
 function renderBestBets() {
   const box = document.getElementById("best-bets-container");
+  if (!box) return;
   const list = RACING_DATA.best_bets || [];
   if (!list.length) {
     box.innerHTML = `<div class="card empty-state">暫無重心場次。</div>`;
@@ -1178,7 +1442,7 @@ function renderBestBets() {
   }
   box.innerHTML = list
     .map((b, idx) => {
-      const isSafe = Boolean(b.is_safe_anchor);
+      const isSafe = Boolean(b.is_safe_anchor) && !b.needs_review;
       const flags = b.anchor_risk_flags || [];
       const wpShow = b.blended_win_prob ?? b.win_prob;
       const ppShow = b.blended_place_prob ?? b.place_prob;
@@ -1186,9 +1450,14 @@ function renderBestBets() {
       const liveOddsLine = b.live_win_odds
         ? ` · 實盤獨贏 <b>${Number(b.live_win_odds).toFixed(1)}</b>${b.live_place_odds ? ` / 位 ${Number(b.live_place_odds).toFixed(1)}` : ""}`
         : "";
-      const safetyBadge = isSafe
-        ? `<span class="tag tag-emerald">🛡️ 穩健重心（已過風控）</span>`
-        : `<span class="tag tag-rose">⚠️ 具變數（宜輕注／勿重手）</span>`;
+      const safetyBadge = b.needs_review
+        ? `<span class="tag tag-rose">⚠️ 原膽退出・需重新審視（勿用舊飛）</span>`
+        : isSafe
+          ? `<span class="tag tag-emerald">🛡️ 穩健重心（已過風控）</span>`
+          : `<span class="tag tag-rose">⚠️ 具變數（宜輕注／勿重手）</span>`;
+      const legRepHtml = b.legs_replacement_note
+        ? `<div class="tags-row" style="margin-top:2px;"><span class="tag tag-sky">🔄 ${esc(b.legs_replacement_note)}</span></div>`
+        : "";
       const flagsHtml = flags.length
         ? `<div class="tags-row" style="margin-top:2px;">${flags.map((f) => `<span class="tag tag-amber">⚠️ ${esc(f)}</span>`).join("")}</div>`
         : "";
@@ -1213,6 +1482,7 @@ function renderBestBets() {
             <div class="text-muted" style="font-size:11.5px;">位置 ${pct(ppShow)} · 公平 ${b.fair_win_odds}</div>
           </div>
         </div>
+        ${legRepHtml}
         ${flagsHtml}
         <div class="value-banner neutral">
           <span>🎯 ${esc(b.legs_str)}</span>
@@ -1737,16 +2007,43 @@ function parseHkjcRacingPmPoolsJS(rawResp) {
   const placeOdds = {};
   const hotFavs = new Set();
   const oddsDrops = {};
+  const explicitScratched = new Set();
+  const emptyWinCandidates = new Set();
+  const scratchedReasons = {};
   let sellStatus = "";
+  let poolStatus = "";
 
-  for (const pool of meetings[0]?.pmPools || []) {
+  const m0 = meetings[0];
+  for (const pool of m0?.pmPools || []) {
     const ot = String(pool?.oddsType || "").toUpperCase();
     if (ot !== "WIN" && ot !== "PLA") continue;
     if (pool.sellStatus) sellStatus = String(pool.sellStatus);
+    if (pool.status) poolStatus = String(pool.status);
     for (const node of pool.oddsNodes || []) {
       const hno = Number(String(node?.combString || "").replace(/^0+/, ""));
-      const odd = Number(node?.oddsValue);
-      if (!Number.isInteger(hno) || hno < 1 || !Number.isFinite(odd) || odd <= 1.0) continue;
+      if (!Number.isInteger(hno) || hno < 1) continue;
+      const rawVal = node?.oddsValue;
+      const odd = Number(rawVal);
+      const isValidOdd =
+        !isEmptyOrDashOddsJS(rawVal) &&
+        !isScratchedMarkerJS(rawVal) &&
+        Number.isFinite(odd) &&
+        odd > 1.0 &&
+        odd <= 999;
+      if (!isValidOdd) {
+        if (
+          node?.scratched === true ||
+          isScratchedMarkerJS(rawVal) ||
+          isScratchedMarkerJS(node?.status) ||
+          isScratchedMarkerJS(node?.sellStatus)
+        ) {
+          explicitScratched.add(hno);
+          scratchedReasons[hno] = `馬會實盤標示 ${String(rawVal || node?.status || "SCR").trim()}`;
+        } else if (ot === "WIN" && isEmptyOrDashOddsJS(rawVal)) {
+          emptyWinCandidates.add(hno);
+        }
+        continue;
+      }
       if (ot === "WIN") {
         winOdds[hno] = odd;
         if (node.hotFavourite) hotFavs.add(hno);
@@ -1757,14 +2054,173 @@ function parseHkjcRacingPmPoolsJS(rawResp) {
       }
     }
   }
+
+  for (const r of m0?.races || []) {
+    for (const runner of r?.runners || []) {
+      const hno = Number(String(runner?.no || runner?.horseNo || runner?.horse_no || "").replace(/^0+/, ""));
+      if (!Number.isInteger(hno) || hno < 1) continue;
+      if (
+        runner?.scratched === true ||
+        isScratchedMarkerJS(runner?.status) ||
+        isScratchedMarkerJS(runner?.name_ch) ||
+        isScratchedMarkerJS(runner?.name_en)
+      ) {
+        explicitScratched.add(hno);
+        scratchedReasons[hno] = `馬會狀態：${runner?.status || "SCR"}`;
+      }
+    }
+  }
+
+  if (Array.isArray(rawResp?._proxy_scratchings?.scratched_nos)) {
+    for (const h of rawResp._proxy_scratchings.scratched_nos) {
+      const hno = Number(h);
+      if (Number.isInteger(hno) && hno > 0) {
+        explicitScratched.add(hno);
+        scratchedReasons[hno] = scratchedReasons[hno] || "hkjc-odds-proxy 標示退出";
+      }
+    }
+  }
+
+  const sellUp = sellStatus.toUpperCase();
+  const poolUp = poolStatus.toUpperCase();
+  const poolOpen =
+    Object.keys(winOdds).length >= 2 ||
+    sellUp === "SELLING" ||
+    sellUp === "SELLINGSTARTED" ||
+    sellUp === "OPEN" ||
+    poolUp === "SELLINGSTARTED";
+
+  const scratchedSet = new Set(explicitScratched);
+  if (poolOpen) {
+    for (const hno of emptyWinCandidates) {
+      if (!winOdds[hno]) {
+        scratchedSet.add(hno);
+        scratchedReasons[hno] = scratchedReasons[hno] || "馬會獨贏池賠率為空／停售";
+      }
+    }
+  }
+  for (const hnoStr of Object.keys(winOdds)) {
+    scratchedSet.delete(Number(hnoStr));
+  }
+
   return {
     available: Object.keys(winOdds).length >= 2,
     sellStatus,
+    poolStatus,
     winOdds,
     placeOdds,
     hotFavs,
     oddsDrops,
+    scratchedNos: Array.from(scratchedSet).sort((a, b) => a - b),
+    scratchedReasons,
   };
+}
+
+function applyRaceScratchingsJS(race, extraScratchedNos, reasonsMap = {}) {
+  const rec = race.recommendations || (race.recommendations = {});
+  const prevBk = rec.banker || null;
+  const prevBkNo = prevBk?.horse_no != null ? Number(prevBk.horse_no) : null;
+  const prevBkName = prevBk?.horse_name || "";
+  const prevLegs = Array.isArray(rec.legs) && rec.legs.length
+    ? rec.legs.map((x) => ({ horse_no: Number(x.horse_no), horse_name: x.horse_name || "" }))
+    : filterScratchedRunners(race.runners || [])
+        .filter((r) => Number(r.horse_no) !== prevBkNo)
+        .slice(0, 3)
+        .map((r) => ({ horse_no: Number(r.horse_no), horse_name: r.horse_name || "" }));
+
+  const scrSet = new Set(
+    (extraScratchedNos || []).map(Number).filter((x) => Number.isInteger(x) && x > 0)
+  );
+  for (const r of race.runners || []) {
+    if (isRunnerScratchedJS(r)) scrSet.add(Number(r.horse_no));
+  }
+
+  const rno = Number(race.race_no);
+  for (const r of race.runners || []) {
+    const hno = Number(r.horse_no);
+    if (scrSet.has(hno)) {
+      r.scratched = true;
+      r.status = "SCRATCHED";
+      r.scratched_reason = reasonsMap[hno] || r.scratched_reason || "已退出";
+      r.model_rank = null;
+      r.score = null;
+      r.win_prob = 0;
+      r.place_prob = 0;
+      r.blended_win_prob = 0;
+      r.blended_win_prob_norm = 0;
+      r.blended_place_prob = 0;
+      r.fair_win_odds = null;
+      r.fair_place_odds = null;
+      r.live_win_odds = null;
+      r.live_place_odds = null;
+      r.live_ev = null;
+      r.live_kelly_pct = 0;
+      r.hot_favourite = false;
+      r.odds_drop_value = null;
+      r.tags = [{ text: "已退出 (SCR)", tone: "rose" }];
+      if (LIVE_ODDS_BY_RACE[rno]) delete LIVE_ODDS_BY_RACE[rno][hno];
+    } else {
+      r.scratched = false;
+      r.status = "ACTIVE";
+    }
+  }
+
+  const active = filterScratchedRunners(race.runners || []);
+  const scratched = (race.runners || []).filter((r) => isRunnerScratchedJS(r)).sort((a, b) => a.horse_no - b.horse_no);
+
+  // Prune scratched horses from pace buckets
+  if (race.pace?.buckets) {
+    for (const key of Object.keys(race.pace.buckets)) {
+      race.pace.buckets[key] = (race.pace.buckets[key] || []).filter((x) => !scrSet.has(Number(x.horse_no)));
+    }
+  }
+
+  // Re-normalize active model win & Harville place probabilities
+  const placeSpots = active.length >= 8 ? 3 : 2;
+  if (active.length > 0) {
+    const rawWp = active.map((r) => Math.max(1e-6, Number(r.win_prob) || 0));
+    const wpSum = rawWp.reduce((a, b) => a + b, 0) || 1;
+    const normWp = rawWp.map((p) => p / wpSum);
+    const placeProbs = discountedHarvillePlaceProbsJS(normWp, placeSpots);
+    active.forEach((r, idx) => {
+      r.win_prob = +normWp[idx].toFixed(4);
+      r.place_prob = +placeProbs[idx].toFixed(4);
+      r.fair_win_odds = +(1 / Math.max(normWp[idx], 0.005)).toFixed(1);
+      r.fair_place_odds = +(1 / Math.max(placeProbs[idx], 0.01)).toFixed(2);
+    });
+    active.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0) || b.win_prob - a.win_prob);
+    active.forEach((r, idx) => {
+      r.model_rank = idx + 1;
+    });
+  }
+
+  race.runners = [...active, ...scratched];
+  race.field_size = active.length;
+  race.active_field_size = active.length;
+  race.declared_field_size = active.length + scratched.length;
+  race.place_spots = placeSpots;
+  race.scratched_nos = Array.from(scrSet).sort((a, b) => a - b);
+  race.scratched_count = race.scratched_nos.length;
+  race.scratched_hash = computeScratchedHashJS(race);
+
+  // Track banker & leg invalidation
+  const bankerInvalidated = Boolean(rec.banker_invalidated || (prevBkNo !== null && scrSet.has(prevBkNo)));
+  if (prevBkNo !== null && scrSet.has(prevBkNo)) {
+    rec.scratched_banker = { horse_no: prevBkNo, horse_name: prevBkName };
+  }
+  rec.banker_invalidated = bankerInvalidated;
+  rec.needs_review = bankerInvalidated;
+  race.needs_review = bankerInvalidated;
+  if (bankerInvalidated && rec.scratched_banker) {
+    rec.review_alert = `原推薦重心膽 #${rec.scratched_banker.horse_no} ${rec.scratched_banker.horse_name} 已退出，本場需重新審視（已停用舊飛並改以活躍馬重算）`;
+  }
+
+  const scratchedLegs = prevLegs.filter((x) => scrSet.has(x.horse_no));
+  if (scratchedLegs.length > 0) {
+    rec._prev_legs_before_scratch = prevLegs;
+    rec.scratched_legs = scratchedLegs;
+    rec.legs_replaced = true;
+  }
 }
 
 async function fetchLiveRacingOddsFromWorker() {
@@ -1797,11 +2253,12 @@ async function fetchLiveRacingOddsFromWorker() {
     bar.style.display = "block";
     bar.style.background = "var(--sky-bg)";
     bar.style.color = "var(--accent)";
-    bar.textContent = `⚡ 正透過 Cloudflare Worker 抓取 ${dateStr} ${m.venue || venueCode} 全部 ${RACING_DATA.races.length} 場馬會實盤獨贏／位置賠率...`;
+    bar.textContent = `⚡ 正透過 Cloudflare Worker 抓取 ${dateStr} ${m.venue || venueCode} 全部 ${RACING_DATA.races.length} 場馬會實盤獨贏／位置賠率與退出馬狀態...`;
   }
 
   try {
     const races = RACING_DATA.races;
+    const prevMeetingHash = RACING_DATA.scratched_hash || computeScratchedHashJS(RACING_DATA);
     let openRaces = 0;
 
     // Fetch in polite batches of 3 races concurrently (~1.5-2s total)
@@ -1811,7 +2268,11 @@ async function fetchLiveRacingOddsFromWorker() {
         slice.map(async (race) => {
           const resp = await fetch(workerUrl, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Normalize-Scratchings": "1",
+            },
             body: JSON.stringify({
               operationName: "sp4e_racing_pmPool",
               variables: {
@@ -1824,19 +2285,57 @@ async function fetchLiveRacingOddsFromWorker() {
             }),
           });
           if (!resp.ok) throw new Error(`Worker HTTP ${resp.status}`);
+          const headerScr = (resp.headers.get("X-Scratched-Nos") || "")
+            .split(",")
+            .map((x) => Number(x.trim()))
+            .filter((x) => Number.isInteger(x) && x > 0);
           const json = await resp.json();
           if (json?.errors?.length) {
             throw new Error(json.errors[0]?.message || "HKJC GraphQL error");
           }
-          return { race, parsed: parseHkjcRacingPmPoolsJS(json) };
+          const parsed = parseHkjcRacingPmPoolsJS(json);
+          if (headerScr.length) {
+            const merged = new Set([...parsed.scratchedNos, ...headerScr]);
+            for (const hnoStr of Object.keys(parsed.winOdds)) merged.delete(Number(hnoStr));
+            parsed.scratchedNos = Array.from(merged).sort((a, b) => a - b);
+          }
+          return { race, parsed };
         })
       );
 
       for (const { race, parsed } of batchRes) {
+        const rno = race.race_no;
+        const sellUp = String(parsed.sellStatus || "").toUpperCase();
+        const combinedScr = new Set(parsed.scratchedNos || []);
+        const reasons = { ...(parsed.scratchedReasons || {}) };
+
+        // Detect runners dropped completely from an open selling WIN & PLA pool
+        if (
+          parsed.available &&
+          (sellUp === "SELLING" || sellUp === "SELLINGSTARTED" || sellUp === "OPEN") &&
+          Object.keys(parsed.winOdds).length >= Math.max(4, Math.floor((race.runners || []).length * 0.6))
+        ) {
+          for (const runner of race.runners || []) {
+            const hno = Number(runner.horse_no);
+            if (!parsed.winOdds[hno] && !parsed.placeOdds[hno]) {
+              combinedScr.add(hno);
+              reasons[hno] = reasons[hno] || "馬會實盤獨贏／位置池停售或退出";
+            }
+          }
+        }
+
+        if (combinedScr.size > 0) {
+          applyRaceScratchingsJS(race, Array.from(combinedScr), reasons);
+        }
+
         if (!parsed.available) continue;
         openRaces++;
-        const rno = race.race_no;
         if (!LIVE_ODDS_BY_RACE[rno]) LIVE_ODDS_BY_RACE[rno] = {};
+        for (const hno of combinedScr) {
+          delete LIVE_ODDS_BY_RACE[rno][hno];
+          delete parsed.winOdds[hno];
+          delete parsed.placeOdds[hno];
+        }
         for (const [hnoStr, wOdd] of Object.entries(parsed.winOdds)) {
           LIVE_ODDS_BY_RACE[rno][Number(hnoStr)] = wOdd;
         }
@@ -1845,8 +2344,10 @@ async function fetchLiveRacingOddsFromWorker() {
           sell_status: parsed.sellStatus,
           win_odds: parsed.winOdds,
           place_odds: parsed.placeOdds,
+          scratched_nos: race.scratched_nos || [],
+          scratched_hash: race.scratched_hash || computeScratchedHashJS(race),
         };
-        for (const runner of race.runners || []) {
+        for (const runner of filterScratchedRunners(race.runners || [])) {
           const hno = Number(runner.horse_no);
           runner.live_win_odds = parsed.winOdds[hno] ?? null;
           runner.live_place_odds = parsed.placeOdds[hno] ?? null;
@@ -1865,19 +2366,34 @@ async function fetchLiveRacingOddsFromWorker() {
       }
     }
 
+    const nextMeetingHash = computeScratchedHashJS(RACING_DATA);
+    const scratchedChanged = prevMeetingHash !== nextMeetingHash;
+    RACING_DATA.scratched_hash = nextMeetingHash;
+    if (RACING_DATA.meeting) {
+      RACING_DATA.meeting.scratched_hash = nextMeetingHash;
+      RACING_DATA.meeting.cache_key = `${dateStr}_${venueCode}_${nextMeetingHash}`;
+    }
+    RACING_DATA.cache_key = `${dateStr}_${venueCode}_${nextMeetingHash}`;
+
     persistOdds();
-    if (openRaces > 0) {
+    if (openRaces > 0 || scratchedChanged) {
       recomputeBestBetsWithLiveOddsJS();
     }
     renderRaceDetail(CURRENT_RACE_NO);
 
     if (openRaces > 0) {
+      const totalScr = races.reduce((acc, r) => acc + (r.scratched_nos?.length || 0), 0);
+      const scrNote = scratchedChanged
+        ? `（🚫 偵測到退出馬更新，共 ${totalScr} 匹退出，已刷新快取鍵並重算機率與膽拖！）`
+        : totalScr > 0
+          ? `（已同步剔除 ${totalScr} 匹退出馬）`
+          : "";
       if (bar) {
-        bar.style.background = "var(--emerald-bg)";
-        bar.style.color = "var(--emerald)";
-        bar.textContent = `✅ 馬會實盤更新成功：已即時抓齊 ${openRaces}/${races.length} 場獨贏與位置賠率，並完成 35/65 融合 EV% 與全彩池重算！`;
+        bar.style.background = scratchedChanged ? "var(--amber-bg)" : "var(--emerald-bg)";
+        bar.style.color = scratchedChanged ? "var(--gold)" : "var(--emerald)";
+        bar.textContent = `✅ 馬會實盤更新成功：已即時抓齊 ${openRaces}/${races.length} 場獨贏與位置賠率，並完成 35/65 融合 EV% 與全彩池重算！${scrNote}`;
       }
-      showToast(`✅ 已即時抓齊 ${openRaces} 場馬會實盤賠率！`);
+      showToast(scratchedChanged ? `🚫 偵測到退出馬變動！已重算機率與膽拖（共 ${totalScr} 匹退出）` : `✅ 已即時抓齊 ${openRaces} 場馬會實盤賠率！`, 4200);
     } else {
       if (bar) {
         bar.style.background = "var(--amber-bg)";
@@ -2141,7 +2657,7 @@ function recomputeBestBetsWithLiveOddsJS() {
   if (!RACING_DATA?.races?.length) return;
   const rebuilt = [];
   for (const race of RACING_DATA.races) {
-    const runners = race.runners || [];
+    const runners = filterScratchedRunners(race.runners || []);
     if (!runners.length) continue;
     const oddsMap = LIVE_ODDS_BY_RACE[race.race_no] || {};
     const liveMap = computeBlendedMarketForRace(race);
@@ -2150,18 +2666,26 @@ function recomputeBestBetsWithLiveOddsJS() {
     const rawBp = runners.map((r) => (liveMap[r.horse_no]?.blendedP ?? r.win_prob ?? 0.05));
     const bpSum = rawBp.reduce((a, b) => a + b, 0) || 1;
     const normBp = rawBp.map((p) => p / bpSum);
+    const placeSpots = runners.length >= 8 ? 3 : 2;
+    const blendedPla = discountedHarvillePlaceProbsJS(normBp, placeSpots);
+    runners.forEach((r, idx) => {
+      r.blended_win_prob_norm = +normBp[idx].toFixed(4);
+      r.blended_place_prob = +blendedPla[idx].toFixed(4);
+    });
     const liveEnt =
       normBp.length > 1
         ? -normBp.reduce((acc, p) => acc + p * Math.log(Math.max(p, 1e-12)), 0) / Math.log(normBp.length)
         : 0;
+    race.live_entropy = +liveEnt.toFixed(4);
 
-    const enriched = runners.map((r, i) => ({ ...r, _nbp: normBp[i] }));
+    const enriched = runners.map((r, i) => ({ ...r, _nbp: normBp[i], _bpp: blendedPla[i] }));
     enriched.sort((a, b) => b._nbp - a._nbp);
     const top = enriched[0];
     const sec = enriched[1];
 
+    const activeNosSet = new Set(runners.map((r) => Number(r.horse_no)));
     const oddsSorted = Object.entries(oddsMap)
-      .filter(([, o]) => Number(o) > 1.0)
+      .filter(([k, o]) => activeNosSet.has(Number(k)) && Number(o) > 1.0)
       .sort((a, b) => Number(a[1]) - Number(b[1]))
       .map(([k]) => Number(k));
     const bkNo = Number(top.horse_no);
@@ -2170,7 +2694,12 @@ function recomputeBestBetsWithLiveOddsJS() {
     const mktRank = oddsSorted.includes(bkNo) ? oddsSorted.indexOf(bkNo) + 1 : 99;
     const bMargin = top._nbp - (sec ? sec._nbp : 0);
 
+    const rec = race.recommendations || (race.recommendations = {});
+    const bankerInvalidated = Boolean(rec.banker_invalidated || race.needs_review);
     const flags = [];
+    if (bankerInvalidated && rec.scratched_banker) {
+      flags.push(`原推薦重心膽 #${rec.scratched_banker.horse_no} ${rec.scratched_banker.horse_name} 已退出（需重新審視，勿沿用舊飛）`);
+    }
     const starts = Number(top.starts_count ?? (top.last6 || []).length);
     const debutants = Number(race.debutants_count ?? runners.filter((x) => !(x.last6 || []).length).length);
     if (starts < 3) flags.push(`少賽經驗（僅跑${starts}仗）`);
@@ -2187,9 +2716,40 @@ function recomputeBestBetsWithLiveOddsJS() {
     }
 
     const marketAgrees = !hasOdds || (mktRank <= 2 && bkOdd && bkOdd < 6.5);
-    const isSafe = flags.length === 0 && marketAgrees && top._nbp >= 0.20 && bMargin >= 0.04;
-    const conf = Math.max(5, +(top._nbp * 100 + bMargin * 110 + (1 - liveEnt) * 35 - flags.length * 10).toFixed(1));
-    const legs = enriched.slice(1, 4).map((x) => `${x.horse_no} ${x.horse_name}`).join("、");
+    const isSafe = !bankerInvalidated && flags.length === 0 && marketAgrees && top._nbp >= 0.20 && bMargin >= 0.04;
+    const conf = Math.max(
+      5,
+      +(top._nbp * 100 + bMargin * 110 + (1 - liveEnt) * 35 - flags.length * 10 - (bankerInvalidated ? 20 : 0)).toFixed(1)
+    );
+    const newLegsArr = enriched.slice(1, 4);
+    const newLegsObjs = newLegsArr.map((x) => ({ horse_no: Number(x.horse_no), horse_name: x.horse_name }));
+    const legs = newLegsArr.map((x) => `${x.horse_no} ${x.horse_name}`).join("、");
+
+    // Refresh leg replacement note if any previous legs were scratched
+    if (rec.scratched_legs?.length) {
+      const prevLegNos = new Set((rec._prev_legs_before_scratch || []).map((x) => Number(x.horse_no)));
+      const replacements = newLegsObjs.filter((x) => !prevLegNos.has(x.horse_no));
+      rec.replacement_legs = replacements;
+      const remStr = rec.scratched_legs.map((x) => `#${x.horse_no} ${x.horse_name}`).join("、");
+      rec.legs_replacement_note = replacements.length
+        ? `原拖腳 ${remStr} 已退出，已自動剔除並替換為 ${replacements.map((x) => `#${x.horse_no} ${x.horse_name}`).join("、")}`
+        : `原拖腳 ${remStr} 已退出，已自動剔除`;
+    }
+
+    // Recompute top Quinella / QP from active Harville engine
+    const ex = computeExoticPools(race, liveMap);
+    rec.quinella_top = (ex.pools.Q || []).slice(0, 4).map((x) => ({
+      pair: x.label.replaceAll("#", ""),
+      nos: x.nos,
+      prob: +x.prob.toFixed(4),
+      fair_odds: +(1 / Math.max(x.prob, 0.005)).toFixed(1),
+    }));
+    rec.qp_top = (ex.pools.PQ || []).slice(0, 4).map((x) => ({
+      pair: x.label.replaceAll("#", ""),
+      nos: x.nos,
+      prob: +x.prob.toFixed(4),
+      fair_odds: +(1 / Math.max(x.prob, 0.005)).toFixed(1),
+    }));
 
     const bkObj = {
       horse_no: bkNo,
@@ -2198,19 +2758,23 @@ function recomputeBestBetsWithLiveOddsJS() {
       win_prob: top.win_prob,
       place_prob: top.place_prob,
       blended_win_prob: +top._nbp.toFixed(4),
-      blended_place_prob: top.blended_place_prob ?? top.place_prob,
+      blended_place_prob: +top._bpp.toFixed(4),
       live_win_odds: bkOdd,
       live_place_odds: bkPlaOdd,
       fair_win_odds: +(1 / Math.max(top._nbp, 0.005)).toFixed(1),
-      margin_over_2nd: +(top.score - (sec ? sec.score : 0)).toFixed(1),
+      margin_over_2nd: +((Number(top.score) || 0) - (sec ? (Number(sec.score) || 0) : 0)).toFixed(1),
       starts_count: starts,
       is_safe_anchor: isSafe,
       anchor_risk_flags: flags,
+      needs_review: bankerInvalidated,
     };
-    if (race.recommendations) {
-      race.recommendations.banker = bkObj;
-      race.recommendations.banker_legs_str = `${bkNo} ${top.horse_name} 膽拖 ${legs}`;
-    }
+    const legsStr = legs
+      ? (bankerInvalidated ? `⚠️ 需重新審視｜候補 ${bkNo} ${top.horse_name} 膽拖 ${legs}` : `${bkNo} ${top.horse_name} 膽拖 ${legs}`)
+      : "";
+    rec.banker = bkObj;
+    rec.legs = newLegsObjs;
+    rec.banker_legs_str = legsStr;
+
     rebuilt.push({
       race_no: race.race_no,
       race_name: race.race_name,
@@ -2222,10 +2786,21 @@ function recomputeBestBetsWithLiveOddsJS() {
       competitiveness: race.competitiveness || "形勢均勻",
       confidence: conf,
       ...bkObj,
-      legs_str: `${bkNo} ${top.horse_name} 膽拖 ${legs}`,
+      needs_review: bankerInvalidated,
+      banker_invalidated: bankerInvalidated,
+      review_alert: rec.review_alert || "",
+      legs_replaced: Boolean(rec.legs_replaced),
+      legs_replacement_note: rec.legs_replacement_note || "",
+      scratched_nos: race.scratched_nos || [],
+      legs_str: legsStr,
     });
   }
-  rebuilt.sort((a, b) => (b.is_safe_anchor ? 1 : 0) - (a.is_safe_anchor ? 1 : 0) || b.confidence - a.confidence);
+  rebuilt.sort(
+    (a, b) =>
+      (a.needs_review ? 1 : 0) - (b.needs_review ? 1 : 0) ||
+      (b.is_safe_anchor ? 1 : 0) - (a.is_safe_anchor ? 1 : 0) ||
+      b.confidence - a.confidence
+  );
   RACING_DATA.best_bets = rebuilt;
 
   const topB = rebuilt[0];
