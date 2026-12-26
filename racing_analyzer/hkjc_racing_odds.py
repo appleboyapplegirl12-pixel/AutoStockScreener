@@ -425,7 +425,7 @@ def enrich_meeting_with_live_odds(
             tp = race.get("track_profile") or {}
             if int(tp.get("wetness_level") or 0) >= 2 and top_b.get("is_wet_unproven"):
                 risk_flags.append("變化地／大雨變數（重心膽未有濕地實績）")
-            if tp.get("has_rain_or_storm_warning"):
+            if tp.get("wet_track_risk", tp.get("has_rain_or_storm_warning")):
                 risk_flags.append("天文台暴雨／風暴警告生效（臨場場地變數高）")
             if top_b.get("post_win_heavy_weight"):
                 risk_flags.append("上仗贏馬後負重磅／大幅加分")

@@ -23,9 +23,23 @@ on:
         required: false
         default: "0.06"
         type: string
+      racing_mode:
+        description: "賽馬 Telegram 推送模式（briefing / review / both）"
+        required: false
+        default: "briefing"
+        type: choice
+        options:
+          - briefing
+          - review
+          - both
+      force_review:
+        description: "是否強制重發最近已結算賽日的賽後檢討"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -41,6 +55,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -64,6 +80,24 @@ jobs:
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
         run: python racing_analyzer/build_static_site.py --refresh --max-meetings 16 --output football_analyzer/dist/racing
+
+      - name: Persist Racing Pre-Race Snapshots & Review Data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -d racing_analyzer/data/prediction_snapshots ]; then
+            git add racing_analyzer/data/prediction_snapshots/
+          fi
+          if [ -f racing_analyzer/data/post_race_review.json ]; then
+            git add racing_analyzer/data/post_race_review.json
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(racing): persist pre-race prediction snapshots & review [skip ci]"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          else
+            echo "No changes in racing snapshots or post-race review; skipping commit."
+          fi
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -101,6 +135,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -129,11 +165,37 @@ jobs:
           MIN_EV: ${{ inputs.min_ev || '0.06' }}
         run: python football_analyzer/telegram_notifier.py --min-ev "${MIN_EV}"
 
-      - name: Send HKJC Horse Racing Telegram Briefing
+      - name: Send HKJC Horse Racing Telegram Briefing / Review
         if: inputs.target == 'both' || inputs.target == 'racing'
         continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/racing/?r=${{ github.run_id }}
-        run: python racing_analyzer/telegram_notifier.py
+          RACING_MODE: ${{ inputs.racing_mode || 'briefing' }}
+          FORCE_REVIEW: ${{ inputs.force_review || false }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${FORCE_REVIEW}" = "true" ]; then
+            EXTRA_ARGS="--force-review"
+          fi
+          python racing_analyzer/telegram_notifier.py --mode "${RACING_MODE}" ${EXTRA_ARGS}
+
+      - name: Persist Racing Review Notification State
+        if: inputs.target == 'both' || inputs.target == 'racing'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f racing_analyzer/data/last_review_notified.json ]; then
+            git add racing_analyzer/data/last_review_notified.json
+          fi
+          if [ -f racing_analyzer/data/post_race_review.json ]; then
+            git add racing_analyzer/data/post_race_review.json
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(racing): update post-race review notification state [skip ci]"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          else
+            echo "No changes in racing review notification state; skipping commit."
+          fi

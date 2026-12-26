@@ -745,6 +745,14 @@ def _build_race_track_profile(
         if cand and "待掛牌" not in cand:
             raw_going = cand
 
+    wet_track_risk = bool(
+        wt_weather.get("wet_track_risk")
+        if "wet_track_risk" in wt_weather
+        else wt_weather.get("has_rain_or_storm_warning")
+    )
+    strong_wind_advisory = bool(wt_weather.get("strong_wind_advisory"))
+    strong_wind_note = str(wt_weather.get("strong_wind_note") or ("吹強風／留意直路風向" if strong_wind_advisory else ""))
+
     going_info = classify_going_condition(
         raw_going,
         surface=surface,
@@ -753,7 +761,7 @@ def _build_race_track_profile(
         rain_prob_pct=wt_weather.get("rain_prob_pct"),
         rain_mm_window=wt_weather.get("rain_window_mm"),
         rain_mm_24h=wt_weather.get("rain_24h_mm"),
-        has_rain_warning=bool(wt_weather.get("has_rain_or_storm_warning")),
+        has_rain_warning=wet_track_risk,
     )
 
     wind_effect = str(wt_weather.get("wind_effect") or "")
@@ -769,6 +777,8 @@ def _build_race_track_profile(
         notes.append(going_info["weather_rain_alert"])
     if wind_impact_level >= 1 and wind_note and (distance <= 1400 or venue_code == "ST"):
         notes.append(wind_note)
+    elif strong_wind_advisory and strong_wind_note:
+        notes.append(strong_wind_note)
 
     return {
         "course_label": spec["label"],
@@ -788,7 +798,10 @@ def _build_race_track_profile(
         "wind_effect": wind_effect,
         "wind_impact_level": wind_impact_level,
         "wind_note": wind_note,
-        "has_rain_or_storm_warning": bool(wt_weather.get("has_rain_or_storm_warning")),
+        "wet_track_risk": wet_track_risk,
+        "strong_wind_advisory": strong_wind_advisory,
+        "strong_wind_note": strong_wind_note,
+        "has_rain_or_storm_warning": wet_track_risk,
         "bias_note": "；".join(notes),
     }
 
@@ -1201,7 +1214,7 @@ def analyze_race(
             anchor_risk_flags.append("首戰泥地無同場地實績")
         if int(track_profile["wetness_level"]) >= 2 and banker.get("is_wet_unproven"):
             anchor_risk_flags.append("變化地／大雨變數（重心膽未有濕地實績）")
-        if track_profile.get("has_rain_or_storm_warning"):
+        if track_profile.get("wet_track_risk", track_profile.get("has_rain_or_storm_warning")):
             anchor_risk_flags.append("天文台暴雨／風暴警告生效（臨場場地變數高）")
         if banker.get("post_win_heavy_weight"):
             anchor_risk_flags.append("上仗贏馬後負重磅／大幅加分")

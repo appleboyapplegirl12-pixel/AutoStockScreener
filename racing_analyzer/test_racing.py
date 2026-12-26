@@ -739,6 +739,149 @@ class TestRacingModelV2(unittest.TestCase):
             self.assertIn(m_date, joined)
             self.assertIn("#review", joined)
 
+            # Settled snapshot should now be locked and repeated review runs should be idempotent (no noisy timestamp churn)
+            locked_snap = json.loads(next(snap_dir.glob("*.json")).read_text(encoding="utf-8"))
+            self.assertTrue(locked_snap.get("locked"))
+            raw_before = out_json.read_text(encoding="utf-8")
+            rev2 = build_and_save_post_race_review(
+                recent_results=synthetic_results,
+                snapshots_dir=snap_dir,
+                output_path=out_json,
+            )
+            self.assertEqual(out_json.read_text(encoding="utf-8"), raw_before)
+            self.assertEqual(rev2["generated_at"], rev["generated_at"])
+
+    def test_hko_warning_classifier_tiers_and_no_false_downgrade(self) -> None:
+        from weather_track import (
+            classify_hko_warnings,
+            compile_weather_track_summary,
+            parse_hko_warnsum,
+        )
+
+        # 1. Strong Monsoon + Cold Weather (Chinese HKO warnsum) -> wet_track_risk MUST be False, strong_wind_advisory True
+        monsoon_cold = parse_hko_warnsum(
+            {
+                "WMSGNL": {"name": "強烈季候風信號", "code": "WMSGNL", "actionCode": "ISSUE"},
+                "WCOLD": {"name": "寒冷天氣警告", "code": "WCOLD", "actionCode": "ISSUE"},
+            }
+        )
+        self.assertFalse(monsoon_cold["wet_track_risk"])
+        self.assertFalse(monsoon_cold["has_rain_or_storm_warning"])
+        self.assertTrue(monsoon_cold["strong_wind_advisory"])
+        self.assertEqual(len(monsoon_cold["wet_warnings"]), 0)
+        self.assertEqual(len(monsoon_cold["wind_warnings"]), 1)
+        self.assertEqual(len(monsoon_cold["non_wet_warnings"]), 1)
+
+        # 2. English bilingual non-wet + monsoon warnings -> wet_track_risk False
+        en_non_wet = classify_hko_warnings(
+            [
+                "Strong Monsoon Signal",
+                "Cold Weather Warning",
+                "Very Hot Weather Warning",
+                "Frost Warning",
+                "Yellow Fire Danger Warning (Dry)",
+            ]
+        )
+        self.assertFalse(en_non_wet["wet_track_risk"])
+        self.assertTrue(en_non_wet["strong_wind_advisory"])
+        self.assertEqual(len(en_non_wet["wind_warnings"]), 1)
+        self.assertEqual(len(en_non_wet["non_wet_warnings"]), 4)
+
+        # 3. Red Rainstorm / Signal No. 8 / Typhoon / Gale -> wet_track_risk MUST be True
+        red_rain = parse_hko_warnsum(
+            {"WRAINR": {"name": "紅色暴雨警告信號", "code": "WRAINR", "actionCode": "ISSUE"}}
+        )
+        self.assertTrue(red_rain["wet_track_risk"])
+        self.assertTrue(red_rain["has_rain_or_storm_warning"])
+        self.assertFalse(red_rain["strong_wind_advisory"])
+
+        t8 = classify_hko_warnings(["八號東北烈風或暴風信號"])
+        self.assertTrue(t8["wet_track_risk"])
+        self.assertFalse(t8["strong_wind_advisory"])
+
+        en_storm = classify_hko_warnings(["No. 8 Northeast Gale or Storm Signal", "Thunderstorm Warning"])
+        self.assertTrue(en_storm["wet_track_risk"])
+        self.assertEqual(len(en_storm["wet_warnings"]), 2)
+
+        # 4. Mixed warnings -> accurately routed into wet_warnings, wind_warnings, non_wet_warnings
+        mixed = parse_hko_warnsum(
+            {
+                "WMSGNL": {"name": "強烈季候風信號", "code": "WMSGNL", "actionCode": "ISSUE"},
+                "WCOLD": {"name": "寒冷天氣警告", "code": "WCOLD", "actionCode": "ISSUE"},
+                "WRAINR": {"name": "紅色暴雨警告信號", "code": "WRAINR", "actionCode": "ISSUE"},
+                "WTCSGNL": {"name": "八號烈風或暴風信號", "code": "TC8NW", "actionCode": "CANCEL"},
+            }
+        )
+        self.assertTrue(mixed["wet_track_risk"])
+        self.assertTrue(mixed["strong_wind_advisory"])
+        self.assertEqual(len(mixed["wet_warnings"]), 1)
+        self.assertEqual(len(mixed["wind_warnings"]), 1)
+        self.assertEqual(len(mixed["non_wet_warnings"]), 1)
+
+        # 5. End-to-end model & live-odds check: Strong Monsoon + Cold on Good turf MUST NOT inflate wetness or downgrade safe anchor
+        wt_monsoon_cold = compile_weather_track_summary(
+            venue_code="ST",
+            meeting_date="2026-12-26",
+            dominant_track="A",
+            racecard_turf_going="好地",
+            hko_warnings=monsoon_cold,
+        )
+        self.assertEqual(wt_monsoon_cold["track"]["turf_wetness_level"], 0)
+        self.assertEqual(wt_monsoon_cold["track"]["rain_alert"], "")
+        self.assertFalse(wt_monsoon_cold["weather"]["wet_track_risk"])
+        self.assertTrue(wt_monsoon_cold["weather"]["strong_wind_advisory"])
+
+        dry_race = {
+            "race_no": 1,
+            "race_name": "清涼大風讓賽",
+            "post_time": "13:00",
+            "venue": "沙田",
+            "venue_code": "ST",
+            "surface": "草地",
+            "track": "A",
+            "going": "好地",
+            "distance": 1400,
+            "race_class": "第三班",
+            "rating_band": "80-60",
+            "runners": [
+                {"horse_no": 1, "horse_name": "超班重心", "brand_no": "S001", "draw": 3, "weight": 124, "jockey": "潘頓", "trainer": "蔡約翰", "last6": ["2", "1", "2", "1"], "rating": 78, "rating_change": 2},
+                {"horse_no": 2, "horse_name": "普通甲", "brand_no": "S002", "draw": 9, "weight": 130, "jockey": "田泰安", "trainer": "賀賢", "last6": ["6", "7", "8", "9"], "rating": 68, "rating_change": -2},
+                {"horse_no": 3, "horse_name": "普通乙", "brand_no": "S003", "draw": 11, "weight": 130, "jockey": "艾兆禮", "trainer": "告東尼", "last6": ["8", "9", "10", "7"], "rating": 65, "rating_change": -2},
+                {"horse_no": 4, "horse_name": "普通丙", "brand_no": "S004", "draw": 12, "weight": 130, "jockey": "布文", "trainer": "呂健威", "last6": ["10", "9", "8", "11"], "rating": 63, "rating_change": -2},
+            ],
+        }
+        empty_hist = {"jockeys": {}, "trainers": {}, "combos": {}, "dominant_style": {}, "avg_late_gain": {}, "horse_runs": {}}
+        res = analyze_race(dry_race, empty_hist, weather_track=wt_monsoon_cold)
+        self.assertEqual(res["track_profile"]["wetness_level"], 0)
+        self.assertFalse(res["track_profile"]["wet_track_risk"])
+        self.assertTrue(res["track_profile"]["strong_wind_advisory"])
+        self.assertEqual(res["competitiveness"], "重心分明")
+        bk = res["recommendations"]["banker"]
+        self.assertTrue(bk["is_safe_anchor"])
+        self.assertEqual(bk["anchor_risk_flags"], [])
+
+        # Live odds enrichment must also preserve is_safe_anchor under Strong Monsoon + Cold
+        meeting_analyzed = {"meeting": {"date": "2026-12-26", "venue_code": "ST"}, "races": [res]}
+        live_payload = {
+            "fetched_at": "2026-12-26 11:00 HKT",
+            "by_race": {
+                1: {
+                    "race_no": 1,
+                    "available": True,
+                    "sell_status": "SELLING",
+                    "updated_at": "2026-12-26 11:00 HKT",
+                    "win_odds": {1: 2.0, 2: 6.5, 3: 11.0, 4: 18.0},
+                    "place_odds": {1: 1.2, 2: 2.3, 3: 3.5, 4: 5.0},
+                    "hot_favs": [1],
+                    "odds_drops": {},
+                }
+            },
+        }
+        enriched = enrich_meeting_with_live_odds(meeting_analyzed, live_payload)
+        bk_live = enriched["races"][0]["recommendations"]["banker"]
+        self.assertTrue(bk_live["is_safe_anchor"])
+        self.assertEqual(bk_live["anchor_risk_flags"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

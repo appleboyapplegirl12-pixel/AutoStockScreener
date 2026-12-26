@@ -29,7 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from data_fetcher import DATA_DIR, load_racecard, load_recent_results
+from data_fetcher import DATA_DIR, fetch_recent_results, load_racecard, load_recent_results
 from models import analyze_full_meeting, blend_with_market_odds
 
 HKT = timezone(timedelta(hours=8))
@@ -517,6 +517,8 @@ def save_prediction_snapshot(
             "awt_going": wt_t.get("awt_going", ""),
             "penetrometer": wt_t.get("penetrometer"),
             "wetness_level": wt_t.get("turf_wetness_level", 0),
+            "wet_track_risk": bool(wt_w.get("wet_track_risk", wt_w.get("has_rain_or_storm_warning"))),
+            "strong_wind_advisory": bool(wt_w.get("strong_wind_advisory")),
             "temp_c": wt_w.get("temp_c"),
             "rain_prob_pct": wt_w.get("rain_prob_pct"),
             "rain_24h_mm": wt_w.get("rain_24h_mm"),
@@ -1361,6 +1363,52 @@ def evaluate_post_race_review(
     }
 
 
+def lock_settled_snapshots(
+    recent_results: list[dict[str, Any]],
+    snapshots_dir: Path = SNAPSHOTS_DIR,
+) -> int:
+    """Mark any snapshot meeting whose races are all in recent_results as locked."""
+    if not snapshots_dir.exists() or not recent_results:
+        return 0
+    settled_by_date: dict[str, set[int]] = defaultdict(set)
+    for row in recent_results:
+        d = str(row.get("date") or "").strip()
+        rno = row.get("race_no")
+        if d and rno is not None:
+            settled_by_date[d].add(int(rno))
+
+    locked_count = 0
+    for p in sorted(snapshots_dir.glob("*.json")):
+        if not p.is_file() or p.name.endswith(".tmp"):
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict) or doc.get("locked"):
+            continue
+        m_date = str((doc.get("meeting") or {}).get("date") or "").strip()
+        races = doc.get("races") or []
+        rnos = {int(r["race_no"]) for r in races if r.get("race_no") is not None}
+        if not m_date or not rnos:
+            continue
+        settled_rnos = settled_by_date.get(m_date) or set()
+        if not settled_rnos:
+            continue
+        changed = False
+        for r in races:
+            if r.get("race_no") is not None and int(r["race_no"]) in settled_rnos and not r.get("locked"):
+                r["locked"] = True
+                changed = True
+        if rnos.issubset(settled_rnos):
+            doc["locked"] = True
+            changed = True
+            locked_count += 1
+        if changed:
+            _atomic_write_json(p, doc, compact=False)
+    return locked_count
+
+
 def build_and_save_post_race_review(
     recent_results: list[dict[str, Any]] | None = None,
     snapshots_dir: Path = SNAPSHOTS_DIR,
@@ -1372,6 +1420,7 @@ def build_and_save_post_race_review(
 ) -> dict[str, Any]:
     """Load all archived snapshots, reconcile with recent results, and write post_race_review.json."""
     results = recent_results if recent_results is not None else load_recent_results()
+    lock_settled_snapshots(results, snapshots_dir=snapshots_dir)
     snapshots = load_all_prediction_snapshots(snapshots_dir=snapshots_dir)
     review = evaluate_post_race_review(
         snapshots=snapshots,
@@ -1381,6 +1430,17 @@ def build_and_save_post_race_review(
         min_odds=min_odds,
         max_odds=max_odds,
     )
+    if output_path.exists():
+        try:
+            existing = json.loads(output_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                prev_cmp = {k: v for k, v in existing.items() if k != "generated_at"}
+                curr_cmp = {k: v for k, v in review.items() if k != "generated_at"}
+                if prev_cmp == curr_cmp:
+                    review["generated_at"] = existing.get("generated_at", review["generated_at"])
+                    return review
+        except Exception:
+            pass
     _atomic_write_json(output_path, review, compact=False)
     return review
 
@@ -1419,11 +1479,26 @@ def mark_review_notified_date(meeting_date: str, path: Path = REVIEW_NOTIFIED_PA
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HKJC Post-Race Review & Pre-Race Snapshot Manager")
+    parser.add_argument("--refresh-results", action="store_true", help="Fetch latest official HKJC results first")
+    parser.add_argument("--max-meetings", type=int, default=16, help="Number of past meetings to fetch on refresh")
     parser.add_argument("--save-current", action="store_true", help="Save snapshot from cached racecard.json")
     parser.add_argument("--min-ev", type=float, default=DEFAULT_MIN_EV, help="Minimum EV threshold for value bets")
     args = parser.parse_args()
 
-    results = load_recent_results()
+    if args.refresh_results:
+        print(f"正在抓取香港賽馬會近 {args.max_meetings} 個賽馬日官方賽果...")
+        fresh_results = fetch_recent_results(max_meetings=args.max_meetings)
+        if fresh_results:
+            _atomic_write_json(DATA_DIR / "recent_results.json", fresh_results, compact=False)
+            print(
+                f"官方賽果更新完成：{len(fresh_results)} 匹次（{len({x['date'] for x in fresh_results})} 個賽日）。"
+            )
+            results = fresh_results
+        else:
+            print("未能抓取新賽果，改用本地快取 recent_results.json。")
+            results = load_recent_results()
+    else:
+        results = load_recent_results()
     if args.save_current:
         rc = load_racecard()
         if rc.get("races"):

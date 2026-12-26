@@ -1,4 +1,8 @@
 __pycache__/
 *.pyc
-data/
+data/*
+!data/prediction_snapshots/
+!data/prediction_snapshots/*.json
+!data/post_race_review.json
+!data/last_review_notified.json
 dist/

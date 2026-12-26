@@ -28,7 +28,7 @@ from post_race_review import (
     load_post_race_review,
     mark_review_notified_date,
 )
-from weather_track import load_weather_track_cache
+from weather_track import classify_hko_warnings, load_weather_track_cache
 
 HKT = timezone(timedelta(hours=8))
 
@@ -127,9 +127,13 @@ def build_racing_telegram_messages(
         if env_parts:
             lines.append(f"🌤️ <b>天氣</b>：{_esc(' ｜ '.join(env_parts))}")
         if w_info.get("active_warnings"):
-            wnames = "、".join(x.get("name", "") for x in w_info["active_warnings"] if x.get("name"))
-            if wnames:
-                lines.append(f"⚠️ <b>天文台警告</b>：{_esc(wnames)}")
+            w_cls = classify_hko_warnings(w_info["active_warnings"])
+            wet_names = "、".join(x["name"] for x in w_cls["wet_warnings"] if x.get("name"))
+            wind_names = "、".join(x["name"] for x in w_cls["wind_warnings"] if x.get("name"))
+            if wet_names:
+                lines.append(f"⚠️ <b>暴雨／風暴警告</b>：{_esc(wet_names)}（變化地／大雨變數）")
+            if wind_names:
+                lines.append(f"💨 <b>強風提示</b>：{_esc(wind_names)}（吹強風／留意直路風向，不屬變化地）")
         if trk_parts:
             lines.append(f"🌿 <b>賽道</b>：{_esc(' ｜ '.join(trk_parts))}")
         if t_info.get("rain_alert"):

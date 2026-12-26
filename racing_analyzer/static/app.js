@@ -194,6 +194,80 @@ function _degreesToCompassZH(deg) {
   return dirs[idx];
 }
 
+/* ---------------- Bilingual HKO Weather Warning Classifier ---------------- */
+const WET_TRACK_WARNING_CODES_JS = new Set([
+  "WRAIN", "WRAINA", "WRAINR", "WRAINB",
+  "WTS", "WTCSGNL", "WL",
+  "TC1", "TC3", "TC8NE", "TC8NW", "TC8SE", "TC8SW", "TC9", "TC10",
+]);
+const STRONG_WIND_WARNING_CODES_JS = new Set(["WMSGNL"]);
+const NON_WET_WARNING_CODES_JS = new Set(["WCOLD", "WHOT", "WFROST", "WFIRE", "WFIREY", "WFIRER"]);
+
+const WET_TRACK_WARNING_RE =
+  /暴雨|黃雨|紅雨|黑雨|雷暴|熱帶氣旋|颱風|烈風|暴風|八號|九號|十號|風球|山泥傾瀉|rainstorm|thunderstorm|tropical\s*cyclone|typhoon|storm\s*signal|gale|landslip/i;
+const STRONG_WIND_WARNING_RE = /強烈季候風|季候風|strong\s*monsoon|monsoon/i;
+const NON_WET_WARNING_RE = /寒冷|乾燥|酷熱|霜凍|火災危險|cold\s*weather|dry|very\s*hot|frost|fire\s*danger/i;
+const STRONG_WIND_ADVISORY_LABEL = "吹強風／留意直路風向";
+
+function classifySingleHkoWarningJS(name, code = "") {
+  const c = String(code || "").trim().toUpperCase();
+  const n = String(name || "").trim();
+  if (WET_TRACK_WARNING_CODES_JS.has(c) || WET_TRACK_WARNING_RE.test(n)) {
+    return "wet_track";
+  }
+  if (STRONG_WIND_WARNING_CODES_JS.has(c) || STRONG_WIND_WARNING_RE.test(n)) {
+    return "strong_wind";
+  }
+  if (NON_WET_WARNING_CODES_JS.has(c) || NON_WET_WARNING_RE.test(n)) {
+    return "non_wet";
+  }
+  return "non_wet";
+}
+
+function classifyHkoWarningsJS(rawOrList) {
+  const entries = [];
+  if (Array.isArray(rawOrList)) {
+    for (const item of rawOrList) {
+      if (typeof item === "string" && item.trim()) {
+        entries.push({ code: "", name: item.trim() });
+      } else if (item && typeof item === "object" && item.name && item.actionCode !== "CANCEL") {
+        entries.push({ code: String(item.code || "").trim().toUpperCase(), name: String(item.name).trim() });
+      }
+    }
+  } else if (rawOrList && typeof rawOrList === "object") {
+    for (const [k, v] of Object.entries(rawOrList)) {
+      if (!v || typeof v !== "object" || !v.name || v.actionCode === "CANCEL") continue;
+      entries.push({ code: String(v.code || k).trim().toUpperCase(), name: String(v.name).trim() });
+    }
+  }
+
+  const activeWarnings = [];
+  const wetWarnings = [];
+  const windWarnings = [];
+  const nonWetWarnings = [];
+
+  for (const e of entries) {
+    const category = classifySingleHkoWarningJS(e.name, e.code);
+    const rec = { code: e.code, name: e.name, category };
+    activeWarnings.push(rec);
+    if (category === "wet_track") wetWarnings.push(rec);
+    else if (category === "strong_wind") windWarnings.push(rec);
+    else nonWetWarnings.push(rec);
+  }
+
+  const wetTrackRisk = wetWarnings.length > 0;
+  const strongWindAdvisory = windWarnings.length > 0;
+  return {
+    activeWarnings,
+    wetWarnings,
+    windWarnings,
+    nonWetWarnings,
+    wetTrackRisk,
+    strongWindAdvisory,
+    strongWindNote: strongWindAdvisory ? STRONG_WIND_ADVISORY_LABEL : "",
+  };
+}
+
 function renderWeatherTrackCard() {
   const box = document.getElementById("weather-track-card");
   if (!box) return;
@@ -248,15 +322,39 @@ function renderWeatherTrackCard() {
   const specDims = spec.width_m ? `闊 ${spec.width_m}m · 直路 ${spec.straight_m}m（${spec.narrowness || ""}）` : "";
   const trackSub = [spec.label || "", specDims, readings.join(" · ")].filter(Boolean).join(" · ");
 
-  const warnBadges = warns.length
-    ? warns.map((x) => `<span class="tag tag-rose">⚠️ ${esc(x.name)}</span>`).join(" ")
+  const wCls = classifyHkoWarningsJS(warns);
+  const wetTrackRisk =
+    typeof w.wet_track_risk === "boolean"
+      ? w.wet_track_risk
+      : (warns.length ? wCls.wetTrackRisk : Boolean(w.has_rain_or_storm_warning));
+  const strongWindAdvisory =
+    typeof w.strong_wind_advisory === "boolean"
+      ? w.strong_wind_advisory
+      : wCls.strongWindAdvisory;
+
+  const warnBadges = wCls.activeWarnings.length
+    ? wCls.activeWarnings
+        .map((x) => {
+          if (x.category === "wet_track") {
+            return `<span class="tag tag-rose">⚠️ ${esc(x.name)}</span>`;
+          }
+          if (x.category === "strong_wind") {
+            return `<span class="tag tag-sky">💨 ${esc(x.name)}（${STRONG_WIND_ADVISORY_LABEL}）</span>`;
+          }
+          return `<span class="tag tag-slate">ℹ️ ${esc(x.name)}</span>`;
+        })
+        .join(" ")
     : "";
   const srcText = (wt.sources || []).length ? wt.sources.join(" + ") : "馬會跑道規格庫";
   const noteCls =
-    w.has_rain_or_storm_warning || (t.turf_wetness_level || 0) >= 2
+    wetTrackRisk || (t.turf_wetness_level || 0) >= 2
       ? "alert"
       : ((t.turf_wetness_level || 0) === 1 ? "wet" : "");
-  const noteParts = [spec.bias_summary, t.rain_alert].filter(Boolean);
+  const windAdvisoryNote =
+    !wetTrackRisk && strongWindAdvisory
+      ? (w.strong_wind_note || STRONG_WIND_ADVISORY_LABEL)
+      : "";
+  const noteParts = [spec.bias_summary, t.rain_alert, windAdvisoryNote].filter(Boolean);
 
   box.innerHTML = `
     <div class="card-title" style="margin-bottom:10px; flex-wrap:wrap;">
@@ -361,16 +459,17 @@ async function refreshLiveWeatherClient() {
       }
     }
 
+    let refreshedWarnCls = null;
     if (warnRes.status === "fulfilled" && warnRes.value && typeof warnRes.value === "object") {
-      const active = [];
-      let storm = false;
-      for (const [k, v] of Object.entries(warnRes.value)) {
-        if (!v || typeof v !== "object" || !v.name || v.actionCode === "CANCEL") continue;
-        active.push({ code: v.code || k, name: v.name });
-        if (/暴雨|雷暴|熱帶氣旋|風球|季候風/.test(v.name)) storm = true;
-      }
-      w.active_warnings = active;
-      w.has_rain_or_storm_warning = storm;
+      refreshedWarnCls = classifyHkoWarningsJS(warnRes.value);
+      w.active_warnings = refreshedWarnCls.activeWarnings;
+      w.wet_warnings = refreshedWarnCls.wetWarnings;
+      w.wind_warnings = refreshedWarnCls.windWarnings;
+      w.non_wet_warnings = refreshedWarnCls.nonWetWarnings;
+      w.wet_track_risk = refreshedWarnCls.wetTrackRisk;
+      w.strong_wind_advisory = refreshedWarnCls.strongWindAdvisory;
+      w.strong_wind_note = refreshedWarnCls.strongWindNote;
+      w.has_rain_or_storm_warning = refreshedWarnCls.wetTrackRisk;
     }
 
     if (omRes.status === "fulfilled" && omRes.value?.hourly?.time?.length) {
@@ -408,9 +507,47 @@ async function refreshLiveWeatherClient() {
       }
     }
 
+    if (refreshedWarnCls || sources.length) {
+      const wetRiskNow = Boolean(w.wet_track_risk ?? w.has_rain_or_storm_warning);
+      const windAdvNow = Boolean(w.strong_wind_advisory);
+      const windNoteNow = w.strong_wind_note || (windAdvNow ? STRONG_WIND_ADVISORY_LABEL : "");
+      const isDryLabel = (lbl) => !/黏|軟|爛|濕|慢地|封地/.test(String(lbl || ""));
+      const rainWin = Number(w.rain_window_mm || 0);
+      const rain24 = Number(w.rain_24h_mm || 0);
+      const rainProb = Number(w.rain_prob_pct || 0);
+      const computedWetLvl = (lbl) => {
+        if (wetRiskNow || rainWin >= 8 || rain24 >= 20) return 2;
+        if (!isDryLabel(lbl)) return /好至黏|濕快/.test(String(lbl || "")) ? 1 : 2;
+        if (rainProb >= 55 || rainWin >= 2 || rain24 >= 8) return 1;
+        return 0;
+      };
+      if (wt.track) {
+        wt.track.wind_advisory = windNoteNow;
+        const tLvl = computedWetLvl(wt.track.turf_going);
+        wt.track.turf_wetness_level = tLvl;
+        wt.track.turf_tone = tLvl >= 2 ? "rose" : (tLvl === 1 ? "amber" : (/快地/.test(String(wt.track.turf_going || "")) ? "sky" : "emerald"));
+        if (!wetRiskNow && tLvl < 2) {
+          wt.track.rain_alert = tLvl === 1 ? `賽時有雨風險（降雨率 ${Math.round(rainProb)}%），留意臨場掛牌變化` : "";
+        }
+      }
+      for (const r of RACING_DATA?.races || []) {
+        if (r.track_profile) {
+          r.track_profile.wet_track_risk = wetRiskNow;
+          r.track_profile.has_rain_or_storm_warning = wetRiskNow;
+          r.track_profile.strong_wind_advisory = windAdvNow;
+          r.track_profile.strong_wind_note = windNoteNow;
+          const rLvl = computedWetLvl(r.track_profile.going_label || r.going);
+          r.track_profile.wetness_level = rLvl;
+          r.track_profile.going_tone = rLvl >= 2 ? "rose" : (rLvl === 1 ? "amber" : (/快地/.test(String(r.track_profile.going_label || "")) ? "sky" : "emerald"));
+        }
+      }
+    }
+
     if (sources.length) {
       wt.sources = sources;
       renderWeatherTrackCard();
+      recomputeBestBetsWithLiveOddsJS();
+      renderRaceDetail(CURRENT_RACE_NO);
       showToast(`✅ 已即時更新${wt.venue || ""}馬場天文台與賽時天氣！`);
     } else {
       showToast("⚠️ 無法連線天文台／天氣 API，保留原快照數據");
@@ -927,14 +1064,20 @@ function renderRaceDetail(raceNo) {
     .join("");
 
   const tp = race.track_profile || {};
+  const raceWetRisk = Boolean(tp.wet_track_risk ?? tp.has_rain_or_storm_warning);
+  const raceStrongWind = Boolean(tp.strong_wind_advisory);
   const goingBadgeHtml = tp.going_label
     ? `<span class="tag tag-${esc(tp.going_tone || "emerald")}" style="margin-left:4px;">${esc(tp.going_label)}</span>`
     : "";
+  const windBadgeHtml =
+    !raceWetRisk && raceStrongWind
+      ? `<span class="tag tag-sky" style="margin-left:4px;">💨 ${esc(tp.strong_wind_note || STRONG_WIND_ADVISORY_LABEL)}</span>`
+      : "";
   const dimsBadgeHtml = tp.width_m
     ? `<span class="league-badge" style="margin-left:4px;">闊 ${tp.width_m}m · 直路 ${tp.straight_m}m</span>`
     : "";
   const raceTrackBarCls =
-    tp.has_rain_or_storm_warning || (tp.wetness_level || 0) >= 2
+    raceWetRisk || (tp.wetness_level || 0) >= 2
       ? "alert"
       : ((tp.wetness_level || 0) === 1 ? "wet" : "");
   const raceTrackNoteHtml = tp.bias_note
@@ -954,6 +1097,7 @@ function renderRaceDetail(raceNo) {
           <span class="league-badge">${race.distance}米 · ${esc(race.race_class)} (${esc(race.rating_band)})</span>
           ${dimsBadgeHtml}
           ${goingBadgeHtml}
+          ${windBadgeHtml}
         </div>
       </div>
 
@@ -2033,8 +2177,9 @@ function recomputeBestBetsWithLiveOddsJS() {
     if (debutants >= 3) flags.push(`同場${debutants}匹初出新馬（未露底混戰）`);
     if (race.surface === "全天候跑道" && top.is_awt_debut) flags.push("首戰泥地無同場地實績");
     const tp = race.track_profile || {};
+    const raceWetRisk = Boolean(tp.wet_track_risk ?? tp.has_rain_or_storm_warning);
     if ((tp.wetness_level || 0) >= 2 && top.is_wet_unproven) flags.push("變化地／大雨變數（重心膽未有濕地實績）");
-    if (tp.has_rain_or_storm_warning) flags.push("天文台暴雨／風暴警告生效（臨場場地變數高）");
+    if (raceWetRisk) flags.push("天文台暴雨／風暴警告生效（臨場場地變數高）");
     if (top.post_win_heavy_weight) flags.push("上仗贏馬後負重磅／大幅加分");
     if (liveEnt >= 0.945) flags.push("實盤混戰（多匹勢均力敵）");
     if (hasOdds && (mktRank > 2 || (bkOdd && bkOdd >= 6.5))) {
