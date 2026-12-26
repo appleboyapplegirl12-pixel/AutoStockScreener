@@ -79,6 +79,11 @@ jobs:
           LIVE_REVIEW_URL="${BASE_PAGES_URL}/racing/data/post_race_review.json?t=$(date +%s)"
           curl -fsSL "${LIVE_REVIEW_URL}" -o football_analyzer/dist/racing/data/post_race_review.json || true
 
+          # Bundle Stock War Room (/stocks/) from repo docs/
+          mkdir -p football_analyzer/dist/stocks
+          cp -R docs/. football_analyzer/dist/stocks/
+          rm -f football_analyzer/dist/stocks/.DS_Store
+
       - name: Commit Updated Snapshot Only If Diff Exists
         if: steps.lineup.outputs.changed == 'true'
         run: |

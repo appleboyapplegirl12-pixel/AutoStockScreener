@@ -35,6 +35,8 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+    outputs:
+      data_changed: ${{ steps.publish_data.outputs.changed }}
 
     steps:
       - name: Checkout repository
@@ -80,6 +82,7 @@ jobs:
           python screener.py --market US $EXTRA_FLAG
 
       - name: Publish Updated War Room Data (US + HK)
+        id: publish_data
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -92,4 +95,80 @@ jobs:
             git commit -m "chore(data): update HK/US quant war-room snapshot [skip ci]"
             git pull --rebase origin main || true
             git push
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
+
+  publish-stocks-pages:
+    needs: screen
+    if: needs.screen.outputs.data_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: "quant-pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Prepare Unified Pages Bundle (Refresh /stocks/ & Preserve / + /racing/)
+        id: pages
+        env:
+          BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          mkdir -p football_analyzer/dist/static football_analyzer/dist/data
+          cp football_analyzer/static/index.html football_analyzer/dist/index.html
+          cp football_analyzer/static/styles.css football_analyzer/dist/static/styles.css
+          cp football_analyzer/static/app.js football_analyzer/dist/static/app.js
+          touch football_analyzer/dist/.nojekyll
+
+          if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=$(date +%s)" -o football_analyzer/dist/data/snapshot.json; then
+            echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /."
+            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o football_analyzer/dist/manifest.json || true
+          curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o football_analyzer/dist/icon.svg || true
+
+          mkdir -p football_analyzer/dist/racing/static football_analyzer/dist/racing/data
+          cp racing_analyzer/static/index.html football_analyzer/dist/racing/index.html
+          cp racing_analyzer/static/app.js football_analyzer/dist/racing/static/app.js
+          cp football_analyzer/static/styles.css football_analyzer/dist/racing/static/styles.css
+          curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)" \
+            -o football_analyzer/dist/racing/data/racing_snapshot.json || true
+          if [ -f racing_analyzer/data/post_race_review.json ]; then
+            cp racing_analyzer/data/post_race_review.json football_analyzer/dist/racing/data/post_race_review.json
+          else
+            curl -fsSL "${BASE_PAGES_URL}/racing/data/post_race_review.json?t=$(date +%s)" \
+              -o football_analyzer/dist/racing/data/post_race_review.json || true
+          fi
+
+          mkdir -p football_analyzer/dist/stocks
+          cp -R docs/. football_analyzer/dist/stocks/
+          rm -f football_analyzer/dist/stocks/.DS_Store
+          echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure GitHub Pages
+        if: steps.pages.outputs.pages_ready == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Unified GitHub Pages Artifact
+        if: steps.pages.outputs.pages_ready == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: football_analyzer/dist
+
+      - name: Deploy Unified GitHub Pages
+        id: deployment
+        if: steps.pages.outputs.pages_ready == 'true'
+        uses: actions/deploy-pages@v4

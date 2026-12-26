@@ -201,6 +201,11 @@ jobs:
           PY
           fi
 
+          # Bundle Stock War Room (/stocks/) from repo docs/
+          mkdir -p football_analyzer/dist/stocks
+          cp -R docs/. football_analyzer/dist/stocks/
+          rm -f football_analyzer/dist/stocks/.DS_Store
+
           if [ -f football_analyzer/dist/racing/data/racing_snapshot.json ]; then
             echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
           else
