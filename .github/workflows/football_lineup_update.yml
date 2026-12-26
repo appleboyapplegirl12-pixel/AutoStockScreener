@@ -17,11 +17,10 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
+# GitHub Pages 根目錄 / 由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅保留正選更新與 snapshot.json 資料提交
 concurrency:
-  group: "quant-pages"
+  group: "football-lineup-data"
   cancel-in-progress: false
 
 jobs:
@@ -61,39 +60,6 @@ jobs:
             --output football_analyzer/dist/data/snapshot.json \
             --window-minutes "${WINDOW_MINUTES}"
 
-      - name: Prepare Unified Pages Bundle (Only When Changed)
-        if: steps.lineup.outputs.changed == 'true'
-        run: |
-          rm -rf _pages_dist
-          mkdir -p _pages_dist
-          cp -R docs/. _pages_dist/
-          rm -f _pages_dist/.DS_Store
-          touch _pages_dist/.nojekyll
-
-          # Bundle updated /football/ dashboard & snapshot
-          mkdir -p _pages_dist/football/static _pages_dist/football/data
-          cp football_analyzer/static/index.html _pages_dist/football/index.html
-          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
-          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
-          cp football_analyzer/dist/data/snapshot.json _pages_dist/football/data/snapshot.json
-          BASE_PAGES_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
-            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
-            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
-          fi
-
-          # Preserve live /racing/ dashboard & racing_snapshot.json so racing never breaks
-          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
-          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
-          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
-          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
-          LIVE_RACE_URL="${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)"
-          curl -fsSL "${LIVE_RACE_URL}" -o _pages_dist/racing/data/racing_snapshot.json || true
-          LIVE_REVIEW_URL="${BASE_PAGES_URL}/racing/data/post_race_review.json?t=$(date +%s)"
-          curl -fsSL "${LIVE_REVIEW_URL}" -o _pages_dist/racing/data/post_race_review.json || true
-
       - name: Commit Updated Snapshot Only If Diff Exists
         if: steps.lineup.outputs.changed == 'true'
         run: |
@@ -102,30 +68,10 @@ jobs:
           git add -f football_analyzer/dist/data/snapshot.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(lineup): update post-lineup snapshot & EV [skip ci]"
-            git pull --rebase origin main || true
+            git pull --rebase --autostash origin main || true
             git push
           else
             echo "Snapshot file diff is empty; skipping commit."
           fi
 
-      - name: Configure GitHub Pages
-        if: steps.lineup.outputs.changed == 'true'
-        uses: actions/configure-pages@v5
-
-      - name: Upload Updated GitHub Pages Artifact
-        if: steps.lineup.outputs.changed == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _pages_dist
-
-  deploy-pages:
-    needs: lineup-update
-    if: needs.lineup-update.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy Updated Lineup Snapshot to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      # 已停用此 workflow 嘅 GitHub Pages 部署，避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /。

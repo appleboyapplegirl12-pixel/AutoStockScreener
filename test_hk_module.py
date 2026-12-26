@@ -741,6 +741,80 @@ class TestHkModuleUpgrades(unittest.TestCase):
             self.assertEqual(b0["tvUrl"], "https://www.tradingview.com/chart/?symbol=HKEX:981")
             self.assertTrue(payload["bearBacktest"]["ok"])
 
+    def test_sync_hk_smallcap_extra_json_csv_filters_and_cap(self) -> None:
+        from scripts import sync_hk_smallcap_extra as sync_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "hk_extra_universe.json")
+
+            # 1. Missing input safely skips and exits 0
+            exit_code = sync_mod.main(["--input", os.path.join(tmpdir, "nonexistent.json"), "--output", out_path])
+            self.assertEqual(exit_code, 0)
+            self.assertFalse(os.path.exists(out_path))
+
+            # 2. JSON input: normalization, risk keyword & suspension exclusion, defaults preserved
+            json_in = os.path.join(tmpdir, "hk_smallcap_data.json")
+            with open(json_in, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "candidates": [
+                            {"ticker": "992", "name": "聯想重複", "sector": "科技"},
+                            {"ticker": "0014", "name": "希慎興業", "sector": "地產", "stockConnect": True},
+                            {"code": "HKEX:23", "name": "東亞銀行", "sector": "銀行", "stockConnect": True},
+                            {"ticker": "1001.HK", "name": "風險A", "notes": "近期宣布供股折讓集資"},
+                            {"ticker": "1002.HK", "name": "風險B", "warnings": ["十合一合股"]},
+                            {"ticker": "1003.HK", "name": "風險C", "riskFlags": ["嚴重攤薄"]},
+                            {"ticker": "1004.HK", "name": "風險D", "status": "清盤呈請"},
+                            {"ticker": "1005.HK", "name": "風險E", "status": "面臨除牌"},
+                            {"ticker": "1006.HK", "name": "停牌股", "isSuspended": True},
+                            {"ticker": "12345.HK", "name": "窩輪非正股"},
+                        ]
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            res = sync_mod.sync_hk_smallcap_extra(input_path=json_in, output_path=out_path, max_items=50)
+            self.assertFalse(res["skipped"])
+            self.assertEqual(res["addedCount"], 2)
+            self.assertEqual(res["excludedCount"], 6)
+            self.assertEqual(res["totalCount"], 5)
+
+            with open(out_path, encoding="utf-8") as f:
+                data = json.load(f)
+            stocks = data["stocks"]
+            # Defaults always preserved
+            self.assertIn("0992.HK", stocks)
+            self.assertIn("1024.HK", stocks)
+            self.assertIn("6618.HK", stocks)
+            # Clean normalized 4-digit stocks added
+            self.assertEqual(stocks["0014.HK"]["name"], "希慎興業")
+            self.assertEqual(stocks["0023.HK"]["name"], "東亞銀行")
+            # Risky / suspended / 5-digit excluded
+            for bad in ("1001.HK", "1002.HK", "1003.HK", "1004.HK", "1005.HK", "1006.HK", "12345.HK"):
+                self.assertNotIn(bad, stocks)
+
+            # 3. CSV input + max-items cap enforcement
+            csv_in = os.path.join(tmpdir, "hk_smallcap_data.csv")
+            with open(csv_in, "w", encoding="utf-8", newline="") as f:
+                f.write("ticker,name,sector,stockConnect,status\n")
+                for idx in range(200, 215):
+                    f.write(f"{idx},測試股{idx},工業,true,normal\n")
+                f.write("299,停牌測試,工業,false,停牌\n")
+
+            out_cap = os.path.join(tmpdir, "hk_extra_capped.json")
+            res_csv = sync_mod.sync_hk_smallcap_extra(input_path=csv_in, output_path=out_cap, max_items=6)
+            self.assertEqual(res_csv["totalCount"], 6)
+            self.assertEqual(res_csv["excludedCount"], 1)
+            with open(out_cap, encoding="utf-8") as f:
+                capped_stocks = json.load(f)["stocks"]
+            self.assertEqual(len(capped_stocks), 6)
+            self.assertIn("0992.HK", capped_stocks)
+            self.assertIn("1024.HK", capped_stocks)
+            self.assertIn("6618.HK", capped_stocks)
+            self.assertIn("0200.HK", capped_stocks)
+            self.assertNotIn("0299.HK", capped_stocks)
+
 
 if __name__ == "__main__":
     unittest.main()

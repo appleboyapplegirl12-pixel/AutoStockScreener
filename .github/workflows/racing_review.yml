@@ -40,12 +40,10 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
-# 與 football_daily.yml / football_lineup_update.yml 共用 concurrency group，避免 GitHub Pages 部署與 main 分支 git push 衝突
+# GitHub Pages 根目錄 / 由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅保留賽馬快照、賽後檢討提交與 Telegram 推送
 concurrency:
-  group: "quant-pages"
+  group: "racing-data-sync"
   cancel-in-progress: false
 
 jobs:
@@ -55,7 +53,6 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
       send_telegram: ${{ steps.mode.outputs.send_telegram }}
-      pages_ready: ${{ steps.pages.outputs.pages_ready }}
 
     steps:
       - name: Checkout repository
@@ -101,7 +98,7 @@ jobs:
           echo "mode=${MODE}" >> "${GITHUB_OUTPUT}"
           echo "send_telegram=${SEND_TG}" >> "${GITHUB_OUTPUT}"
 
-      - name: Capture Pre-Race Prediction Snapshot & Build Racing Dashboard
+      - name: Capture Pre-Race Prediction Snapshot (No Pages Deploy)
         if: steps.mode.outputs.mode == 'pre_race' || steps.mode.outputs.mode == 'both'
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
@@ -110,7 +107,7 @@ jobs:
           python racing_analyzer/build_static_site.py \
             --refresh \
             --max-meetings "${MAX_MEETINGS}" \
-            --output _pages_dist/racing
+            --output football_analyzer/dist/racing
 
       - name: Refresh Official Results & Run Post-Race Review Settlement
         if: steps.mode.outputs.mode == 'post_race' || steps.mode.outputs.mode == 'both'
@@ -146,111 +143,14 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Prepare Unified Pages Bundle (When Updated)
-        id: pages
-        env:
-          MODE: ${{ steps.mode.outputs.mode }}
-          DATA_CHANGED: ${{ steps.persist.outputs.changed }}
-          BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
-        run: |
-          if [ "${DATA_CHANGED}" != "true" ] && [ "${MODE}" != "pre_race" ] && [ "${MODE}" != "both" ]; then
-            echo "No racing data changes; skipping Pages bundle."
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          # Bundle Stock War Room (/) from repo docs/
-          mkdir -p _pages_dist
-          cp -R docs/. _pages_dist/
-          rm -f _pages_dist/.DS_Store
-          touch _pages_dist/.nojekyll
-
-          # Preserve live Football (/football/) dashboard & snapshot
-          mkdir -p _pages_dist/football/static _pages_dist/football/data
-          cp football_analyzer/static/index.html _pages_dist/football/index.html
-          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
-          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
-          TS=$(date +%s)
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
-            if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
-              echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /football/."
-              echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-              exit 0
-            fi
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
-            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
-            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
-          fi
-
-          # Ensure /racing/ static files & updated post_race_review are bundled
-          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
-          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
-          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
-          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
-
-          if [ ! -f _pages_dist/racing/data/racing_snapshot.json ]; then
-            curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=${TS}" \
-              -o _pages_dist/racing/data/racing_snapshot.json || true
-          fi
-
-          if [ -f racing_analyzer/data/post_race_review.json ]; then
-            cp racing_analyzer/data/post_race_review.json _pages_dist/racing/data/post_race_review.json
-            python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          snap_p = Path("_pages_dist/racing/data/racing_snapshot.json")
-          rev_p = Path("racing_analyzer/data/post_race_review.json")
-          if snap_p.exists() and rev_p.exists():
-              try:
-                  snap = json.loads(snap_p.read_text(encoding="utf-8"))
-                  rev = json.loads(rev_p.read_text(encoding="utf-8"))
-                  if isinstance(snap, dict) and isinstance(rev, dict):
-                      snap["post_race_review"] = rev
-                      snap_p.write_text(json.dumps(snap, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-              except Exception as exc:
-                  print(f"Skipping inline post_race_review patch: {exc}")
-          PY
-          fi
-
-          if [ -f _pages_dist/racing/data/racing_snapshot.json ]; then
-            echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "Racing snapshot unavailable; skipping Pages deploy."
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Configure GitHub Pages
-        if: steps.pages.outputs.pages_ready == 'true'
-        uses: actions/configure-pages@v5
-
-      - name: Upload Unified GitHub Pages Artifact
-        if: steps.pages.outputs.pages_ready == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _pages_dist
-
-  deploy-pages:
-    needs: racing-sync
-    if: needs.racing-sync.outputs.pages_ready == 'true'
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy Updated Racing Dashboard to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      # 已停用此 workflow 嘅 GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
+      # 賽馬靜態頁請交由獨立 FootballAnalyzer repo 發布。
 
   notify-review:
-    needs: [racing-sync, deploy-pages]
+    needs: racing-sync
     if: >-
       always() &&
       needs.racing-sync.result == 'success' &&
-      (needs.deploy-pages.result == 'success' || needs.deploy-pages.result == 'skipped') &&
       (needs.racing-sync.outputs.mode == 'post_race' || needs.racing-sync.outputs.mode == 'both') &&
       needs.racing-sync.outputs.send_telegram == 'true'
     runs-on: ubuntu-latest
@@ -269,10 +169,6 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt lxml
-
-      - name: Wait briefly for GitHub Pages CDN propagation
-        if: needs.deploy-pages.result == 'success'
-        run: sleep 8
 
       - name: Send HKJC Post-Race Review to Telegram
         env:

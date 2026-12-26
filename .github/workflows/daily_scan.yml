@@ -62,6 +62,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Sync Optional HKSmallCapRadar Extra Universe
+        if: >
+          (github.event_name == 'schedule' && github.event.schedule == '23 8 * * 1-5') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.market == 'HK' || inputs.market == 'BOTH'))
+        run: python3 scripts/sync_hk_smallcap_extra.py --max-items 50 || true
+
       - name: Run HK Market Screener
         if: >
           (github.event_name == 'schedule' && github.event.schedule == '23 8 * * 1-5') ||
@@ -95,7 +101,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in docs/data/us_options_data.json docs/data/us_options_data.js docs/data/hk_breakouts_data.json docs/data/hk_breakouts_data.js; do
+          for f in docs/data/us_options_data.json docs/data/us_options_data.js docs/data/hk_breakouts_data.json docs/data/hk_breakouts_data.js docs/data/hk_extra_universe.json; do
             if [ -f "$f" ]; then
               git add "$f"
             fi
@@ -133,60 +139,27 @@ jobs:
         with:
           ref: main
 
-      - name: Prepare Unified Pages Bundle (Root / = Stocks War Room, Preserve /football/ & /racing/)
+      - name: Prepare Stock War Room Pages Bundle (docs/ Exclusive Root /)
         id: pages
-        env:
-          BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: |
           rm -rf _pages_dist
           mkdir -p _pages_dist
           cp -R docs/. _pages_dist/
           rm -f _pages_dist/.DS_Store
           touch _pages_dist/.nojekyll
-
-          # Preserve /football/ dashboard & live snapshot (fallback to old root path during transition)
-          mkdir -p _pages_dist/football/static _pages_dist/football/data
-          cp football_analyzer/static/index.html _pages_dist/football/index.html
-          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
-          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
-          TS=$(date +%s)
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
-            curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json || true
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
-            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
-            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
-          fi
-
-          # Preserve /racing/ dashboard & live snapshot
-          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
-          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
-          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
-          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
-          curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=${TS}" \
-            -o _pages_dist/racing/data/racing_snapshot.json || true
-          if [ -f racing_analyzer/data/post_race_review.json ]; then
-            cp racing_analyzer/data/post_race_review.json _pages_dist/racing/data/post_race_review.json
-          else
-            curl -fsSL "${BASE_PAGES_URL}/racing/data/post_race_review.json?t=${TS}" \
-              -o _pages_dist/racing/data/post_race_review.json || true
-          fi
-
           echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
 
       - name: Configure GitHub Pages
         if: steps.pages.outputs.pages_ready == 'true'
         uses: actions/configure-pages@v5
 
-      - name: Upload Unified GitHub Pages Artifact
+      - name: Upload Stock War Room GitHub Pages Artifact
         if: steps.pages.outputs.pages_ready == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _pages_dist
 
-      - name: Deploy Unified GitHub Pages
+      - name: Deploy Stock War Room to GitHub Pages (/)
         id: deployment
         if: steps.pages.outputs.pages_ready == 'true'
         uses: actions/deploy-pages@v4

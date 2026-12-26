@@ -48,12 +48,10 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
-# 與 football_daily.yml / racing_review.yml / daily_scan.yml 共用 concurrency group，避免 Pages 與 main push 衝突
+# GitHub Pages 根目錄 / 由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅保留賽馬歸檔與結算提交
 concurrency:
-  group: "quant-pages"
+  group: "racing-data-sync"
   cancel-in-progress: false
 
 jobs:
@@ -66,7 +64,6 @@ jobs:
       scratched_count: ${{ steps.archive.outputs.scratched_count }}
       settled_races_count: ${{ steps.archive.outputs.settled_races_count }}
       scratched_hash: ${{ steps.archive.outputs.scratched_hash }}
-      pages_ready: ${{ steps.pages.outputs.pages_ready }}
       send_telegram: ${{ steps.resolve.outputs.send_telegram }}
 
     steps:
@@ -141,7 +138,7 @@ jobs:
           fi
           python racing_analyzer/race_day_archive.py ${ARGS}
 
-      - name: Build Fresh Racing Static Site (When Archiving Pre-Race)
+      - name: Build Fresh Racing Data Snapshot (No Pages Deploy)
         if: steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full'
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
@@ -149,7 +146,7 @@ jobs:
         run: |
           python racing_analyzer/build_static_site.py \
             --max-meetings "${MAX_MEETINGS}" \
-            --output _pages_dist/racing
+            --output football_analyzer/dist/racing
 
       - name: Persist Daily Archives, Snapshots & Post-Race Review
         id: persist
@@ -171,76 +168,8 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Prepare Unified Pages Bundle (Preserve / and /football/, Update /racing/)
-        id: pages
-        env:
-          MODE: ${{ steps.resolve.outputs.mode }}
-          DATA_CHANGED: ${{ steps.persist.outputs.changed }}
-          BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
-        run: |
-          if [ "${DATA_CHANGED}" != "true" ] && [ "${MODE}" != "archive" ] && [ "${MODE}" != "full" ]; then
-            echo "No archive changes; skipping Pages bundle."
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          # Preserve Stock War Room (/) from repo docs/
-          mkdir -p _pages_dist
-          cp -R docs/. _pages_dist/
-          rm -f _pages_dist/.DS_Store
-          touch _pages_dist/.nojekyll
-
-          # Preserve live Football (/football/) dashboard & snapshot
-          mkdir -p _pages_dist/football/static _pages_dist/football/data
-          cp football_analyzer/static/index.html _pages_dist/football/index.html
-          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
-          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
-          TS=$(date +%s)
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
-            if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
-              echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /football/."
-              echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-              exit 0
-            fi
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
-            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
-          fi
-          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
-            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
-          fi
-
-          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
-          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
-          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
-          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
-
-          if [ ! -f _pages_dist/racing/data/racing_snapshot.json ]; then
-            curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=${TS}" \
-              -o _pages_dist/racing/data/racing_snapshot.json || true
-          fi
-          if [ -f racing_analyzer/data/post_race_review.json ]; then
-            python racing_analyzer/post_race_review.py \
-              --date "${{ steps.archive.outputs.race_date }}" \
-              --update-dist _pages_dist/racing || true
-          fi
-
-          if [ -f _pages_dist/racing/data/racing_snapshot.json ]; then
-            echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Configure GitHub Pages
-        if: steps.pages.outputs.pages_ready == 'true'
-        uses: actions/configure-pages@v5
-
-      - name: Upload Unified GitHub Pages Artifact
-        if: steps.pages.outputs.pages_ready == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _pages_dist
-
+      # 已停用此 workflow 嘅 GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
+      # 賽馬靜態頁請交由獨立 FootballAnalyzer repo 發布。
       - name: Print Daily Archive Metrics Summary
         run: |
           echo "當日賽期：${{ steps.archive.outputs.race_date }}"
@@ -248,24 +177,11 @@ jobs:
           echo "退出馬數目：${{ steps.archive.outputs.scratched_count }}"
           echo "已結算賽次數量：${{ steps.archive.outputs.settled_races_count }}"
 
-  deploy-pages:
-    needs: archive-and-settle
-    if: needs.archive-and-settle.outputs.pages_ready == 'true'
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy Updated Racing Archive to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
   notify-review:
-    needs: [archive-and-settle, deploy-pages]
+    needs: archive-and-settle
     if: >-
       always() &&
       needs.archive-and-settle.result == 'success' &&
-      (needs.deploy-pages.result == 'success' || needs.deploy-pages.result == 'skipped') &&
       needs.archive-and-settle.outputs.send_telegram == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

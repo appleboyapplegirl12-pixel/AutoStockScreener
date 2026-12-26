@@ -40,11 +40,10 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
+# GitHub Pages 根目錄 / 已交由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅刷新足球／賽馬數據、持久化快照與推送 Telegram
 concurrency:
-  group: "quant-pages"
+  group: "football-racing-data"
   cancel-in-progress: false
 
 jobs:
@@ -70,16 +69,16 @@ jobs:
           pip install -r requirements.txt
           pip install lxml
 
-      - name: Build Football Dashboard (/football/)
+      - name: Build Football Data Snapshot (No Pages Deploy)
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
-        run: python football_analyzer/build_static_site.py --refresh --output _pages_dist/football
+        run: python football_analyzer/build_static_site.py --refresh --output football_analyzer/dist
 
-      - name: Build HKJC Horse Racing Dashboard (/racing/)
+      - name: Build HKJC Horse Racing Data Snapshot (No Pages Deploy)
         continue-on-error: true
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
-        run: python racing_analyzer/build_static_site.py --refresh --max-meetings 16 --output _pages_dist/racing
+        run: python racing_analyzer/build_static_site.py --refresh --max-meetings 16 --output football_analyzer/dist/racing
 
       - name: Persist Racing Pre-Race Snapshots & Review Data
         run: |
@@ -102,21 +101,8 @@ jobs:
             echo "No changes in racing snapshots or post-race review; skipping commit."
           fi
 
-      - name: Bundle Stock War Room (/)
-        run: |
-          mkdir -p _pages_dist
-          cp -R docs/. _pages_dist/
-          rm -f _pages_dist/.DS_Store
-          touch _pages_dist/.nojekyll
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload unified GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _pages_dist
-
+      # 已停用此 workflow 嘅 GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
+      # 足球／賽馬靜態頁請交由獨立 FootballAnalyzer repo 發布。
       - name: Upload cached data for Telegram job
         uses: actions/upload-artifact@v4
         with:
@@ -126,19 +112,8 @@ jobs:
             racing_analyzer/data
           retention-days: 1
 
-  deploy-pages:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
   notify-telegram:
-    needs: deploy-pages
+    needs: build
     if: inputs.send_telegram == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -162,9 +137,6 @@ jobs:
         with:
           name: quant-data-cache
           path: .
-
-      - name: Wait briefly for GitHub Pages CDN propagation
-        run: sleep 8
 
       - name: Send Football Telegram Briefing
         if: inputs.target == 'both' || inputs.target == 'football'
