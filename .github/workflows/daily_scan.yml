@@ -1,6 +1,13 @@
 name: Daily Stock Resonance Screener
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - ".github/workflows/daily_scan.yml"
+
   schedule:
     # 排程一（港股收市後）：UTC 週一至週五 08:23 ＝ 香港時間 週一至週五 16:23（避開整十尖峰降低丟包）
     - cron: "23 8 * * 1-5"
@@ -11,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       market:
-        description: "選擇要手動掃描的市場 (HK / US / BOTH)"
+        description: "選擇要手動掃描的市場 (US / HK / BOTH / PAGES_ONLY 僅重新部署網站)"
         required: true
         default: "US"
         type: choice
@@ -19,6 +26,7 @@ on:
           - US
           - HK
           - BOTH
+          - PAGES_ONLY
       force_notify:
         description: "即使為休市重複交易日，仍強制推送 Telegram 測試通知"
         required: false
@@ -31,6 +39,7 @@ concurrency:
 
 jobs:
   screen:
+    if: github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && inputs.market == 'PAGES_ONLY')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -102,7 +111,10 @@ jobs:
 
   publish-stocks-pages:
     needs: screen
-    if: needs.screen.outputs.data_changed == 'true'
+    if: >-
+      always() &&
+      (needs.screen.result == 'success' || needs.screen.result == 'skipped') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.screen.outputs.data_changed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -121,41 +133,47 @@ jobs:
         with:
           ref: main
 
-      - name: Prepare Unified Pages Bundle (Refresh /stocks/ & Preserve / + /racing/)
+      - name: Prepare Unified Pages Bundle (Root / = Stocks War Room, Preserve /football/ & /racing/)
         id: pages
         env:
           BASE_PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: |
-          mkdir -p football_analyzer/dist/static football_analyzer/dist/data
-          cp football_analyzer/static/index.html football_analyzer/dist/index.html
-          cp football_analyzer/static/styles.css football_analyzer/dist/static/styles.css
-          cp football_analyzer/static/app.js football_analyzer/dist/static/app.js
-          touch football_analyzer/dist/.nojekyll
+          rm -rf _pages_dist
+          mkdir -p _pages_dist
+          cp -R docs/. _pages_dist/
+          rm -f _pages_dist/.DS_Store
+          touch _pages_dist/.nojekyll
 
-          if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=$(date +%s)" -o football_analyzer/dist/data/snapshot.json; then
-            echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /."
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
+          # Preserve /football/ dashboard & live snapshot (fallback to old root path during transition)
+          mkdir -p _pages_dist/football/static _pages_dist/football/data
+          cp football_analyzer/static/index.html _pages_dist/football/index.html
+          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
+          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
+          TS=$(date +%s)
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
+            curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json || true
           fi
-          curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o football_analyzer/dist/manifest.json || true
-          curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o football_analyzer/dist/icon.svg || true
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
+            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
+          fi
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
+            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
+          fi
 
-          mkdir -p football_analyzer/dist/racing/static football_analyzer/dist/racing/data
-          cp racing_analyzer/static/index.html football_analyzer/dist/racing/index.html
-          cp racing_analyzer/static/app.js football_analyzer/dist/racing/static/app.js
-          cp football_analyzer/static/styles.css football_analyzer/dist/racing/static/styles.css
-          curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)" \
-            -o football_analyzer/dist/racing/data/racing_snapshot.json || true
+          # Preserve /racing/ dashboard & live snapshot
+          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
+          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
+          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
+          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
+          curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=${TS}" \
+            -o _pages_dist/racing/data/racing_snapshot.json || true
           if [ -f racing_analyzer/data/post_race_review.json ]; then
-            cp racing_analyzer/data/post_race_review.json football_analyzer/dist/racing/data/post_race_review.json
+            cp racing_analyzer/data/post_race_review.json _pages_dist/racing/data/post_race_review.json
           else
-            curl -fsSL "${BASE_PAGES_URL}/racing/data/post_race_review.json?t=$(date +%s)" \
-              -o football_analyzer/dist/racing/data/post_race_review.json || true
+            curl -fsSL "${BASE_PAGES_URL}/racing/data/post_race_review.json?t=${TS}" \
+              -o _pages_dist/racing/data/post_race_review.json || true
           fi
 
-          mkdir -p football_analyzer/dist/stocks
-          cp -R docs/. football_analyzer/dist/stocks/
-          rm -f football_analyzer/dist/stocks/.DS_Store
           echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
 
       - name: Configure GitHub Pages
@@ -166,7 +184,7 @@ jobs:
         if: steps.pages.outputs.pages_ready == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: football_analyzer/dist
+          path: _pages_dist
 
       - name: Deploy Unified GitHub Pages
         id: deployment

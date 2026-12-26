@@ -110,7 +110,7 @@ jobs:
           python racing_analyzer/build_static_site.py \
             --refresh \
             --max-meetings "${MAX_MEETINGS}" \
-            --output football_analyzer/dist/racing
+            --output _pages_dist/racing
 
       - name: Refresh Official Results & Run Post-Race Review Settlement
         if: steps.mode.outputs.mode == 'post_race' || steps.mode.outputs.mode == 'both'
@@ -159,38 +159,50 @@ jobs:
             exit 0
           fi
 
-          # Preserve live Football (/) dashboard & snapshot
-          mkdir -p football_analyzer/dist/static football_analyzer/dist/data
-          cp football_analyzer/static/index.html football_analyzer/dist/index.html
-          cp football_analyzer/static/styles.css football_analyzer/dist/static/styles.css
-          cp football_analyzer/static/app.js football_analyzer/dist/static/app.js
-          touch football_analyzer/dist/.nojekyll
-          if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=$(date +%s)" -o football_analyzer/dist/data/snapshot.json; then
-            echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /."
-            echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
+          # Bundle Stock War Room (/) from repo docs/
+          mkdir -p _pages_dist
+          cp -R docs/. _pages_dist/
+          rm -f _pages_dist/.DS_Store
+          touch _pages_dist/.nojekyll
+
+          # Preserve live Football (/football/) dashboard & snapshot
+          mkdir -p _pages_dist/football/static _pages_dist/football/data
+          cp football_analyzer/static/index.html _pages_dist/football/index.html
+          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
+          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
+          TS=$(date +%s)
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
+            if ! curl -fsSL "${BASE_PAGES_URL}/data/snapshot.json?t=${TS}" -o _pages_dist/football/data/snapshot.json; then
+              echo "Warning: unable to fetch live football snapshot.json; skipping Pages deploy to avoid clobbering /football/."
+              echo "pages_ready=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
           fi
-          curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o football_analyzer/dist/manifest.json || true
-          curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o football_analyzer/dist/icon.svg || true
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
+            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
+          fi
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
+            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
+          fi
 
           # Ensure /racing/ static files & updated post_race_review are bundled
-          mkdir -p football_analyzer/dist/racing/static football_analyzer/dist/racing/data
-          cp racing_analyzer/static/index.html football_analyzer/dist/racing/index.html
-          cp racing_analyzer/static/app.js football_analyzer/dist/racing/static/app.js
-          cp football_analyzer/static/styles.css football_analyzer/dist/racing/static/styles.css
+          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
+          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
+          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
+          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
 
-          if [ ! -f football_analyzer/dist/racing/data/racing_snapshot.json ]; then
-            curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)" \
-              -o football_analyzer/dist/racing/data/racing_snapshot.json || true
+          if [ ! -f _pages_dist/racing/data/racing_snapshot.json ]; then
+            curl -fsSL "${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=${TS}" \
+              -o _pages_dist/racing/data/racing_snapshot.json || true
           fi
 
           if [ -f racing_analyzer/data/post_race_review.json ]; then
-            cp racing_analyzer/data/post_race_review.json football_analyzer/dist/racing/data/post_race_review.json
+            cp racing_analyzer/data/post_race_review.json _pages_dist/racing/data/post_race_review.json
             python3 - <<'PY'
           import json
           from pathlib import Path
 
-          snap_p = Path("football_analyzer/dist/racing/data/racing_snapshot.json")
+          snap_p = Path("_pages_dist/racing/data/racing_snapshot.json")
           rev_p = Path("racing_analyzer/data/post_race_review.json")
           if snap_p.exists() and rev_p.exists():
               try:
@@ -204,12 +216,7 @@ jobs:
           PY
           fi
 
-          # Bundle Stock War Room (/stocks/) from repo docs/
-          mkdir -p football_analyzer/dist/stocks
-          cp -R docs/. football_analyzer/dist/stocks/
-          rm -f football_analyzer/dist/stocks/.DS_Store
-
-          if [ -f football_analyzer/dist/racing/data/racing_snapshot.json ]; then
+          if [ -f _pages_dist/racing/data/racing_snapshot.json ]; then
             echo "pages_ready=true" >> "${GITHUB_OUTPUT}"
           else
             echo "Racing snapshot unavailable; skipping Pages deploy."
@@ -224,7 +231,7 @@ jobs:
         if: steps.pages.outputs.pages_ready == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: football_analyzer/dist
+          path: _pages_dist
 
   deploy-pages:
     needs: racing-sync

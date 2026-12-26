@@ -50,7 +50,11 @@ jobs:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
           WINDOW_MINUTES: ${{ inputs.window_minutes || '90' }}
         run: |
-          LIVE_SNAP_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data/snapshot.json"
+          BASE_PAGES_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          LIVE_SNAP_URL="${BASE_PAGES_URL}/football/data/snapshot.json"
+          if ! curl -fsSLI "${LIVE_SNAP_URL}" >/dev/null 2>&1; then
+            LIVE_SNAP_URL="${BASE_PAGES_URL}/data/snapshot.json"
+          fi
           python football_analyzer/lineup_updater.py \
             --live-url "${LIVE_SNAP_URL}" \
             --snapshot football_analyzer/dist/data/snapshot.json \
@@ -60,29 +64,35 @@ jobs:
       - name: Prepare Unified Pages Bundle (Only When Changed)
         if: steps.lineup.outputs.changed == 'true'
         run: |
-          mkdir -p football_analyzer/dist/static football_analyzer/dist/data
-          cp football_analyzer/static/index.html football_analyzer/dist/index.html
-          cp football_analyzer/static/styles.css football_analyzer/dist/static/styles.css
-          cp football_analyzer/static/app.js football_analyzer/dist/static/app.js
-          touch football_analyzer/dist/.nojekyll
+          rm -rf _pages_dist
+          mkdir -p _pages_dist
+          cp -R docs/. _pages_dist/
+          rm -f _pages_dist/.DS_Store
+          touch _pages_dist/.nojekyll
+
+          # Bundle updated /football/ dashboard & snapshot
+          mkdir -p _pages_dist/football/static _pages_dist/football/data
+          cp football_analyzer/static/index.html _pages_dist/football/index.html
+          cp football_analyzer/static/styles.css _pages_dist/football/static/styles.css
+          cp football_analyzer/static/app.js _pages_dist/football/static/app.js
+          cp football_analyzer/dist/data/snapshot.json _pages_dist/football/data/snapshot.json
           BASE_PAGES_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
-          curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o football_analyzer/dist/manifest.json || true
-          curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o football_analyzer/dist/icon.svg || true
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/manifest.json" -o _pages_dist/football/manifest.json; then
+            curl -fsSL "${BASE_PAGES_URL}/manifest.json" -o _pages_dist/football/manifest.json || true
+          fi
+          if ! curl -fsSL "${BASE_PAGES_URL}/football/icon.svg" -o _pages_dist/football/icon.svg; then
+            curl -fsSL "${BASE_PAGES_URL}/icon.svg" -o _pages_dist/football/icon.svg || true
+          fi
 
           # Preserve live /racing/ dashboard & racing_snapshot.json so racing never breaks
-          mkdir -p football_analyzer/dist/racing/static football_analyzer/dist/racing/data
-          cp racing_analyzer/static/index.html football_analyzer/dist/racing/index.html
-          cp racing_analyzer/static/app.js football_analyzer/dist/racing/static/app.js
-          cp football_analyzer/static/styles.css football_analyzer/dist/racing/static/styles.css
+          mkdir -p _pages_dist/racing/static _pages_dist/racing/data
+          cp racing_analyzer/static/index.html _pages_dist/racing/index.html
+          cp racing_analyzer/static/app.js _pages_dist/racing/static/app.js
+          cp football_analyzer/static/styles.css _pages_dist/racing/static/styles.css
           LIVE_RACE_URL="${BASE_PAGES_URL}/racing/data/racing_snapshot.json?t=$(date +%s)"
-          curl -fsSL "${LIVE_RACE_URL}" -o football_analyzer/dist/racing/data/racing_snapshot.json || true
+          curl -fsSL "${LIVE_RACE_URL}" -o _pages_dist/racing/data/racing_snapshot.json || true
           LIVE_REVIEW_URL="${BASE_PAGES_URL}/racing/data/post_race_review.json?t=$(date +%s)"
-          curl -fsSL "${LIVE_REVIEW_URL}" -o football_analyzer/dist/racing/data/post_race_review.json || true
-
-          # Bundle Stock War Room (/stocks/) from repo docs/
-          mkdir -p football_analyzer/dist/stocks
-          cp -R docs/. football_analyzer/dist/stocks/
-          rm -f football_analyzer/dist/stocks/.DS_Store
+          curl -fsSL "${LIVE_REVIEW_URL}" -o _pages_dist/racing/data/post_race_review.json || true
 
       - name: Commit Updated Snapshot Only If Diff Exists
         if: steps.lineup.outputs.changed == 'true'
@@ -106,7 +116,7 @@ jobs:
         if: steps.lineup.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: football_analyzer/dist
+          path: _pages_dist
 
   deploy-pages:
     needs: lineup-update

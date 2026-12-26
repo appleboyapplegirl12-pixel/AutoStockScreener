@@ -70,16 +70,16 @@ jobs:
           pip install -r requirements.txt
           pip install lxml
 
-      - name: Build Football Dashboard (/)
+      - name: Build Football Dashboard (/football/)
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
-        run: python football_analyzer/build_static_site.py --refresh --output football_analyzer/dist
+        run: python football_analyzer/build_static_site.py --refresh --output _pages_dist/football
 
       - name: Build HKJC Horse Racing Dashboard (/racing/)
         continue-on-error: true
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
-        run: python racing_analyzer/build_static_site.py --refresh --max-meetings 16 --output football_analyzer/dist/racing
+        run: python racing_analyzer/build_static_site.py --refresh --max-meetings 16 --output _pages_dist/racing
 
       - name: Persist Racing Pre-Race Snapshots & Review Data
         run: |
@@ -102,11 +102,12 @@ jobs:
             echo "No changes in racing snapshots or post-race review; skipping commit."
           fi
 
-      - name: Bundle Stock War Room (/stocks/)
+      - name: Bundle Stock War Room (/)
         run: |
-          mkdir -p football_analyzer/dist/stocks
-          cp -R docs/. football_analyzer/dist/stocks/
-          rm -f football_analyzer/dist/stocks/.DS_Store
+          mkdir -p _pages_dist
+          cp -R docs/. _pages_dist/
+          rm -f _pages_dist/.DS_Store
+          touch _pages_dist/.nojekyll
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -114,7 +115,7 @@ jobs:
       - name: Upload unified GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: football_analyzer/dist
+          path: _pages_dist
 
       - name: Upload cached data for Telegram job
         uses: actions/upload-artifact@v4
@@ -170,7 +171,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/?r=${{ github.run_id }}
+          DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/football/?r=${{ github.run_id }}
           MIN_EV: ${{ inputs.min_ev || '0.06' }}
         run: python football_analyzer/telegram_notifier.py --min-ev "${MIN_EV}"
 
