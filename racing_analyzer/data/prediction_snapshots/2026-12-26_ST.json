@@ -10,7 +10,7 @@
   "model_version": "v2.2 (Weather & Track Conditions + Bayesian Shrinkage + Anchor Risk Guards + Discounted Harville)",
   "first_captured_at": "2026-12-26 11:45 HKT",
   "updated_at": "2026-12-26 12:15 HKT",
-  "locked": false,
+  "locked": true,
   "live_odds_available": true,
   "live_odds_open_races": 11,
   "weather_track_summary": {
@@ -49,7 +49,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 2,
         "horse_name": "萬里雲",
@@ -510,7 +510,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 6,
         "horse_name": "東方魅影",
@@ -973,7 +973,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 2,
         "horse_name": "紫荊傳令",
@@ -1304,7 +1304,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 1,
         "horse_name": "超加加",
@@ -1767,7 +1767,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 1,
         "horse_name": "千杯不醉",
@@ -2230,7 +2230,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 1,
         "horse_name": "八玲瓏",
@@ -2693,7 +2693,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 13,
         "horse_name": "精明選擇",
@@ -3135,7 +3135,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 4,
         "horse_name": "阿米之光",
@@ -3599,7 +3599,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 5,
         "horse_name": "牽旺富星",
@@ -4062,7 +4062,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 1,
         "horse_name": "重新出發",
@@ -4526,7 +4526,7 @@
       "value_picks_count": 1,
       "first_captured_at": "2026-12-26 11:45 HKT",
       "captured_at": "2026-12-26 12:15 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 13,
         "horse_name": "美麗大獎",
