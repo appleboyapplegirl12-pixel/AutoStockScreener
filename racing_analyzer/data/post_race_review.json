@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "generated_at": "2026-12-26 23:25 HKT",
+  "generated_at": "2026-12-27 18:40 HKT",
   "config": {
     "model_weight": 0.35,
     "min_ev": 0.05,
@@ -17,7 +17,7 @@
     "meetings_settled": 1,
     "races_settled": 11,
     "runners_settled": 146,
-    "pending_meetings_count": 0,
+    "pending_meetings_count": 1,
     "banker_wins": 1,
     "banker_win_rate": 0.0909,
     "banker_places": 5,
@@ -1656,5 +1656,20 @@
       "kelly_profit": -0.06
     }
   ],
-  "pending_snapshots": []
+  "pending_snapshots": [
+    {
+      "date": "2026-12-29",
+      "weekday": "星期二",
+      "venue": "跑馬地",
+      "venue_code": "HV",
+      "races_count": 9,
+      "live_odds_available": false,
+      "live_odds_open_races": 0,
+      "first_captured_at": "2026-12-27 18:40 HKT",
+      "updated_at": "2026-12-27 18:40 HKT",
+      "locked": false,
+      "safe_anchors_count": 1,
+      "value_picks_count": 0
+    }
+  ]
 }
