@@ -84,7 +84,7 @@
       .replace(/^HKEX:/i, "")
       .trim();
     if (!raw) return "";
-    return `HKEX:${raw}`;
+    return normalizeTradingViewSymbol(`HKEX:${raw}`);
   }
 
   function esc(str) {
@@ -263,8 +263,11 @@
   function normalizeTradingViewSymbol(raw) {
     const s = String(raw || "").trim().toUpperCase();
     if (!s) return "";
-    const hkMatch = s.match(/^0*(\d{1,5})\.HK$/);
-    if (hkMatch) return `HKEX:${hkMatch[1]}`;
+    const hkMatch = s.match(/^(?:HKEX:)?0*(\d{1,5})\.HK$|^HKEX:0*(\d{1,5})$/);
+    if (hkMatch) {
+      const digits = hkMatch[1] || hkMatch[2];
+      return `HKEX:${digits}`;
+    }
     return s;
   }
 
@@ -301,6 +304,13 @@
     return normalizeTradingViewSymbol(fallbackTicker);
   }
 
+  function isIOSDevice() {
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    const platform = (typeof navigator !== "undefined" && navigator.platform) || "";
+    const maxTouch = (typeof navigator !== "undefined" && navigator.maxTouchPoints) || 0;
+    return /iP(ad|hone|od)/i.test(ua) || (platform === "MacIntel" && maxTouch > 1);
+  }
+
   function fallbackCopyText(text) {
     if (typeof document === "undefined") return false;
     let ta = null;
@@ -322,10 +332,7 @@
       ta.style.fontSize = "16px"; // prevent iOS Safari auto-zoom
       document.body.appendChild(ta);
 
-      const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
-      const platform = (typeof navigator !== "undefined" && navigator.platform) || "";
-      const maxTouch = (typeof navigator !== "undefined" && navigator.maxTouchPoints) || 0;
-      const isIOS = /iP(ad|hone|od)/i.test(ua) || (platform === "MacIntel" && maxTouch > 1);
+      const isIOS = isIOSDevice();
 
       if (isIOS) {
         ta.contentEditable = "true";
@@ -374,12 +381,15 @@
     const cleanSym = normalizeTradingViewSymbol(symbol);
     const targetWebUrl =
       webUrl && webUrl !== "#" ? webUrl : buildTradingViewWebUrl(cleanSym);
+    const isIOS = isIOSDevice();
+    const fallbackDelayMs = isIOS ? 2200 : 1000;
+    const delayLabel = isIOS ? "約 2 秒" : "1 秒";
 
     const copied = cleanSym ? await copyTextToClipboard(cleanSym) : false;
     if (copied) {
-      showToast(`📋 已複製 ${cleanSym}，正嘗試開啟 TradingView App（1 秒後未開啟自動轉網頁版）`, 3600);
+      showToast(`📋 已複製 ${cleanSym}，正嘗試開啟 TradingView App（${delayLabel}後未開啟自動轉網頁版）`, 3600);
     } else if (cleanSym) {
-      showToast(`📈 正嘗試開啟 TradingView：${cleanSym}（1 秒後未開啟自動轉網頁版）`, 3600);
+      showToast(`📈 正嘗試開啟 TradingView：${cleanSym}（${delayLabel}後未開啟自動轉網頁版）`, 3600);
     } else {
       showToast("📈 正嘗試開啟 TradingView...", 3200);
     }
@@ -388,6 +398,7 @@
 
     let settled = false;
     let fallbackTimer = null;
+    const startedAt = Date.now();
 
     const cleanup = () => {
       if (fallbackTimer) {
@@ -407,7 +418,7 @@
     };
 
     const onVisibilityChange = () => {
-      if (document.hidden) markAppOpened();
+      if (document.hidden || document.visibilityState === "hidden") markAppOpened();
     };
 
     activeTvCleanup = cleanup;
@@ -416,7 +427,11 @@
     window.addEventListener("blur", markAppOpened);
 
     fallbackTimer = setTimeout(() => {
-      if (settled || document.hidden) {
+      const elapsed = Date.now() - startedAt;
+      const pageHidden = document.hidden || document.visibilityState === "hidden";
+      const lostFocus = typeof document.hasFocus === "function" && !document.hasFocus();
+      const drifted = elapsed > fallbackDelayMs + 800;
+      if (settled || pageHidden || lostFocus || drifted) {
         cleanup();
         return;
       }
@@ -426,7 +441,7 @@
       if (!win) {
         window.location.href = targetWebUrl;
       }
-    }, 1000);
+    }, fallbackDelayMs);
 
     // Attempt to open TradingView native app
     window.location.href = "tradingview://";
@@ -1175,7 +1190,7 @@
               strike: ref.strike,
               premium: ref.last_price,
               dte: ref.dte,
-              iv: (sc && sc.iv_pct) || 45,
+              iv: (ref && (ref.iv_pct ?? ref.ivPct)) || 45,
             };
           }
         } else {
@@ -1328,7 +1343,6 @@
 
       grid.innerHTML = bearCands
         .map((s, i) => {
-          const displayCode = String(s.displayCode || String(s.ticker || "").replace(/\.HK$/i, "")).trim();
           const closeNum = Number(s.close);
           const slNum = s.stopLoss != null ? Number(s.stopLoss) : null;
           const stopUpPct =
@@ -1364,7 +1378,7 @@
                 <div>💧 近 20 日均成交額：<b>${esc(turnoverText)}</b></div>
               </div>
               <div class="rc-actions">
-                <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" onclick="return window.openTradingViewWithCopy('HKEX:${esc(displayCode)}', this.href);" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+                <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
               </div>
             </div>
           `;
@@ -1385,8 +1399,6 @@
     grid.innerHTML = cands
       .map((s, i) => {
         const g = s.hkOptionGuide;
-        const displayCode = String(s.displayCode || String(s.ticker || "").replace(/\.HK$/i, "")).trim();
-        const tvUrl = s.tvUrl || `https://www.tradingview.com/chart/?symbol=HKEX:${encodeURIComponent(displayCode)}`;
         const stopPct =
           s.stopLossPct != null && Number.isFinite(Number(s.stopLossPct))
             ? Number(s.stopLossPct)
@@ -1442,7 +1454,7 @@
               ${settlementLine}
             </div>
             <div class="rc-actions">
-              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" onclick="return window.openTradingViewWithCopy('HKEX:${esc(displayCode)}', this.href);" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
             </div>
           </div>
         `;

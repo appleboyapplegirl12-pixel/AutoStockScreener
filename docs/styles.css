@@ -905,9 +905,17 @@ body {
 /* Tab 3: Simulator */
 .sim-layout {
   display: grid;
-  grid-template-columns: 370px 1fr;
+  grid-template-columns: 370px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
+}
+
+.sim-layout > *,
+.sim-controls,
+.sim-visuals,
+.chart-card,
+.scenario-card {
+  min-width: 0;
 }
 
 .sim-head {
@@ -960,7 +968,7 @@ body {
 
 .form-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 16px;
 }
@@ -1049,7 +1057,7 @@ body {
 
 .kpi-cards-4 {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -1058,6 +1066,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .kpi-title {
@@ -1151,6 +1160,8 @@ body {
 
 .table-scroll {
   overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
 }
 
 .scenario-table {
@@ -1198,13 +1209,13 @@ body {
 /* Responsive */
 @media (max-width: 1040px) {
   .analyzer-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .sim-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .kpi-cards-4 {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
