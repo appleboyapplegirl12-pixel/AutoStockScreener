@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 _pages_dist/
+# Prevent stray root-level /data/ (e.g. legacy untracked data/archives/2026-12-16/) from accidental commit;
+# docs/data/ and racing_analyzer/data/ are unaffected by this root-anchored rule.
+/data/

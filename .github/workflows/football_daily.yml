@@ -42,8 +42,9 @@ permissions:
   contents: write
 
 # GitHub Pages 根目錄 / 已交由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅刷新足球／賽馬數據、持久化快照與推送 Telegram
+# 與 racing_review.yml / racing_archive.yml 共用 racing-data-sync 防止同時 push racing_analyzer/data/* 衝突
 concurrency:
-  group: "football-racing-data"
+  group: "racing-data-sync"
   cancel-in-progress: false
 
 jobs:
@@ -101,8 +102,25 @@ jobs:
             echo "No changes in racing snapshots or post-race review; skipping commit."
           fi
 
-      # 已停用此 workflow 嘅 GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
-      # 足球／賽馬靜態頁請交由獨立 FootballAnalyzer repo 發布。
+      # 已停用此 workflow 嘅本 repo GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
+      # 如已設定 FOOTBALL_ANALYZER_TOKEN，則主動發送 repository_dispatch 通知外部 FootballAnalyzer repo 同步重建 Pages。
+      - name: Trigger FootballAnalyzer Pages Sync (Optional Cross-Repo Dispatch)
+        env:
+          SYNC_TOKEN: ${{ secrets.FOOTBALL_ANALYZER_TOKEN }}
+          TARGET_OWNER: ${{ github.repository_owner }}
+          TARGET_REPO: ${{ vars.RACING_PAGES_REPO || 'FootballAnalyzer' }}
+        run: |
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "未設定 secrets.FOOTBALL_ANALYZER_TOKEN，略過觸發 ${TARGET_OWNER}/${TARGET_REPO} Pages 同步。"
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${SYNC_TOKEN}" \
+            "https://api.github.com/repos/${TARGET_OWNER}/${TARGET_REPO}/dispatches" \
+            -d "{\"event_type\":\"sync-quant-pages\",\"client_payload\":{\"source_repo\":\"${GITHUB_REPOSITORY}\",\"workflow\":\"football_daily\",\"run_id\":\"${GITHUB_RUN_ID}\"}}"
+          echo "已觸發 ${TARGET_OWNER}/${TARGET_REPO} repository_dispatch (sync-quant-pages)。"
+
       - name: Upload cached data for Telegram job
         uses: actions/upload-artifact@v4
         with:
