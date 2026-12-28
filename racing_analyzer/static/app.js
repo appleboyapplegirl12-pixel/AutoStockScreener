@@ -1178,6 +1178,265 @@ function renderExoticSection(race, liveMap) {
     </div>`;
 }
 
+const MIN_REVIEW_TIER_SAMPLE = 5;
+const MIN_REVIEW_EV_SAMPLE = 5;
+const MIN_COMBO_HISTORICAL_LOSSES = 2;
+const HOT_LOSS_ORDER = ["PRICE_TRAP", "PACE_LOCK", "WEIGHT_TAX", "CHAOS_FIELD"];
+const PRIORITY_LOSS_COMBOS = new Set(["PRICE_TRAP+WEIGHT_TAX", "PRICE_TRAP+CHAOS_FIELD"]);
+
+function _getReviewDataJS() {
+  return POST_RACE_REVIEW || RACING_DATA?.post_race_review || null;
+}
+
+function _canonicalLossPairJS(a, b) {
+  const arr = [String(a), String(b)].sort((x, y) => {
+    const ix = HOT_LOSS_ORDER.indexOf(x);
+    const iy = HOT_LOSS_ORDER.indexOf(y);
+    return (ix === -1 ? 99 : ix) - (iy === -1 ? 99 : iy) || x.localeCompare(y);
+  });
+  return `${arr[0]}+${arr[1]}`;
+}
+
+function classifyReviewTierJS(race, bk, liveMap = {}) {
+  if (!bk) return "C";
+  if (bk.is_overbet_no_edge || bk.gate_status === "OVERBET_NO_EDGE") return "C";
+  if (Number(bk.downgrade_count || 0) >= 2) return "C";
+  if (bk.is_safe_anchor) {
+    const effWp = Number(bk.blended_win_prob ?? bk.win_prob ?? 0);
+    const bMargin = Number(bk.blended_margin ?? 0);
+    const scoreMargin = Number(bk.margin_over_2nd ?? 0);
+    return (effWp >= 0.25 || bMargin >= 0.08 || scoreMargin >= 5.0) ? "S" : "A";
+  }
+  const hasLiveEvPick = Object.values(liveMap || {}).some(
+    (v) => Number(v?.ev) >= 0.05 && Number(v?.odd) >= 1.8 && Number(v?.odd) <= 25.0
+  );
+  const hasRunnerEvPick = (race?.runners || []).some(
+    (r) => !isRunnerScratchedJS(r) && Number(r.live_ev) >= 0.05 && Number(r.live_win_odds) >= 1.8 && Number(r.live_win_odds) <= 25.0
+  );
+  const flagsLen = (bk.anchor_risk_flags || []).length;
+  if (hasLiveEvPick || hasRunnerEvPick || (race?.competitiveness === "重心分明" && flagsLen <= 1)) {
+    return "B";
+  }
+  return "C";
+}
+
+function getTierReviewStatsJS(tier) {
+  const t = ["S", "A", "B", "C"].includes(tier) ? tier : "C";
+  const rev = _getReviewDataJS();
+  const row = (rev?.tier_breakdown || []).find((x) => x.tier === t) || RACING_DATA?.review_insights?.tiers?.[t] || {};
+  const races = Number(row.races || 0);
+  const sufficient = races >= MIN_REVIEW_TIER_SAMPLE;
+  const winRate = Number(row.banker_win_rate || 0);
+  const placeRate = Number(row.banker_place_rate || 0);
+  const qpRate = Number(row.qp_rate || 0);
+  const bkRoi = Number(row.banker_flat_roi_pct || 0);
+  if (sufficient) {
+    const roiStr = `${bkRoi >= 0 ? "+" : ""}${bkRoi.toFixed(0)}%`;
+    const tone = bkRoi >= 0 ? "tag-emerald" : "tag-slate";
+    return {
+      tier: t,
+      races,
+      sufficient: true,
+      winRate,
+      placeRate,
+      qpRate,
+      bkRoi,
+      compactText: `歷史(${races}場) 獨贏${(winRate * 100).toFixed(0)}%・位${(placeRate * 100).toFixed(0)}%・ROI ${roiStr}`,
+      badgeHtml: `<span class="tag ${tone}" title="累計賽後檢討表現（post_race_review.json）">📊 ${esc(t)}級歷史(${races}場) 獨贏${(winRate * 100).toFixed(0)}%・位${(placeRate * 100).toFixed(0)}%・ROI ${esc(roiStr)}</span>`,
+    };
+  }
+  return {
+    tier: t,
+    races,
+    sufficient: false,
+    winRate,
+    placeRate,
+    qpRate,
+    bkRoi,
+    compactText: `樣本累積中(${races}/${MIN_REVIEW_TIER_SAMPLE}場)`,
+    badgeHtml: `<span class="tag tag-slate" title="此評級累計結算未滿 ${MIN_REVIEW_TIER_SAMPLE} 場，標示為樣本累積中">📊 ${esc(t)}級歷史：樣本累積中 (${races}/${MIN_REVIEW_TIER_SAMPLE}場)</span>`,
+  };
+}
+
+function getEvBucketKeyJS(ev) {
+  const v = Number(ev);
+  if (!Number.isFinite(v) || v < 0) return "neg";
+  if (v < 0.05) return "low";
+  if (v < 0.12) return "mid";
+  if (v < 0.25) return "high";
+  return "ultra";
+}
+
+function getEvReviewStatsJS(ev) {
+  const key = getEvBucketKeyJS(ev);
+  const rev = _getReviewDataJS();
+  const row = (rev?.ev_breakdown || []).find((x) => x.key === key) || RACING_DATA?.review_insights?.ev_buckets?.[key] || {};
+  const count = Number(row.count || 0);
+  const sufficient = count >= MIN_REVIEW_EV_SAMPLE;
+  const winPct = Number(row.actual_win_pct || 0);
+  const placePct = Number(row.actual_place_pct || 0);
+  const flatRoi = Number(row.flat_roi_pct || 0);
+  if (sufficient) {
+    const roiStr = `${flatRoi >= 0 ? "+" : ""}${flatRoi.toFixed(0)}%`;
+    return {
+      key,
+      count,
+      sufficient: true,
+      winPct,
+      placePct,
+      flatRoi,
+      shortText: `歷史(${count}注) 勝${winPct.toFixed(0)}%・位${placePct.toFixed(0)}%・ROI ${roiStr}`,
+    };
+  }
+  return {
+    key,
+    count,
+    sufficient: false,
+    winPct,
+    placePct,
+    flatRoi,
+    shortText: `樣本累積中(${count}/${MIN_REVIEW_EV_SAMPLE}注)`,
+  };
+}
+
+function buildReviewLossStatsJS() {
+  const rev = _getReviewDataJS();
+  const causes = {};
+  for (const x of rev?.hot_banker_loss_breakdown || []) {
+    if (x?.code) causes[x.code] = x;
+  }
+  const combos = {};
+  const preCombos = RACING_DATA?.review_insights?.loss_combos;
+  if (preCombos && typeof preCombos === "object") {
+    for (const [k, v] of Object.entries(preCombos)) {
+      combos[k] = { ...v };
+    }
+  } else {
+    for (const day of rev?.daily_reviews || []) {
+      for (const r of day?.races || []) {
+        const hl = r?.hot_banker_loss;
+        const list = Array.from(new Set((hl?.causes || []).filter((c) => HOT_LOSS_ORDER.includes(c))));
+        if (list.length < 2) continue;
+        for (let i = 0; i < list.length; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            const pk = _canonicalLossPairJS(list[i], list[j]);
+            if (!combos[pk]) combos[pk] = { pair_key: pk, win_losses: 0, place_losses: 0 };
+            combos[pk].win_losses += 1;
+            if (hl?.missed_place) combos[pk].place_losses += 1;
+          }
+        }
+      }
+    }
+  }
+  return { causes, combos };
+}
+
+function deriveBankerRiskCodesJS(race, bk, liveMap = {}) {
+  if (!bk) return [];
+  const codes = new Set();
+  const dgCodes = new Set(bk.downgrade_codes || []);
+  const flagsText = [
+    ...(bk.anchor_risk_flags || []),
+    ...(bk.downgrade_conditions || []).map((c) => c?.label || ""),
+  ].join(" ");
+  const runner = (race?.runners || []).find((r) => Number(r.horse_no) === Number(bk.horse_no)) || {};
+  const lv = liveMap?.[bk.horse_no] || null;
+  const effOdd = Number(lv?.odd ?? bk.live_win_odds ?? runner.live_win_odds ?? 0) || null;
+  const effEv = lv?.ev ?? bk.live_ev ?? runner.live_ev ?? null;
+  const rawWp = Number(bk.win_prob ?? runner.win_prob ?? 0);
+  const modelFair = Number(bk.model_fair_win_odds) || (rawWp > 0 ? +(1 / Math.max(rawWp, 0.005)).toFixed(2) : null);
+
+  if (
+    bk.is_overbet_no_edge ||
+    bk.gate_status === "OVERBET_NO_EDGE" ||
+    (effOdd !== null && effOdd < 1.8) ||
+    (effOdd !== null && modelFair !== null && effOdd < modelFair * 0.78) ||
+    (effOdd !== null && effOdd <= 4.5 && effEv !== null && Number(effEv) <= -0.10)
+  ) {
+    codes.add("PRICE_TRAP");
+  }
+  if (
+    dgCodes.has("PACE_LOCK") ||
+    dgCodes.has("SCRATCHING_PACE_SHIFT") ||
+    dgCodes.has("SLOW_PACE_DISADVANTAGE") ||
+    dgCodes.has("SCRATCHED_PACE_IMPACT") ||
+    flagsText.includes("步速")
+  ) {
+    codes.add("PACE_LOCK");
+  }
+  const effW = Number(runner.effective_weight ?? runner.weight ?? 0);
+  if (
+    dgCodes.has("WEIGHT_TAX") ||
+    dgCodes.has("WEIGHT_OR_CLASS_RISE") ||
+    Boolean(runner.post_win_heavy_weight) ||
+    (Number.isFinite(effW) && effW >= 131) ||
+    /(重磅|加磅|加分|升班|負重)/.test(flagsText)
+  ) {
+    codes.add("WEIGHT_TAX");
+  }
+  const debutants = Number(race?.debutants_count ?? 0);
+  const startsCnt = bk.starts_count ?? runner.starts_count;
+  const liveEnt = Number(race?.live_entropy ?? 0);
+  if (
+    dgCodes.has("CHAOS_FIELD") ||
+    dgCodes.has("MULTI_DEBUTANTS") ||
+    debutants >= 3 ||
+    (startsCnt != null && Number(startsCnt) < 3) ||
+    liveEnt >= 0.945 ||
+    /(新馬|混戰|少賽經驗)/.test(flagsText)
+  ) {
+    codes.add("CHAOS_FIELD");
+  }
+  return HOT_LOSS_ORDER.filter((c) => codes.has(c));
+}
+
+function evaluateSoftRiskAdvisoryJS(race, bk, liveMap = {}) {
+  const activeCodes = deriveBankerRiskCodesJS(race, bk, liveMap);
+  const { causes, combos } = buildReviewLossStatsJS();
+  const matched = [];
+  if (activeCodes.length >= 2) {
+    for (let i = 0; i < activeCodes.length; i++) {
+      for (let j = i + 1; j < activeCodes.length; j++) {
+        const pk = _canonicalLossPairJS(activeCodes[i], activeCodes[j]);
+        const isPriority = PRIORITY_LOSS_COMBOS.has(pk);
+        const hist = combos[pk] || {};
+        const winLosses = Number(hist.win_losses || 0);
+        const placeLosses = Number(hist.place_losses || 0);
+        if (isPriority || winLosses >= MIN_COMBO_HISTORICAL_LOSSES) {
+          matched.push({ pair_key: pk, isPriority, winLosses, placeLosses });
+        }
+      }
+    }
+  }
+  if (!matched.length) {
+    return { triggered: false, activeCodes, matched: [], badgeText: "", detailText: "" };
+  }
+  matched.sort((a, b) => b.winLosses - a.winLosses || (b.isPriority ? 1 : 0) - (a.isPriority ? 1 : 0));
+  const top = matched[0];
+  const comboStr = activeCodes.join(" + ");
+  const evParts = [];
+  if (top.winLosses > 0) {
+    evParts.push(`歷史同組合倒灶 ${top.winLosses} 場（失位 ${top.placeLosses} 場）`);
+  }
+  const cBits = activeCodes
+    .map((c) => causes[c])
+    .filter((x) => Number(x?.win_losses || 0) > 0)
+    .map((x) => `${x.code} ${x.win_losses}場(${Number(x.share_pct || 0).toFixed(0)}%)`);
+  if (cBits.length) evParts.push(`累計敗因：${cBits.join(" / ")}`);
+
+  const recommendation = "避開重注獨贏，改輕注位置Q或觀望";
+  return {
+    triggered: true,
+    severity: activeCodes.includes("PRICE_TRAP") ? "high" : "medium",
+    activeCodes,
+    matched,
+    badgeText: `⚠️ 軟性風控：${comboStr}｜避開重注獨贏`,
+    detailText: evParts.length
+      ? `${evParts.join("；")}｜軟性風控：${recommendation}`
+      : `歷史樣本累積中｜高風險疊加（${comboStr}），軟性風控：${recommendation}`,
+  };
+}
+
 function renderRaceDetail(raceNo) {
   const race = RACING_DATA.races.find((r) => r.race_no === raceNo) || RACING_DATA.races[0];
   if (!race) return;
@@ -1206,7 +1465,8 @@ function renderRaceDetail(raceNo) {
              .slice(0, 3)
              .map(([hno, v]) => {
                const rr = race.runners.find((x) => x.horse_no === Number(hno));
-               return `<b>#${hno} ${esc(rr?.horse_name)}</b> @${v.odd.toFixed(1)} (EV ${signedPct(v.ev, 1)} | 凱利 ${v.kellyPct.toFixed(1)}%)`;
+               const evHist = getEvReviewStatsJS(v.ev);
+               return `<b>#${hno} ${esc(rr?.horse_name)}</b> @${v.odd.toFixed(1)} (EV ${signedPct(v.ev, 1)} | 凱利 ${v.kellyPct.toFixed(1)}% · <span class="text-muted">${esc(evHist.shortText)}</span>)`;
              })
              .join(" ／ ")}
          </div>
@@ -1271,9 +1531,11 @@ function renderRaceDetail(raceNo) {
           ? `<b>${effW}</b><div class="text-muted" style="font-size:10px;">原${r.weight}</div>`
           : `${r.weight}`;
 
+      const evHistCell = lv && lv.ev > 0.03 ? getEvReviewStatsJS(lv.ev) : null;
       const evCell = lv
         ? `<span class="${lv.ev > 0 ? "text-pos" : "text-neg"}">${signedPct(lv.ev, 1)}</span>
-           <div class="text-muted" style="font-size:10px;">融合 ${pct(lv.blendedP)}</div>`
+           <div class="text-muted" style="font-size:10px;">融合 ${pct(lv.blendedP)}</div>
+           ${evHistCell ? `<div class="text-muted" style="font-size:9.5px;">${esc(evHistCell.shortText)}</div>` : ""}`
         : `<span class="text-muted">-</span>`;
 
       const plaNote = r.live_place_odds
@@ -1348,6 +1610,16 @@ function renderRaceDetail(raceNo) {
        </div>`
     : "";
 
+  const reviewTier = classifyReviewTierJS(race, bk, liveMap);
+  const tierStats = getTierReviewStatsJS(reviewTier);
+  const softAdv = evaluateSoftRiskAdvisoryJS(race, bk, liveMap);
+  const softAdvHtml = softAdv.triggered
+    ? `<div class="track-note-bar alert" style="margin-top:7px; margin-bottom:0; padding:6px 9px; font-size:11.5px;">
+         <b>${esc(softAdv.badgeText)}</b>
+         <div style="margin-top:2px; opacity:0.92;">${esc(softAdv.detailText)}</div>
+       </div>`
+    : "";
+
   document.getElementById("race-detail-container").innerHTML = `
     <div class="card">
       <div class="card-title" style="flex-wrap:wrap;">
@@ -1378,10 +1650,12 @@ function renderRaceDetail(raceNo) {
                   ? "⚠️ 熱膽已降級（多項風險）"
                   : "🛡️ 本場重心穩膽 (Model #1)"
           }</div>
-          <div style="font-size:18px; font-weight:800; color:${bk?.gate_status === "OVERBET_NO_EDGE" ? "var(--rose)" : "var(--gold)"}; margin:4px 0;">
-            ${bk ? `#${bk.horse_no} ${esc(bk.horse_name)}` : "-"}
-            ${bk?.confidence_tier ? `<span class="grade-badge ${_tierGradeClass(bk.confidence_tier)}" style="margin-left:6px; vertical-align:middle;">${esc(bk.confidence_tier)}</span>` : ""}
+          <div style="font-size:18px; font-weight:800; color:${bk?.gate_status === "OVERBET_NO_EDGE" ? "var(--rose)" : "var(--gold)"}; margin:4px 0; display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
+            <span>${bk ? `#${bk.horse_no} ${esc(bk.horse_name)}` : "-"}</span>
+            <span class="grade-badge ${_tierGradeClass(reviewTier)}">${esc(reviewTier)}級</span>
+            ${bk?.confidence_tier && bk.confidence_tier !== reviewTier ? `<span class="tag tag-slate">閘控 ${esc(bk.confidence_tier)}</span>` : ""}
           </div>
+          <div style="margin:4px 0 6px;">${tierStats.badgeHtml}</div>
           <div class="text-muted" style="font-size:12px;">
             ${bk ? `評分 ${bk.score}（領先次名 +${bk.margin_over_2nd}）｜ 獨贏 ${pct(bk.blended_win_prob ?? bk.win_prob)}（公平 ${bk.fair_win_odds}）｜ 位置 ${pct(bk.blended_place_prob ?? bk.place_prob)}` : ""}
           </div>
@@ -1397,6 +1671,7 @@ function renderRaceDetail(raceNo) {
               ? `<div class="tags-row" style="margin-top:5px;">${bk.downgrade_conditions.map((c) => `<span class="tag tag-amber">${esc(c.label)}</span>`).join("")}</div>`
               : ""
           }
+          ${softAdvHtml}
         </div>
         <div class="rec-card dark">
           <div class="kpi-label">💎 潛力冷腳 / 變倍黑馬</div>
@@ -1487,11 +1762,22 @@ function renderBestBets() {
         : isSafe
           ? `穩膽 #${idx + 1}`
           : (b.confidence_tier ? `降級 ${b.confidence_tier}` : `參考 #${idx + 1}`);
+      const matchedRace = (RACING_DATA.races || []).find((r) => Number(r.race_no) === Number(b.race_no)) || {};
+      const liveMapB = computeBlendedMarketForRace(matchedRace);
+      const revTierB = classifyReviewTierJS(matchedRace, b, liveMapB);
+      const tierStatsB = getTierReviewStatsJS(revTierB);
+      const softAdvB = evaluateSoftRiskAdvisoryJS(matchedRace, b, liveMapB);
       const legRepHtml = b.legs_replacement_note
         ? `<div class="tags-row" style="margin-top:2px;"><span class="tag tag-sky">🔄 ${esc(b.legs_replacement_note)}</span></div>`
         : "";
       const flagsHtml = flags.length
         ? `<div class="tags-row" style="margin-top:2px;">${flags.map((f) => `<span class="tag tag-amber">⚠️ ${esc(f)}</span>`).join("")}</div>`
+        : "";
+      const softAdvBHtml = softAdvB.triggered
+        ? `<div class="track-note-bar alert" style="margin-top:6px; margin-bottom:4px; padding:6px 9px; font-size:11px;">
+             <b>${esc(softAdvB.badgeText)}</b>
+             <div style="margin-top:2px; opacity:0.92;">${esc(softAdvB.detailText)}</div>
+           </div>`
         : "";
       return `
       <div class="fixture-card ${isSafe ? "has-value" : ""}">
@@ -1507,13 +1793,14 @@ function renderBestBets() {
           <div>
             <div style="font-size:17px; font-weight:800; color:${isSafe ? "var(--gold)" : "var(--text)"};">${isSafe ? "🛡️" : "⚠️"} #${b.horse_no} ${esc(b.horse_name)}</div>
             <div class="text-muted" style="font-size:11.5px;">${b.distance}米 · ${esc(b.race_class)}${b.going ? ` · ${esc(b.going)}` : ""} · ${esc(b.pace_type)}${liveOddsLine}</div>
-            <div style="margin-top:4px;">${safetyBadge}</div>
+            <div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px; align-items:center;">${safetyBadge}${tierStatsB.badgeHtml}</div>
           </div>
           <div style="text-align:right;">
             <div class="text-pos" style="font-size:15px; font-weight:800;">${wpLabel} ${pct(wpShow)}</div>
             <div class="text-muted" style="font-size:11.5px;">位置 ${pct(ppShow)} · 公平 ${b.fair_win_odds}</div>
           </div>
         </div>
+        ${softAdvBHtml}
         ${legRepHtml}
         ${flagsHtml}
         <div class="value-banner neutral">
@@ -2335,6 +2622,7 @@ async function fetchLiveRacingOddsFromWorker() {
             cache: "no-store",
             headers: {
               "Content-Type": "application/json",
+              "X-Normalize-Scratchings": "1",
             },
             body: JSON.stringify({
               operationName: "sp4e_racing_pmPool",

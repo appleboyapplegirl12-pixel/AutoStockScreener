@@ -555,7 +555,7 @@ class TestRacingModelV2(unittest.TestCase):
             r1 = save_prediction_snapshot(analyzed_no_odds, recent_results=[], snapshots_dir=snap_dir, now_hkt=pre_race_dt)
             self.assertTrue(r1["saved"])
             self.assertEqual(r1["reason"], "created")
-            snaps = load_all_prediction_snapshots(snap_dir)
+            snaps = load_all_prediction_snapshots(snap_dir, archives_dir=None)
             self.assertEqual(len(snaps), 1)
             first_ts = snaps[0]["first_captured_at"]
             self.assertFalse(snaps[0]["live_odds_available"])
@@ -569,7 +569,7 @@ class TestRacingModelV2(unittest.TestCase):
             )
             self.assertTrue(r2["saved"])
             self.assertEqual(r2["reason"], "updated_pre_race")
-            snaps2 = load_all_prediction_snapshots(snap_dir)
+            snaps2 = load_all_prediction_snapshots(snap_dir, archives_dir=None)
             self.assertTrue(snaps2[0]["live_odds_available"])
             self.assertEqual(snaps2[0]["first_captured_at"], first_ts)
             r1_banker_before = snaps2[0]["races"][0]["banker"]["horse_no"]
@@ -583,7 +583,7 @@ class TestRacingModelV2(unittest.TestCase):
             )
             self.assertFalse(r3["saved"])
             self.assertEqual(r3["reason"], "preserved_existing_snapshot")
-            snaps3 = load_all_prediction_snapshots(snap_dir)
+            snaps3 = load_all_prediction_snapshots(snap_dir, archives_dir=None)
             self.assertTrue(snaps3[0]["live_odds_available"])
 
             # 4. Mid-meeting after R1 post time: R1 is frozen even if incoming banker changes
@@ -596,7 +596,7 @@ class TestRacingModelV2(unittest.TestCase):
                 snapshots_dir=snap_dir,
                 now_hkt=r1_post_dt + timedelta(minutes=10),
             )
-            snaps4 = load_all_prediction_snapshots(snap_dir)
+            snaps4 = load_all_prediction_snapshots(snap_dir, archives_dir=None)
             self.assertTrue(snaps4[0]["races"][0]["locked"])
             self.assertEqual(snaps4[0]["races"][0]["banker"]["horse_no"], r1_banker_before)
 
@@ -1716,6 +1716,203 @@ class TestRacingModelV2(unittest.TestCase):
             self.assertIn("PACE_LOCK", joined)
             self.assertIn("WEIGHT_TAX", joined)
             self.assertIn("CHAOS_FIELD", joined)
+
+    def test_post_race_review_insights_soft_risk_advisory_and_review_url_fix(self) -> None:
+        from post_race_review import (
+            attach_review_insights_to_meeting,
+            build_review_insights_index,
+            evaluate_banker_soft_risk_advisory,
+        )
+        from telegram_notifier import (
+            _build_review_dashboard_url,
+            _normalize_racing_dashboard_url,
+            build_post_race_review_messages,
+        )
+
+        # Synthetic cumulative post_race_review fixture matching 2026-12-26 schema
+        review_fixture = {
+            "ok": True,
+            "has_settled_reviews": True,
+            "latest_settled_date": "2026-12-26",
+            "cumulative": {
+                "meetings_settled": 1,
+                "races_settled": 11,
+                "hot_banker_losses": 7,
+                "hot_banker_place_losses": 3,
+                "banker_win_rate": 0.0909,
+                "banker_place_rate": 0.4545,
+                "banker_3legs_q_rate": 0.1818,
+                "banker_3legs_qp_rate": 0.2727,
+                "value_bets": 6,
+                "flat_profit": -6.0,
+                "flat_roi_pct": -100.0,
+                "kelly_final_bankroll": 97.61,
+                "kelly_roi_pct": -2.39,
+                "kelly_max_drawdown_pct": 2.39,
+            },
+            "tier_breakdown": [
+                {"tier": "S", "races": 2, "banker_win_rate": 0.0, "banker_place_rate": 0.0, "q_rate": 0.0, "qp_rate": 0.0, "banker_flat_roi_pct": -100.0},
+                {"tier": "A", "races": 0, "banker_win_rate": 0.0, "banker_place_rate": 0.0, "q_rate": 0.0, "qp_rate": 0.0, "banker_flat_roi_pct": 0.0},
+                {"tier": "B", "races": 6, "banker_win_rate": 0.1667, "banker_place_rate": 0.6667, "q_rate": 0.1667, "qp_rate": 0.3333, "banker_flat_roi_pct": -30.0},
+                {"tier": "C", "races": 3, "banker_win_rate": 0.3333, "banker_place_rate": 0.3333, "q_rate": 0.3333, "qp_rate": 0.3333, "banker_flat_roi_pct": 20.0},
+            ],
+            "ev_breakdown": [
+                {"key": "neg", "bucket": "< 0%（負EV）", "count": 113, "actual_win_pct": 9.73, "actual_place_pct": 23.89, "flat_roi_pct": -9.12},
+                {"key": "low", "bucket": "0% ~ +5%", "count": 3, "actual_win_pct": 0.0, "actual_place_pct": 33.3, "flat_roi_pct": -100.0},
+                {"key": "mid", "bucket": "+5% ~ +12%", "count": 5, "actual_win_pct": 20.0, "actual_place_pct": 60.0, "flat_roi_pct": 45.0},
+                {"key": "high", "bucket": "+12% ~ +25%", "count": 10, "actual_win_pct": 10.0, "actual_place_pct": 30.0, "flat_roi_pct": -20.0},
+                {"key": "ultra", "bucket": "≥ +25%（高值博）", "count": 2, "actual_win_pct": 0.0, "actual_place_pct": 0.0, "flat_roi_pct": -100.0},
+            ],
+            "hot_banker_loss_breakdown": [
+                {"code": "PRICE_TRAP", "win_losses": 7, "place_losses": 3, "primary_count": 7, "share_pct": 100.0},
+                {"code": "PACE_LOCK", "win_losses": 0, "place_losses": 0, "primary_count": 0, "share_pct": 0.0},
+                {"code": "WEIGHT_TAX", "win_losses": 4, "place_losses": 2, "primary_count": 0, "share_pct": 57.1},
+                {"code": "CHAOS_FIELD", "win_losses": 4, "place_losses": 2, "primary_count": 0, "share_pct": 57.1},
+            ],
+            "daily_reviews": [
+                {
+                    "date": "2026-12-26",
+                    "weekday": "星期六",
+                    "venue": "沙田",
+                    "races_settled": 11,
+                    "races_total": 11,
+                    "summary": {"banker_wins": 1, "banker_places": 5},
+                    "races": [
+                        {"race_no": 1, "hot_banker_loss": {"causes": ["PRICE_TRAP", "WEIGHT_TAX", "CHAOS_FIELD"], "missed_place": True}},
+                        {"race_no": 3, "hot_banker_loss": {"causes": ["PRICE_TRAP", "WEIGHT_TAX"], "missed_place": False}},
+                        {"race_no": 5, "hot_banker_loss": {"causes": ["PRICE_TRAP", "CHAOS_FIELD"], "missed_place": True}},
+                    ],
+                }
+            ],
+        }
+
+        # 1. Tier & EV sample-size gating (<5 -> 樣本累積中; >=5 -> historical hit/ROI)
+        idx = build_review_insights_index(review_fixture)
+        self.assertFalse(idx["tiers"]["S"]["sufficient"])
+        self.assertIn("樣本累積中", idx["tiers"]["S"]["summary_text"])
+        self.assertFalse(idx["tiers"]["A"]["sufficient"])
+        self.assertIn("樣本累積中", idx["tiers"]["A"]["compact_text"])
+        self.assertTrue(idx["tiers"]["B"]["sufficient"])
+        self.assertIn("67%", idx["tiers"]["B"]["summary_text"])
+        self.assertIn("-30%", idx["tiers"]["B"]["summary_text"])
+        self.assertFalse(idx["ev_buckets"]["low"]["sufficient"])
+        self.assertIn("樣本累積中", idx["ev_buckets"]["low"]["compact_text"])
+        self.assertTrue(idx["ev_buckets"]["mid"]["sufficient"])
+        self.assertIn("+45%", idx["ev_buckets"]["mid"]["compact_text"])
+        self.assertEqual(idx["loss_combos"]["PRICE_TRAP+WEIGHT_TAX"]["win_losses"], 2)
+        self.assertEqual(idx["loss_combos"]["PRICE_TRAP+CHAOS_FIELD"]["win_losses"], 2)
+
+        # 2. Soft risk advisory triggers on PRICE_TRAP + WEIGHT_TAX and PRICE_TRAP + CHAOS_FIELD
+        race_pw = {
+            "race_no": 1,
+            "debutants_count": 0,
+            "competitiveness": "重心分明",
+            "runners": [{"horse_no": 1, "win_prob": 0.25, "effective_weight": 133, "post_win_heavy_weight": True}],
+        }
+        bk_pw = {
+            "horse_no": 1,
+            "horse_name": "負重熱膽",
+            "win_prob": 0.25,
+            "live_win_odds": 1.6,
+            "gate_status": "OVERBET_NO_EDGE",
+            "is_overbet_no_edge": True,
+            "downgrade_codes": ["WEIGHT_TAX"],
+            "anchor_risk_flags": ["上仗贏馬後負重磅／大幅加分"],
+        }
+        adv_pw = evaluate_banker_soft_risk_advisory(race_pw, bk_pw, review_data=review_fixture)
+        self.assertTrue(adv_pw["triggered"])
+        self.assertEqual(adv_pw["severity"], "high")
+        self.assertIn("PRICE_TRAP", adv_pw["active_codes"])
+        self.assertIn("WEIGHT_TAX", adv_pw["active_codes"])
+        self.assertIn("避開重注獨贏", adv_pw["badge_text"])
+        self.assertIn("歷史同組合倒灶 2 場", adv_pw["detail_text"])
+
+        race_pc = {
+            "race_no": 2,
+            "debutants_count": 4,
+            "competitiveness": "新馬混戰",
+            "runners": [{"horse_no": 2, "win_prob": 0.24, "effective_weight": 122, "starts_count": 2}],
+        }
+        bk_pc = {
+            "horse_no": 2,
+            "horse_name": "新馬低水膽",
+            "win_prob": 0.24,
+            "live_win_odds": 1.7,
+            "is_overbet_no_edge": True,
+            "downgrade_codes": ["CHAOS_FIELD"],
+            "starts_count": 2,
+        }
+        adv_pc = evaluate_banker_soft_risk_advisory(race_pc, bk_pc, review_data=review_fixture)
+        self.assertTrue(adv_pc["triggered"])
+        self.assertIn("CHAOS_FIELD", adv_pc["active_codes"])
+        self.assertIn("避開重注獨贏", adv_pc["badge_text"])
+
+        # Clean banker with fair value odds and no stacked risk does NOT trigger soft risk advisory
+        race_clean = {
+            "race_no": 3,
+            "debutants_count": 0,
+            "competitiveness": "重心分明",
+            "runners": [{"horse_no": 5, "win_prob": 0.30, "effective_weight": 124, "starts_count": 8}],
+        }
+        bk_clean = {
+            "horse_no": 5,
+            "horse_name": "合理穩膽",
+            "win_prob": 0.30,
+            "live_win_odds": 3.5,
+            "live_ev": 0.05,
+            "is_safe_anchor": True,
+            "gate_status": "PASS",
+            "downgrade_codes": [],
+            "starts_count": 8,
+        }
+        adv_clean = evaluate_banker_soft_risk_advisory(race_clean, bk_clean, review_data=review_fixture)
+        self.assertFalse(adv_clean["triggered"])
+
+        # 3. attach_review_insights_to_meeting enriches metadata without modifying runner win_prob
+        meeting_stub = {
+            "races": [
+                {
+                    **race_pw,
+                    "recommendations": {"banker": dict(bk_pw)},
+                }
+            ],
+            "best_bets": [{"race_no": 1, "horse_no": 1, "horse_name": "負重熱膽"}],
+        }
+        attach_review_insights_to_meeting(meeting_stub, review_fixture)
+        self.assertEqual(meeting_stub["races"][0]["runners"][0]["win_prob"], 0.25)
+        self.assertTrue(meeting_stub["races"][0]["recommendations"]["soft_risk_advisory"]["triggered"])
+        self.assertTrue(meeting_stub["best_bets"][0]["soft_risk_advisory"]["triggered"])
+        self.assertIn("樣本累積中", meeting_stub["best_bets"][0]["tier_history"]["compact_text"])
+
+        # 4. Telegram GitHub Pages #review URL 404 fix
+        legacy_url = "https://appleboyapplegirl12-pixel.github.io/AutoStockScreener/racing/?r=998877"
+        fixed_review_url = _build_review_dashboard_url(legacy_url)
+        self.assertEqual(
+            fixed_review_url,
+            "https://appleboyapplegirl12-pixel.github.io/FootballAnalyzer/racing/index.html?r=998877&tab=review#review",
+        )
+        self.assertEqual(
+            _build_review_dashboard_url("https://appleboyapplegirl12-pixel.github.io/FootballAnalyzer/racing"),
+            "https://appleboyapplegirl12-pixel.github.io/FootballAnalyzer/racing/index.html?tab=review#review",
+        )
+        self.assertEqual(
+            _normalize_racing_dashboard_url(legacy_url),
+            "https://appleboyapplegirl12-pixel.github.io/FootballAnalyzer/racing/index.html?r=998877",
+        )
+        import html as _html
+        tg_rev_msgs = build_post_race_review_messages(dashboard_url=legacy_url, review_data=review_fixture)
+        self.assertIn(_html.escape(fixed_review_url), tg_rev_msgs[0])
+
+        # 5. Static frontend & workflow regression assertions
+        app_js = (BASE_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('"X-Normalize-Scratchings": "1"', app_js)
+        self.assertIn("樣本累積中", app_js)
+        self.assertIn("避開重注獨贏", app_js)
+        for wf_name in ("racing_archive.yml", "racing_review.yml", "football_daily.yml"):
+            wf_path = BASE_DIR.parent / ".github" / "workflows" / wf_name
+            if wf_path.exists():
+                wf_txt = wf_path.read_text(encoding="utf-8")
+                self.assertNotIn("${{ github.event.repository.name }}/racing/", wf_txt)
 
 
 if __name__ == "__main__":

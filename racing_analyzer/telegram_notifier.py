@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import html
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     import requests
@@ -23,7 +25,10 @@ from data_fetcher import load_racecard, load_recent_results
 from hkjc_racing_odds import enrich_meeting_with_live_odds, load_live_odds_cache
 from models import analyze_full_meeting
 from post_race_review import (
+    _find_ev_bucket_key,
+    attach_review_insights_to_meeting,
     build_and_save_post_race_review,
+    build_review_insights_index,
     load_last_review_notified_date,
     load_post_race_review,
     mark_review_notified_date,
@@ -55,9 +60,48 @@ def _chunk_telegram_lines(lines: list[str], limit: int = 3800) -> list[str]:
     return chunks
 
 
+def _normalize_racing_dashboard_url(url: str | None) -> str | None:
+    """
+    Normalize a GitHub Pages racing dashboard URL so Telegram buttons never hit 404:
+    - Redirects legacy `/AutoStockScreener/racing...` (where Pages only serves stocks `docs/`)
+      to `/{RACING_PAGES_REPO}/racing/...` (default `FootballAnalyzer`).
+    - Ensures path ends with `/index.html` (avoiding bare `/racing` directory redirects).
+    """
+    if not url or not str(url).strip():
+        return None
+    raw = str(url).strip()
+    parts = urlsplit(raw)
+    path = parts.path or "/"
+    pages_repo = (os.environ.get("RACING_PAGES_REPO") or "FootballAnalyzer").strip().strip("/")
+    if parts.netloc.lower().endswith(".github.io") and pages_repo:
+        path = re.sub(r"^/AutoStockScreener(?=/racing(?:/|$))", f"/{pages_repo}", path, flags=re.IGNORECASE)
+    if path.endswith("/racing"):
+        path = f"{path}/index.html"
+    elif path.endswith("/"):
+        path = f"{path}index.html"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _build_review_dashboard_url(url: str | None, tab: str = "review") -> str | None:
+    """
+    Build a reliable GitHub Pages URL for the Post-Race Review tab:
+    normalizes path to `.../racing/index.html`, preserves query params (e.g. `r=<run_id>`),
+    adds `tab=review` (survives redirects / Telegram in-app browser), and sets `#review`.
+    """
+    norm = _normalize_racing_dashboard_url(url)
+    if not norm:
+        return None
+    parts = urlsplit(norm)
+    q_pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "tab"]
+    q_pairs.append(("tab", tab))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q_pairs), tab))
+
+
 def _append_url_hash(url: str | None, fragment: str) -> str | None:
     if not url:
         return None
+    if fragment == "review":
+        return _build_review_dashboard_url(url, tab="review")
     base = url.split("#", 1)[0]
     return f"{base}#{fragment}"
 
@@ -79,16 +123,22 @@ def build_racing_telegram_messages(
     if not races:
         return []
 
+    rev_data = load_post_race_review()
+    attach_review_insights_to_meeting(analyzed, rev_data)
+    review_insights = analyzed.get("review_insights") or build_review_insights_index(rev_data)
+    ev_buckets_idx = review_insights.get("ev_buckets") or {}
+
     m = analyzed.get("meeting", {})
     now_hkt = datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT")
+    norm_dash_url = _normalize_racing_dashboard_url(dashboard_url)
 
     lines: list[str] = [
         f"🏇 <b>HKJC 香港賽馬量化排位簡報</b>",
         f"📅 賽日：<b>{_esc(m.get('date'))} {_esc(m.get('weekday'))} · {_esc(m.get('venue'))}</b>（共 {len(races)} 場）",
         f"🕒 更新：<code>{_esc(now_hkt)}</code>",
     ]
-    if dashboard_url:
-        lines.append(f"📱 <a href=\"{_esc(dashboard_url)}\">打開手機版香港賽馬 Dashboard（睇天氣賽道／步速圖／算 EV）</a>")
+    if norm_dash_url:
+        lines.append(f"📱 <a href=\"{_esc(norm_dash_url)}\">打開手機版香港賽馬 Dashboard（睇天氣賽道／步速圖／算 EV）</a>")
 
     wt = analyzed.get("weather_track") or {}
     w_info = wt.get("weather") or {}
@@ -163,9 +213,11 @@ def build_racing_telegram_messages(
         for idx, vp in enumerate(live_picks[:4], 1):
             pla_s = f" / 位置 @{vp['place_odds']:.1f}" if vp.get("place_odds") else ""
             drop_s = f" 🔥落飛-{vp['odds_drop_value']:.0f}%" if vp.get("odds_drop_value") else ""
+            ev_bkt_info = ev_buckets_idx.get(_find_ev_bucket_key(float(vp.get("ev") or 0.0))) or {}
+            ev_hist_s = f" ｜ 📊 {_esc(ev_bkt_info['compact_text'])}" if ev_bkt_info.get("compact_text") else ""
             lines.append(
                 f"{idx}. <b>R{vp['race_no']} #{vp['horse_no']} {_esc(vp['horse_name'])}</b> "
-                f"獨贏 @{vp['win_odds']:.1f}{pla_s} ｜ <b>EV +{vp['ev']*100:.1f}%</b> ｜ 凱利 {vp['kelly_pct']:.1f}%{drop_s}"
+                f"獨贏 @{vp['win_odds']:.1f}{pla_s} ｜ <b>EV +{vp['ev']*100:.1f}%</b> ｜ 凱利 {vp['kelly_pct']:.1f}%{drop_s}{ev_hist_s}"
             )
 
     lines.append("")
@@ -179,11 +231,20 @@ def build_racing_telegram_messages(
                 if b.get("gate_status") == "OVERBET_NO_EDGE"
                 else (" ⚠️多項降級風險" if b.get("gate_status") == "DOWNGRADED_MULTI_RISK" else "")
             )
+            tier_code = b.get("review_tier") or "C"
+            tier_hist = b.get("tier_history") or {}
+            tier_hist_s = f" ｜ 📊 {tier_code}級 {_esc(tier_hist.get('compact_text', ''))}" if tier_hist.get("compact_text") else ""
+            soft_adv = b.get("soft_risk_advisory") or {}
+            soft_adv_note = (
+                f"\n   {_esc(soft_adv['badge_text'])}"
+                if soft_adv.get("triggered") and soft_adv.get("badge_text")
+                else ""
+            )
             leg_note = f"\n   🔄 {_esc(b['legs_replacement_note'])}" if b.get("legs_replacement_note") else ""
             lines.append(
                 f"{idx}. <b>R{b['race_no']} {_esc(b['race_name'])}</b> ({_esc(b['post_time'])} HKT, {b['distance']}m, {_esc(b.get('competitiveness', ''))}){review_tag}{gate_tag}\n"
                 f"   🛡️ 重心膽：<b>#{b['horse_no']} {_esc(b['horse_name'])}</b> "
-                f"(獨贏 {b['win_prob']*100:.0f}% / 位置 {b['place_prob']*100:.0f}% / 公平 {b['fair_win_odds']})\n"
+                f"(獨贏 {b['win_prob']*100:.0f}% / 位置 {b['place_prob']*100:.0f}% / 公平 {b['fair_win_odds']}){tier_hist_s}{soft_adv_note}\n"
                 f"   🎯 {_esc(b['legs_str'])}{leg_note}"
             )
 
@@ -204,15 +265,17 @@ def build_racing_telegram_messages(
         scr_nos = r.get("scratched_nos") or []
         scr_note = f" ｜ 🚫退出#{','.join(str(x) for x in scr_nos)}" if scr_nos else ""
         review_prefix = "⚠️原膽退出需重審｜候補 " if rec.get("needs_review") else ""
+        soft_r = rec.get("soft_risk_advisory") or {}
+        soft_r_tag = f" ｜ ⚠️軟性風控({'+'.join(soft_r.get('active_codes') or [])}:避重注獨贏)" if soft_r.get("triggered") else ""
         leg_rep = f"\n  🔄 {_esc(rec['legs_replacement_note'])}" if rec.get("legs_replacement_note") else ""
         lines.append(
             f"• <b>R{r['race_no']}</b> ({_esc(r['post_time'])}, {r['distance']}m{going_note}, {_esc(r['pace']['type'])}{comp_str}{scr_note})\n"
-            f"  🛡️ {review_prefix}<b>#{bk['horse_no']} {_esc(bk['horse_name'])}</b> ({bk['win_prob']*100:.0f}%){dk_str}\n"
+            f"  🛡️ {review_prefix}<b>#{bk['horse_no']} {_esc(bk['horse_name'])}</b> ({bk['win_prob']*100:.0f}%){dk_str}{_esc(soft_r_tag)}\n"
             f"  🎯 {_esc(rec.get('banker_legs_str', ''))}{qp_str}{leg_rep}"
         )
 
     if include_review_snippet:
-        rev = load_post_race_review()
+        rev = rev_data
         if rev and rev.get("has_settled_reviews"):
             latest_day = (rev.get("daily_reviews") or [None])[0]
             cum = rev.get("cumulative") or {}
@@ -262,7 +325,7 @@ def build_post_race_review_messages(
     ds = target.get("summary") or {}
     cum = rev.get("cumulative") or {}
     n_races = int(target.get("races_settled") or 0)
-    review_url = _append_url_hash(dashboard_url, "review")
+    review_url = _build_review_dashboard_url(dashboard_url)
     now_hkt = datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT")
     going_s = f" · {target['going']}" if target.get("going") else ""
 
@@ -443,7 +506,7 @@ def main() -> None:
         elif not token or not chat_id:
             print("未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，跳過發送賽前簡報。")
         else:
-            ok = send_telegram_messages(msgs, token, chat_id, dashboard_url=url)
+            ok = send_telegram_messages(msgs, token, chat_id, dashboard_url=_normalize_racing_dashboard_url(url))
             if not ok:
                 sys.exit(1)
             print(f"已成功發送 {len(msgs)} 則香港賽馬 Telegram 簡報。")
@@ -480,7 +543,7 @@ def main() -> None:
             review_msgs,
             token,
             chat_id,
-            dashboard_url=_append_url_hash(url, "review"),
+            dashboard_url=_build_review_dashboard_url(url),
             button_text="📋 打開手機版賽後檢討分頁",
         )
         if not ok:

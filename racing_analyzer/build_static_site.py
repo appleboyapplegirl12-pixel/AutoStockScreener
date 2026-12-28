@@ -22,7 +22,11 @@ from hkjc_racing_odds import (
     save_live_odds_cache,
 )
 from models import analyze_full_meeting
-from post_race_review import build_and_save_post_race_review, save_prediction_snapshot
+from post_race_review import (
+    attach_review_insights_to_meeting,
+    build_and_save_post_race_review,
+    save_prediction_snapshot,
+)
 from race_day_archive import sync_race_day_archive
 from weather_track import (
     compile_weather_track_summary,
@@ -114,6 +118,7 @@ def export_racing_site(output_dir: Path, refresh: bool = False, max_meetings: in
     snap_save_res = archive_res.get("pre_race_result") or save_prediction_snapshot(analyzed, recent_results=results)
     post_race_review = build_and_save_post_race_review(recent_results=results)
     analyzed["post_race_review"] = post_race_review
+    attach_review_insights_to_meeting(analyzed, post_race_review)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     static_out = output_dir / "static"

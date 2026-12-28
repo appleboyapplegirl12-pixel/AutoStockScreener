@@ -80,6 +80,14 @@ HOT_BANKER_LOSS_LABELS: dict[str, str] = {
 HOT_BANKER_MAX_ODDS = 4.5
 MIN_BANKER_FAIR_RATIO = 0.78
 
+MIN_TIER_SAMPLE = 5
+MIN_EV_SAMPLE = 5
+MIN_COMBO_HISTORICAL_LOSSES = 2
+PRIORITY_HIGH_FREQ_LOSS_COMBOS: tuple[tuple[str, str], ...] = (
+    ("PRICE_TRAP", "WEIGHT_TAX"),
+    ("PRICE_TRAP", "CHAOS_FIELD"),
+)
+
 
 def _now_hkt() -> datetime:
     return datetime.now(HKT)
@@ -1852,6 +1860,7 @@ def review_for_date(
                 snap = json.loads(snap_p.read_text(encoding="utf-8"))
                 if isinstance(snap, dict):
                     snap["post_race_review"] = review
+                    attach_review_insights_to_meeting(snap, review)
                     _atomic_write_json(snap_p, snap, compact=True)
             except Exception:
                 pass
@@ -1896,6 +1905,400 @@ def mark_review_notified_date(meeting_date: str, path: Path = REVIEW_NOTIFIED_PA
         },
         compact=False,
     )
+
+
+def _canonical_loss_pair(c1: str, c2: str) -> tuple[str, str]:
+    order = {code: idx for idx, code in enumerate(HOT_BANKER_LOSS_ORDER)}
+    pair = sorted((str(c1), str(c2)), key=lambda x: (order.get(x, 99), x))
+    return pair[0], pair[1]
+
+
+def build_review_insights_index(
+    review_data: dict[str, Any] | None,
+    min_tier_sample: int = MIN_TIER_SAMPLE,
+    min_ev_sample: int = MIN_EV_SAMPLE,
+) -> dict[str, Any]:
+    """
+    Build a read-only lookup index from `post_race_review.json` for pre-race UI cards
+    and Telegram briefings (tier hit-rate/ROI, EV bucket hit-rate/ROI, and hot-banker
+    loss cause / pair frequencies). Never alters model weights or probabilities.
+    """
+    rev = review_data if isinstance(review_data, dict) else {}
+    cum = rev.get("cumulative") or {}
+    has_settled = bool(rev.get("has_settled_reviews")) and int(cum.get("races_settled") or 0) > 0
+
+    tier_map: dict[str, dict[str, Any]] = {}
+    tier_by_code = {str(t.get("tier") or ""): t for t in (rev.get("tier_breakdown") or []) if isinstance(t, dict)}
+    for t in TIER_ORDER:
+        row = tier_by_code.get(t) or {}
+        races = int(row.get("races") or 0)
+        sufficient = races >= min_tier_sample
+        win_rate = float(row.get("banker_win_rate") or 0.0)
+        place_rate = float(row.get("banker_place_rate") or 0.0)
+        q_rate = float(row.get("q_rate") or 0.0)
+        qp_rate = float(row.get("qp_rate") or 0.0)
+        bk_roi = float(row.get("banker_flat_roi_pct") or 0.0)
+        val_bets = int(row.get("value_bets") or 0)
+        val_roi = float(row.get("value_flat_roi_pct") or 0.0)
+        if sufficient:
+            summary_text = (
+                f"歷史 {races} 場｜獨贏 {win_rate * 100:.0f}%・位置 {place_rate * 100:.0f}%"
+                f"・位Q {qp_rate * 100:.0f}%・膽ROI {bk_roi:+.0f}%"
+            )
+            compact_text = f"歷史({races}場): 獨贏{win_rate * 100:.0f}% / 位{place_rate * 100:.0f}% / ROI {bk_roi:+.0f}%"
+        else:
+            summary_text = f"樣本累積中（已結算 {races}/{min_tier_sample} 場）"
+            compact_text = f"樣本累積中({races}/{min_tier_sample}場)"
+        tier_map[t] = {
+            "tier": t,
+            "label": TIER_LABELS[t],
+            "races": races,
+            "min_sample": min_tier_sample,
+            "sufficient": sufficient,
+            "banker_win_rate": round(win_rate, 4),
+            "banker_place_rate": round(place_rate, 4),
+            "q_rate": round(q_rate, 4),
+            "qp_rate": round(qp_rate, 4),
+            "banker_flat_roi_pct": round(bk_roi, 2),
+            "value_bets": val_bets,
+            "value_flat_roi_pct": round(val_roi, 2),
+            "summary_text": summary_text,
+            "compact_text": compact_text,
+        }
+
+    ev_map: dict[str, dict[str, Any]] = {}
+    ev_by_key = {str(e.get("key") or ""): e for e in (rev.get("ev_breakdown") or []) if isinstance(e, dict)}
+    for bkt in EV_BUCKETS:
+        k = str(bkt["key"])
+        row = ev_by_key.get(k) or {}
+        cnt = int(row.get("count") or 0)
+        sufficient = cnt >= min_ev_sample
+        win_pct = float(row.get("actual_win_pct") or 0.0)
+        place_pct = float(row.get("actual_place_pct") or 0.0)
+        flat_roi = float(row.get("flat_roi_pct") or 0.0)
+        if sufficient:
+            summary_text = f"歷史 {cnt} 注｜勝 {win_pct:.1f}%・位 {place_pct:.1f}%・ROI {flat_roi:+.1f}%"
+            compact_text = f"EV區間({cnt}注): 勝{win_pct:.0f}%/位{place_pct:.0f}%/ROI {flat_roi:+.0f}%"
+        else:
+            summary_text = f"樣本累積中（已結算 {cnt}/{min_ev_sample} 注）"
+            compact_text = f"樣本累積中({cnt}/{min_ev_sample}注)"
+        ev_map[k] = {
+            "key": k,
+            "bucket": str(row.get("bucket") or bkt["label"]),
+            "count": cnt,
+            "min_sample": min_ev_sample,
+            "sufficient": sufficient,
+            "actual_win_pct": round(win_pct, 2),
+            "actual_place_pct": round(place_pct, 2),
+            "flat_roi_pct": round(flat_roi, 2),
+            "summary_text": summary_text,
+            "compact_text": compact_text,
+        }
+
+    loss_causes: dict[str, dict[str, Any]] = {}
+    loss_by_code = {
+        str(x.get("code") or ""): x
+        for x in (rev.get("hot_banker_loss_breakdown") or [])
+        if isinstance(x, dict)
+    }
+    for code in HOT_BANKER_LOSS_ORDER:
+        row = loss_by_code.get(code) or {}
+        loss_causes[code] = {
+            "code": code,
+            "label": HOT_BANKER_LOSS_LABELS[code],
+            "win_losses": int(row.get("win_losses") or 0),
+            "place_losses": int(row.get("place_losses") or 0),
+            "primary_count": int(row.get("primary_count") or 0),
+            "share_pct": float(row.get("share_pct") or 0.0),
+        }
+
+    # Count pair-level co-occurrence of loss causes across all settled races
+    pair_acc: dict[str, dict[str, Any]] = {}
+    for day in rev.get("daily_reviews") or []:
+        if not isinstance(day, dict):
+            continue
+        for race_rec in day.get("races") or []:
+            if not isinstance(race_rec, dict):
+                continue
+            hl = race_rec.get("hot_banker_loss") or {}
+            causes = [c for c in (hl.get("causes") or []) if c in HOT_BANKER_LOSS_LABELS]
+            uniq = list(dict.fromkeys(causes))
+            if len(uniq) < 2:
+                continue
+            missed_place = bool(hl.get("missed_place"))
+            for i in range(len(uniq)):
+                for j in range(i + 1, len(uniq)):
+                    p1, p2 = _canonical_loss_pair(uniq[i], uniq[j])
+                    pk = f"{p1}+{p2}"
+                    entry = pair_acc.setdefault(
+                        pk,
+                        {
+                            "pair_key": pk,
+                            "codes": [p1, p2],
+                            "win_losses": 0,
+                            "place_losses": 0,
+                        },
+                    )
+                    entry["win_losses"] += 1
+                    if missed_place:
+                        entry["place_losses"] += 1
+
+    for entry in pair_acc.values():
+        entry["is_high_freq"] = bool(
+            entry["win_losses"] >= MIN_COMBO_HISTORICAL_LOSSES
+            or tuple(entry["codes"]) in PRIORITY_HIGH_FREQ_LOSS_COMBOS
+        )
+
+    return {
+        "has_settled_reviews": has_settled,
+        "meetings_settled": int(cum.get("meetings_settled") or 0),
+        "races_settled": int(cum.get("races_settled") or 0),
+        "latest_settled_date": rev.get("latest_settled_date"),
+        "min_tier_sample": min_tier_sample,
+        "min_ev_sample": min_ev_sample,
+        "tiers": tier_map,
+        "ev_buckets": ev_map,
+        "loss_causes": loss_causes,
+        "loss_combos": pair_acc,
+        "total_hot_banker_losses": int(cum.get("hot_banker_losses") or 0),
+    }
+
+
+def derive_banker_pre_race_risk_codes(
+    race: dict[str, Any],
+    banker: dict[str, Any] | None,
+    live_odd: float | None = None,
+    live_ev: float | None = None,
+) -> list[str]:
+    """
+    Map a race banker's pre-race attributes, gate status, and downgrade conditions
+    into the 4 standardized hot-banker loss taxonomy codes:
+    PRICE_TRAP / PACE_LOCK / WEIGHT_TAX / CHAOS_FIELD.
+    """
+    if not banker:
+        return []
+
+    codes: set[str] = set()
+    dg_codes = {str(c) for c in (banker.get("downgrade_codes") or [])}
+    flags_text = " ".join(
+        [str(f) for f in (banker.get("anchor_risk_flags") or [])]
+        + [str((c or {}).get("label") or "") for c in (banker.get("downgrade_conditions") or [])]
+    )
+
+    # Locate full runner dict if present on race
+    bk_no = banker.get("horse_no")
+    bk_runner: dict[str, Any] = {}
+    if bk_no is not None:
+        for r in race.get("runners") or []:
+            if r.get("horse_no") is not None and int(r["horse_no"]) == int(bk_no):
+                bk_runner = r
+                break
+
+    eff_odd = _safe_float(live_odd)
+    if eff_odd is None:
+        eff_odd = _safe_float(banker.get("live_win_odds"))
+    if eff_odd is None:
+        eff_odd = _safe_float(bk_runner.get("live_win_odds"))
+
+    eff_ev = _safe_float(live_ev)
+    if eff_ev is None:
+        eff_ev = _safe_float(banker.get("live_ev"))
+    if eff_ev is None:
+        eff_ev = _safe_float(bk_runner.get("live_ev"))
+
+    model_fair = _safe_float(banker.get("model_fair_win_odds"))
+    if model_fair is None:
+        raw_wp = _safe_float(banker.get("win_prob")) or _safe_float(bk_runner.get("win_prob"))
+        if raw_wp and raw_wp > 0:
+            model_fair = round(1.0 / max(raw_wp, 0.005), 2)
+
+    # 1. PRICE_TRAP
+    if (
+        banker.get("is_overbet_no_edge")
+        or banker.get("gate_status") == "OVERBET_NO_EDGE"
+        or (eff_odd is not None and eff_odd < 1.8)
+        or (eff_odd is not None and model_fair is not None and eff_odd < model_fair * MIN_BANKER_FAIR_RATIO)
+        or (eff_odd is not None and eff_odd <= HOT_BANKER_MAX_ODDS and eff_ev is not None and eff_ev <= -0.10)
+    ):
+        codes.add("PRICE_TRAP")
+
+    # 2. PACE_LOCK
+    if (
+        "PACE_LOCK" in dg_codes
+        or "SCRATCHING_PACE_SHIFT" in dg_codes
+        or "SLOW_PACE_DISADVANTAGE" in dg_codes
+        or "SCRATCHED_PACE_IMPACT" in dg_codes
+        or "慢步速" in flags_text
+        or "步速" in flags_text
+    ):
+        codes.add("PACE_LOCK")
+
+    # 3. WEIGHT_TAX
+    eff_w = _safe_float(bk_runner.get("effective_weight"))
+    if eff_w is None:
+        eff_w = _safe_float(bk_runner.get("weight"))
+    if (
+        "WEIGHT_TAX" in dg_codes
+        or "WEIGHT_OR_CLASS_RISE" in dg_codes
+        or bool(bk_runner.get("post_win_heavy_weight"))
+        or (eff_w is not None and eff_w >= 131.0)
+        or any(tok in flags_text for tok in ("重磅", "加磅", "加分", "升班", "負重"))
+    ):
+        codes.add("WEIGHT_TAX")
+
+    # 4. CHAOS_FIELD
+    debutants = int(race.get("debutants_count") or 0)
+    starts_cnt = banker.get("starts_count")
+    if starts_cnt is None:
+        starts_cnt = bk_runner.get("starts_count")
+    live_ent = _safe_float(race.get("live_entropy"))
+    if (
+        "CHAOS_FIELD" in dg_codes
+        or "MULTI_DEBUTANTS" in dg_codes
+        or debutants >= 3
+        or (starts_cnt is not None and int(starts_cnt) < 3)
+        or (live_ent is not None and live_ent >= 0.945)
+        or any(tok in flags_text for tok in ("新馬", "混戰", "少賽經驗"))
+    ):
+        codes.add("CHAOS_FIELD")
+
+    return [c for c in HOT_BANKER_LOSS_ORDER if c in codes]
+
+
+def evaluate_banker_soft_risk_advisory(
+    race: dict[str, Any],
+    banker: dict[str, Any] | None,
+    review_data: dict[str, Any] | None = None,
+    live_odd: float | None = None,
+    live_ev: float | None = None,
+) -> dict[str, Any]:
+    """
+    Soft risk advisory (軟性風控提示) when a race's banker triggers high-frequency
+    hot-banker loss combinations (e.g. PRICE_TRAP + WEIGHT_TAX or PRICE_TRAP + CHAOS_FIELD,
+    or any active pair with >=2 cumulative losses in post_race_review.json).
+    Purely advisory — does NOT modify model weights or probabilities.
+    """
+    active_codes = derive_banker_pre_race_risk_codes(race, banker, live_odd=live_odd, live_ev=live_ev)
+    insights = build_review_insights_index(review_data)
+    loss_combos = insights.get("loss_combos") or {}
+    loss_causes = insights.get("loss_causes") or {}
+
+    matched_combos: list[dict[str, Any]] = []
+    if len(active_codes) >= 2:
+        for i in range(len(active_codes)):
+            for j in range(i + 1, len(active_codes)):
+                p1, p2 = _canonical_loss_pair(active_codes[i], active_codes[j])
+                pk = f"{p1}+{p2}"
+                hist = loss_combos.get(pk)
+                is_priority = (p1, p2) in PRIORITY_HIGH_FREQ_LOSS_COMBOS
+                hist_losses = int((hist or {}).get("win_losses") or 0)
+                hist_place_losses = int((hist or {}).get("place_losses") or 0)
+                if is_priority or hist_losses >= MIN_COMBO_HISTORICAL_LOSSES:
+                    matched_combos.append(
+                        {
+                            "pair_key": pk,
+                            "codes": [p1, p2],
+                            "is_priority": is_priority,
+                            "historical_win_losses": hist_losses,
+                            "historical_place_losses": hist_place_losses,
+                        }
+                    )
+
+    if not matched_combos:
+        return {
+            "triggered": False,
+            "severity": "none",
+            "active_codes": active_codes,
+            "matched_combos": [],
+            "badge_text": "",
+            "detail_text": "",
+            "recommendation": "",
+        }
+
+    # Sort highest historical losses first, then priority combos
+    matched_combos.sort(
+        key=lambda x: (x["historical_win_losses"], 1 if x["is_priority"] else 0),
+        reverse=True,
+    )
+    combo_display = " + ".join(active_codes)
+    top_match = matched_combos[0]
+    has_price_trap = "PRICE_TRAP" in active_codes
+    severity = "high" if has_price_trap else "medium"
+    recommendation = "避開重注獨贏，改輕注位置Q或觀望"
+
+    evidence_parts: list[str] = []
+    if top_match["historical_win_losses"] > 0:
+        evidence_parts.append(
+            f"歷史同組合倒灶 {top_match['historical_win_losses']} 場"
+            f"（失位 {top_match['historical_place_losses']} 場）"
+        )
+    cause_bits = []
+    for c in active_codes:
+        ci = loss_causes.get(c) or {}
+        if int(ci.get("win_losses") or 0) > 0:
+            cause_bits.append(f"{c} {ci['win_losses']}場({ci['share_pct']:.0f}%)")
+    if cause_bits:
+        evidence_parts.append("累計敗因：" + " / ".join(cause_bits))
+
+    if evidence_parts:
+        detail_text = f"{'；'.join(evidence_parts)}｜軟性風控：{recommendation}"
+    else:
+        detail_text = f"歷史樣本累積中｜高風險疊加（{combo_display}），軟性風控：{recommendation}"
+
+    badge_text = f"⚠️ 軟性風控：{combo_display}｜避開重注獨贏"
+
+    return {
+        "triggered": True,
+        "severity": severity,
+        "active_codes": active_codes,
+        "matched_combos": matched_combos,
+        "badge_text": badge_text,
+        "detail_text": detail_text,
+        "recommendation": recommendation,
+    }
+
+
+def attach_review_insights_to_meeting(
+    analyzed: dict[str, Any],
+    review_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Attach read-only historical review insights (tier_breakdown, ev_breakdown, soft risk advisory)
+    to an analyzed meeting dict for frontend rendering without touching model weights or scores.
+    """
+    insights = build_review_insights_index(review_data)
+    analyzed["review_insights"] = insights
+
+    by_rno: dict[int, dict[str, Any]] = {}
+    for race in analyzed.get("races") or []:
+        rec = race.get("recommendations") or {}
+        bk = rec.get("banker")
+        has_pos_ev = any(
+            (_safe_float(r.get("live_ev")) or -1.0) >= DEFAULT_MIN_EV
+            and DEFAULT_MIN_ODDS <= (_safe_float(r.get("live_win_odds")) or 0.0) <= DEFAULT_MAX_ODDS
+            for r in (race.get("runners") or [])
+            if not r.get("scratched")
+        )
+        tier, tier_label = classify_recommendation_tier(race, bk, has_positive_ev_pick=has_pos_ev)
+        tier_hist = insights["tiers"].get(tier)
+        soft_adv = evaluate_banker_soft_risk_advisory(race, bk, review_data=review_data)
+        rec["review_tier"] = tier
+        rec["review_tier_label"] = tier_label
+        rec["tier_history"] = tier_hist
+        rec["soft_risk_advisory"] = soft_adv
+        if race.get("race_no") is not None:
+            by_rno[int(race["race_no"])] = rec
+
+    for b in analyzed.get("best_bets") or []:
+        rno = b.get("race_no")
+        rec = by_rno.get(int(rno)) if rno is not None else None
+        if rec:
+            b["review_tier"] = rec.get("review_tier")
+            b["review_tier_label"] = rec.get("review_tier_label")
+            b["tier_history"] = rec.get("tier_history")
+            b["soft_risk_advisory"] = rec.get("soft_risk_advisory")
+
+    return analyzed
 
 
 def main() -> None:
