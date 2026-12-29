@@ -1,4 +1,16 @@
 {
-  "last_notified_date": "2026-12-26",
-  "notified_at": "2026-12-26 23:26 HKT"
+  "last_notified_date": "2026-12-29",
+  "notified_at": "2026-12-30 05:56 HKT",
+  "notified_dates": {
+    "2026-12-26": {
+      "notified_at": "2026-12-26 23:26 HKT",
+      "complete": true
+    },
+    "2026-12-29": {
+      "notified_at": "2026-12-30 05:56 HKT",
+      "complete": true,
+      "races_settled": 9,
+      "races_total": 9
+    }
+  }
 }
