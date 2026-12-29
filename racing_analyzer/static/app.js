@@ -2154,7 +2154,10 @@ function renderPostRaceReview() {
       </div>
     </div>
 
-    <div class="two-col">
+    <div style="margin-top:4px; margin-bottom:8px; font-size:15px; font-weight:700;">📆 逐日賽後檢討明細（點擊賽日展開／收合逐場比對）</div>
+    ${dailyCardsHtml}
+
+    <div class="two-col" style="margin-top:14px;">
       <div class="card">
         <div class="card-title">🏅 不同推薦評級實際表現（S / A / B / C）</div>
         <div class="table-wrap">
@@ -2225,9 +2228,6 @@ function renderPostRaceReview() {
            </div>`
         : ""
     }
-
-    <div style="margin-bottom:8px; font-size:15px; font-weight:700;">📆 逐日賽後檢討明細（點擊賽日展開／收合逐場比對）</div>
-    ${dailyCardsHtml}
   `;
 }
 
