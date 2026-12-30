@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "generated_at": "2026-12-30 05:55 HKT",
+  "generated_at": "2026-12-31 01:32 HKT",
   "config": {
     "model_weight": 0.35,
     "min_ev": 0.05,
@@ -17,7 +17,7 @@
     "meetings_settled": 2,
     "races_settled": 20,
     "runners_settled": 253,
-    "pending_meetings_count": 0,
+    "pending_meetings_count": 1,
     "banker_wins": 5,
     "banker_win_rate": 0.25,
     "banker_places": 9,
@@ -3097,5 +3097,20 @@
       "kelly_profit": -0.38
     }
   ],
-  "pending_snapshots": []
+  "pending_snapshots": [
+    {
+      "date": "2027-01-01",
+      "weekday": "星期五",
+      "venue": "沙田",
+      "venue_code": "ST",
+      "races_count": 11,
+      "live_odds_available": false,
+      "live_odds_open_races": 0,
+      "first_captured_at": "2026-12-31 01:32 HKT",
+      "updated_at": "2026-12-31 01:32 HKT",
+      "locked": false,
+      "safe_anchors_count": 2,
+      "value_picks_count": 0
+    }
+  ]
 }
