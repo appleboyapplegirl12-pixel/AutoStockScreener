@@ -2333,6 +2333,34 @@ console.log(JSON.stringify({{
             self.assertTrue(gql_only["is_race_day"])
             self.assertEqual(gql_only["races"][0]["post_time"], "12:30")
 
+            # Live HKJC sp4e_racing_pmPool format: MTG_20270101_0001WIN1 + START_SELL
+            def _mock_pmpool(payload: dict[str, object]) -> dict[str, object]:
+                return {
+                    "data": {
+                        "raceMeetings": [
+                            {
+                                "pmPools": [
+                                    {
+                                        "id": "MTG_20270101_0001WIN1",
+                                        "status": "START_SELL",
+                                        "sellStatus": "START_SELL",
+                                        "oddsType": "WIN",
+                                        "leg": {"number": 1, "races": [1]},
+                                        "oddsNodes": [{"combString": "01", "oddsValue": "3.6"}],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+            gql_pm_match = probe_race_day_via_graphql("2027-01-01", transport=_mock_pmpool)
+            self.assertTrue(gql_pm_match["is_race_day"])
+            self.assertEqual(gql_pm_match["date"], "2027-01-01")
+            gql_pm_off = probe_race_day_via_graphql("2026-12-31", transport=_mock_pmpool)
+            self.assertFalse(gql_pm_off["is_race_day"])
+            self.assertEqual(gql_pm_off["next_meeting_date"], "2027-01-01")
+
             rc_path2 = Path(tmpdir) / "racecard2.json"
             with patch("data_fetcher.fetch_upcoming_meeting", side_effect=RuntimeError("network down")):
                 probe_fb = probe_today_race_day(
@@ -2347,34 +2375,44 @@ console.log(JSON.stringify({{
             self.assertTrue(probe_fb["window_active"])
             self.assertEqual(probe_fb["in_window_races"], [1, 2])
 
-        # 5. Cloudflare Worker exposes X-Race-Day-Found & X-Race-Count for schedule probe
+        # 5. Cloudflare Worker exposes X-Race-Day-Found, X-Race-Count & X-Pool-Meeting-Date
         node_bin = shutil.which("node")
         worker_file = BASE_DIR.parent / "cloudflare_worker" / "hkjc_proxy_worker.js"
         if node_bin and worker_file.exists():
             js_script = f"""
 import worker from {json.dumps(worker_file.as_uri())};
 globalThis.fetch = async () => new Response(JSON.stringify({{
-  data: {{ raceMeetings: [{{ date: "2027-01-01", venueCode: "ST", races: [{{ no: 1 }}, {{ no: 2 }}] }}] }}
+  data: {{ raceMeetings: [{{ pmPools: [{{ id: "MTG_20270101_0001WIN1", status: "START_SELL", sellStatus: "START_SELL", oddsType: "WIN", oddsNodes: [{{ combString: "01", oddsValue: "3.6" }}] }}] }}] }}
 }}), {{ status: 200, headers: {{ "Content-Type": "application/json" }} }});
-const resp = await worker.fetch(new Request("https://proxy.test/", {{
+const respMatch = await worker.fetch(new Request("https://proxy.test/", {{
   method: "POST",
   headers: {{ "Content-Type": "application/json" }},
   body: JSON.stringify({{
-    variables: {{ date: "2027-01-01" }},
-    query: "query sp4e_racing_schedule($date: String) {{ raceMeetings(date: $date) {{ id date venueCode races {{ no postTime }} }} }}"
+    variables: {{ date: "2027-01-01", venueCode: "ST", raceNo: 1 }},
+    query: "query sp4e_racing_pmPool($date: String) {{ raceMeetings(date: $date) {{ pmPools {{ id }} }} }}"
+  }})
+}}), {{}});
+const respOff = await worker.fetch(new Request("https://proxy.test/", {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json" }},
+  body: JSON.stringify({{
+    variables: {{ date: "2026-12-31", venueCode: "ST", raceNo: 1 }},
+    query: "query sp4e_racing_pmPool($date: String) {{ raceMeetings(date: $date) {{ pmPools {{ id }} }} }}"
   }})
 }}), {{}});
 console.log(JSON.stringify({{
-  status: resp.status,
-  found: resp.headers.get("X-Race-Day-Found"),
-  count: resp.headers.get("X-Race-Count")
+  status: respMatch.status,
+  foundMatch: respMatch.headers.get("X-Race-Day-Found"),
+  foundOff: respOff.headers.get("X-Race-Day-Found"),
+  poolDate: respMatch.headers.get("X-Pool-Meeting-Date")
 }}));
 """
             proc = subprocess.run([node_bin, "--input-type=module", "-e", js_script], capture_output=True, text=True, check=True)
             out = json.loads(proc.stdout.strip())
             self.assertEqual(out["status"], 200)
-            self.assertEqual(out["found"], "1")
-            self.assertEqual(out["count"], "2")
+            self.assertEqual(out["foundMatch"], "1")
+            self.assertEqual(out["foundOff"], "0")
+            self.assertEqual(out["poolDate"], "2027-01-01")
 
     def test_dynamic_pool_locking_late_gate_tolerance_and_odds_history(self) -> None:
         import tempfile
@@ -2449,11 +2487,11 @@ console.log(JSON.stringify({{
             self.assertEqual(r1_s2["last_pre_race_odds"]["win_odds"]["1"], 2.5)
             self.assertEqual(len(r1_s2["odds_snapshots"]), 2)
 
-            # 3. Late gate loading at post_time + 3m while HKJC pool is STILL SELLING (horse #1 @ 2.1)
+            # 3. Late gate loading at post_time + 3m while HKJC pool is STILL START_SELL (horse #1 @ 2.1)
             # Must NOT dead-lock on scheduled post_time!
             an_late = enrich_meeting_with_live_odds(
                 analyze_full_meeting(rc, rr),
-                _make_odds_payload(2.1, sell_status="SELLING", pool_status="SELLINGSTARTED", upd=f"{m_date} 18:43 HKT"),
+                _make_odds_payload(2.1, sell_status="START_SELL", pool_status="START_SELL", upd=f"{m_date} 18:43 HKT"),
             )
             res3 = save_prediction_snapshot(an_late, recent_results=[], snapshots_dir=snap_dir, now_hkt=r1_post_dt + timedelta(minutes=3))
             self.assertTrue(res3["saved"])

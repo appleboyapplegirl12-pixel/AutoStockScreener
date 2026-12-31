@@ -253,8 +253,8 @@ def parse_race_pm_pools(raw_resp: dict[str, Any], race_no: int) -> dict[str, Any
 
     pool_is_open = (
         len(win_odds) >= 2
-        or sell_status.upper() in ("SELLING", "SELLINGSTARTED", "OPEN")
-        or pool_status.upper() in ("SELLINGSTARTED", "OPEN")
+        or sell_status.upper() in ("SELLING", "SELLINGSTARTED", "START_SELL", "STARTSELL", "OPEN")
+        or pool_status.upper() in ("SELLINGSTARTED", "START_SELL", "STARTSELL", "OPEN")
     )
     scratched_set = set(explicit_scratched)
     if pool_is_open:
@@ -490,7 +490,7 @@ def enrich_meeting_with_live_odds(
         # Detect runners absent from an open selling WIN & PLA pool (e.g. HKJC dropped their oddsNode)
         all_runners = race.get("runners", [])
         inferred_scr: set[int] = set()
-        if sell_st in ("SELLING", "SELLINGSTARTED", "OPEN") and len(win_map) >= max(4, int(len(all_runners) * 0.6)):
+        if sell_st in ("SELLING", "SELLINGSTARTED", "START_SELL", "STARTSELL", "OPEN") and len(win_map) >= max(4, int(len(all_runners) * 0.6)):
             for r in all_runners:
                 hno = int(r["horse_no"])
                 if hno not in win_map and hno not in pla_map:

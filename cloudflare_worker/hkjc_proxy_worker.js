@@ -31,7 +31,7 @@ function getCorsHeaders(origin) {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-Normalize-Scratchings, X-Proxy-Token",
     "Access-Control-Expose-Headers":
-      "X-Scratched-Hash, X-Scratched-Nos, X-Snapshot-Timestamp, X-Race-Date, X-Venue-Code, X-Proxy-Updated-At, X-Race-Day-Found, X-Race-Count",
+      "X-Scratched-Hash, X-Scratched-Nos, X-Snapshot-Timestamp, X-Race-Date, X-Venue-Code, X-Proxy-Updated-At, X-Race-Day-Found, X-Race-Count, X-Pool-Meeting-Date",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -171,8 +171,12 @@ function extractScratchingsFromGraphQL(respJson, raceNoHint) {
       if (
         sellSt === "SELLING" ||
         sellSt === "SELLINGSTARTED" ||
+        sellSt === "START_SELL" ||
+        sellSt === "STARTSELL" ||
         sellSt === "OPEN" ||
         poolSt === "SELLINGSTARTED" ||
+        poolSt === "START_SELL" ||
+        poolSt === "STARTSELL" ||
         poolSt === "OPEN"
       ) {
         poolIsOpen = true;
@@ -345,12 +349,29 @@ export default {
           const scrInfo = extractScratchingsFromGraphQL(respJson, raceNoHint);
           const meetingsList = Array.isArray(respJson?.data?.raceMeetings) ? respJson.data.raceMeetings : [];
           const activeMeetings = meetingsList.filter((m) => m && typeof m === "object");
-          const raceCount = activeMeetings.reduce(
-            (acc, m) => acc + (Array.isArray(m.races) ? m.races.length : 0),
-            0
-          );
-          extraHeaders["X-Race-Day-Found"] = activeMeetings.length > 0 ? "1" : "0";
-          extraHeaders["X-Race-Count"] = String(raceCount);
+          let detectedMeetingDate = "";
+          let poolRacesCount = 0;
+          for (const m of activeMeetings) {
+            if (!detectedMeetingDate && m.date) {
+              detectedMeetingDate = String(m.date).trim().slice(0, 10);
+            }
+            if (Array.isArray(m.races)) {
+              poolRacesCount += m.races.length;
+            }
+            for (const p of m.pmPools || []) {
+              const pid = String(p?.id || "");
+              const dm = pid.match(/^MTG_(\d{4})(\d{2})(\d{2})_/);
+              if (!detectedMeetingDate && dm) {
+                detectedMeetingDate = `${dm[1]}-${dm[2]}-${dm[3]}`;
+              }
+            }
+          }
+          const raceDayFound =
+            activeMeetings.length > 0 &&
+            (!raceDateHint || !detectedMeetingDate || detectedMeetingDate === raceDateHint);
+          extraHeaders["X-Race-Day-Found"] = raceDayFound ? "1" : "0";
+          extraHeaders["X-Race-Count"] = String(poolRacesCount);
+          if (detectedMeetingDate) extraHeaders["X-Pool-Meeting-Date"] = detectedMeetingDate;
           extraHeaders["X-Scratched-Hash"] = scrInfo.scratchedHash;
           extraHeaders["X-Scratched-Nos"] = scrInfo.scratchedNos.join(",");
           if (raceDateHint) extraHeaders["X-Race-Date"] = raceDateHint;

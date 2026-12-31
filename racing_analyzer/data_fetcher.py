@@ -994,11 +994,18 @@ def load_recent_results() -> list[dict[str, Any]]:
 
 HKJC_DIRECT_GRAPHQL_URL = "https://info.cld.hkjc.com/graphql/base/"
 
+# Live-verified HKJC whitelisted GraphQL query (`sp4e_racing_pmPool`) used for schedule/race-day probe
+# because HKJC enforces a strict server-side GraphQL query whitelist (custom queries get WHITELIST_ERROR).
 RACE_SCHEDULE_GRAPHQL_QUERY = (
-    "query sp4e_racing_schedule($date: String) { "
-    "raceMeetings(date: $date) { "
-    "id date venueCode status "
-    "races { no postTime status } } }"
+    "query sp4e_racing_pmPool($date: String, $venueCode: String, $oddsTypes: [OddsType], $raceNo: Int) { "
+    "raceMeetings(date: $date, venueCode: $venueCode) { "
+    "pmPools(oddsTypes: $oddsTypes, raceNo: $raceNo) { "
+    "id status sellStatus oddsType lastUpdateTime oddsLastUpdateTime "
+    "guarantee minTicketCost name_en name_ch "
+    "leg { number races } "
+    "cWinSelections { composite name_ch name_en starters } "
+    "oddsNodes { combString oddsValue hotFavourite oddsDropValue "
+    "bankerOdds { combString oddsValue } } } } }"
 )
 
 
@@ -1144,19 +1151,31 @@ def probe_race_day_via_graphql(
     endpoint: str | None = None,
     timeout_sec: float = 12.0,
     transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    venue_code: str = "ST",
 ) -> dict[str, Any]:
     """
-    Lightweight race-day schedule probe via HKJC GraphQL (or Cloudflare Worker `hkjc_proxy_worker.js`).
-    Returns `is_race_day=True` with venue_code & per-race post_time if HKJC has a meeting on `target_date`.
+    Lightweight race-day schedule probe via HKJC whitelisted `sp4e_racing_pmPool` GraphQL query
+    (or Cloudflare Worker `hkjc_proxy_worker.js`).
+
+    Note: HKJC enforces a strict query allowlist (custom queries return WHITELIST_ERROR) and
+    `sp4e_racing_pmPool` returns the next active selling meeting even on non-race days, with
+    pool IDs like `MTG_YYYYMMDD_0001WIN1`. We strictly compare the extracted pool meeting date
+    against `target_date` so non-race days return `is_race_day=False` + `next_meeting_date`.
     """
     ep = (
         str(endpoint).strip()
         if endpoint is not None and str(endpoint).strip()
         else (os.environ.get("HKJC_PROXY_URL", "").strip() or HKJC_DIRECT_GRAPHQL_URL)
     )
+    target_iso = str(target_date).strip()[:10]
     payload = {
-        "operationName": "sp4e_racing_schedule",
-        "variables": {"date": str(target_date).strip()},
+        "operationName": "sp4e_racing_pmPool",
+        "variables": {
+            "date": target_iso,
+            "venueCode": str(venue_code or "ST").strip().upper(),
+            "oddsTypes": ["WIN"],
+            "raceNo": 1,
+        },
         "query": RACE_SCHEDULE_GRAPHQL_QUERY,
     }
     try:
@@ -1186,23 +1205,50 @@ def probe_race_day_via_graphql(
     except Exception as exc:
         return {"ok": False, "is_race_day": False, "error": str(exc), "races": []}
 
+    if (body or {}).get("errors"):
+        err_msgs = "; ".join(str(e.get("message", e)) for e in ((body or {}).get("errors") or [])[:2])
+        return {"ok": False, "is_race_day": False, "error": err_msgs, "races": []}
+
     meetings = ((body or {}).get("data") or {}).get("raceMeetings") or []
     matched = None
+    detected_next_date = ""
     for m in meetings:
         if not isinstance(m, dict):
             continue
         m_dt = str(m.get("date") or "").strip()[:10]
-        if not m_dt or m_dt == str(target_date).strip()[:10]:
-            matched = m
+        if not m_dt:
+            for pool in m.get("pmPools") or []:
+                if not isinstance(pool, dict):
+                    continue
+                pid = str(pool.get("id") or "")
+                dm = re.match(r"^MTG_(\d{4})(\d{2})(\d{2})_", pid)
+                if dm:
+                    m_dt = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}"
+                    break
+        if m_dt == target_iso:
+            matched = (m, m_dt)
             break
-    if matched is None:
-        return {"ok": True, "is_race_day": False, "date": target_date, "venue_code": "", "races": []}
+        if m_dt and not detected_next_date:
+            detected_next_date = m_dt
+        elif not m_dt and (m.get("races") or m.get("pmPools")):
+            matched = (m, target_iso)
+            break
 
-    m_date = str(matched.get("date") or target_date).strip()[:10]
-    vc = str(matched.get("venueCode") or "").strip().upper()
+    if matched is None:
+        return {
+            "ok": True,
+            "is_race_day": False,
+            "date": target_iso,
+            "next_meeting_date": detected_next_date,
+            "venue_code": "",
+            "races": [],
+        }
+
+    m_obj, m_date = matched
+    vc = str(m_obj.get("venueCode") or "").strip().upper()
     venue = "跑馬地" if vc == "HV" else ("沙田" if vc == "ST" else "香港")
     races_out: list[dict[str, Any]] = []
-    for r in matched.get("races") or []:
+    for r in m_obj.get("races") or []:
         if not isinstance(r, dict):
             continue
         rno = _to_int(r.get("no") or r.get("raceNo") or r.get("race_no"))
@@ -1218,6 +1264,26 @@ def probe_race_day_via_graphql(
                 "date": m_date,
             }
         )
+    if not races_out and (m_obj.get("pmPools") or []):
+        pool_rnos: set[int] = set()
+        for p in m_obj.get("pmPools") or []:
+            if not isinstance(p, dict):
+                continue
+            for rn in ((p.get("leg") or {}).get("races") or []):
+                rn_i = _to_int(rn)
+                if rn_i:
+                    pool_rnos.add(rn_i)
+        for rn_i in sorted(pool_rnos or {1}):
+            races_out.append(
+                {
+                    "race_no": rn_i,
+                    "post_time": "",
+                    "status": str(((m_obj.get("pmPools") or [{}])[0] or {}).get("sellStatus") or ""),
+                    "venue_code": vc,
+                    "venue": venue,
+                    "date": m_date,
+                }
+            )
     races_out.sort(key=lambda x: x["race_no"])
     return {
         "ok": True,
@@ -1225,7 +1291,7 @@ def probe_race_day_via_graphql(
         "date": m_date,
         "venue_code": vc,
         "venue": venue,
-        "meeting_status": str(matched.get("status") or ""),
+        "meeting_status": str(m_obj.get("status") or ""),
         "races": races_out,
     }
 
@@ -1337,6 +1403,8 @@ def probe_today_race_day(
                         },
                         "races": gql_res.get("races") or [],
                     }
+        elif gql_res.get("next_meeting_date") and not next_meeting_date:
+            next_meeting_date = str(gql_res["next_meeting_date"])
         elif gql_res.get("error"):
             errors.append(f"graphql: {gql_res['error']}")
 
