@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import gzip
 import hashlib
 import json
+import os
 import re
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import requests
@@ -533,11 +537,20 @@ def _detect_current_race_no(soup: Any) -> int:
     return int(m_all.group(1)) if m_all else 1
 
 
-def fetch_upcoming_meeting(session: Any = None) -> dict[str, Any]:
-    """Fetch ALL races of the next upcoming HKJC race meeting."""
+def fetch_upcoming_meeting(
+    session: Any = None,
+    racedate: str | None = None,
+    venue_code: str | None = None,
+) -> dict[str, Any]:
+    """Fetch ALL races of the next upcoming HKJC race meeting (or a specific date/venue if given)."""
     _require_scraping_deps()
     sess = session or requests.Session()
-    resp = sess.get(RACECARD_URL, headers=HEADERS, timeout=18)
+    req_url = RACECARD_URL
+    if racedate and venue_code:
+        d_slash = str(racedate).strip().replace("-", "/")
+        vc = str(venue_code).strip().upper()
+        req_url = f"{RACECARD_URL}?racedate={d_slash}&Racecourse={vc}&RaceNo=1"
+    resp = sess.get(req_url, headers=HEADERS, timeout=18)
     resp.encoding = "utf-8"
     if resp.status_code != 200:
         return {"ok": False, "error": f"無法連線馬會排位表 (HTTP {resp.status_code})", "races": []}
@@ -977,3 +990,487 @@ def load_recent_results() -> list[dict[str, Any]]:
     if not path.exists():
         return []
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+HKJC_DIRECT_GRAPHQL_URL = "https://info.cld.hkjc.com/graphql/base/"
+
+RACE_SCHEDULE_GRAPHQL_QUERY = (
+    "query sp4e_racing_schedule($date: String) { "
+    "raceMeetings(date: $date) { "
+    "id date venueCode status "
+    "races { no postTime status } } }"
+)
+
+
+def parse_post_time_hkt(meeting_date: str, post_time: Any) -> datetime | None:
+    """Parse 'HH:MM', 'HH:MM:SS', or ISO-8601 postTime into timezone-aware HKT datetime."""
+    raw = str(post_time or "").strip()
+    if not raw:
+        return None
+    if "T" in raw:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=HKT)
+            return dt.astimezone(HKT)
+        except Exception:
+            pass
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$", raw)
+    if not m or not meeting_date:
+        return None
+    try:
+        base = datetime.strptime(str(meeting_date)[:10], "%Y-%m-%d")
+        return base.replace(
+            hour=int(m.group(1)),
+            minute=int(m.group(2)),
+            second=int(m.group(3) or 0),
+            tzinfo=HKT,
+        )
+    except Exception:
+        return None
+
+
+def _normalize_post_time_hhmm(meeting_date: str, post_time: Any) -> str:
+    dt = parse_post_time_hkt(meeting_date, post_time)
+    if dt is not None:
+        return dt.strftime("%H:%M")
+    m = re.search(r"\b(\d{1,2}:\d{2})\b", str(post_time or ""))
+    return m.group(1) if m else ""
+
+
+def evaluate_pre_race_window(
+    races: list[dict[str, Any]],
+    meeting_date: str,
+    now_hkt: datetime | None = None,
+    pre_window_minutes: int = 35,
+    post_grace_minutes: int = 5,
+) -> dict[str, Any]:
+    """
+    Evaluate which races of `meeting_date` fall inside the pre-race odds capture window:
+    `[post_time - pre_window_minutes, post_time + post_grace_minutes]` (default T-35m to T+5m).
+    """
+    now_dt = now_hkt or datetime.now(HKT)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=HKT)
+    else:
+        now_dt = now_dt.astimezone(HKT)
+
+    schedule: list[dict[str, Any]] = []
+    in_window_races: list[int] = []
+    upcoming_races: list[int] = []
+    post_dts: list[tuple[int, datetime, str]] = []
+
+    for r in sorted(races or [], key=lambda x: int(x.get("race_no") or 0)):
+        rno = int(r.get("race_no") or 0)
+        if rno <= 0:
+            continue
+        pt_str = _normalize_post_time_hhmm(meeting_date, r.get("post_time"))
+        pt_dt = parse_post_time_hkt(meeting_date, r.get("post_time"))
+        mins_to_post: float | None = None
+        in_win = False
+        if pt_dt is not None:
+            mins_to_post = round((pt_dt - now_dt).total_seconds() / 60.0, 2)
+            post_dts.append((rno, pt_dt, pt_str))
+            if -float(post_grace_minutes) <= mins_to_post <= float(pre_window_minutes):
+                in_win = True
+                in_window_races.append(rno)
+            if mins_to_post >= -float(post_grace_minutes):
+                upcoming_races.append(rno)
+        schedule.append(
+            {
+                "race_no": rno,
+                "post_time": pt_str,
+                "minutes_to_post": mins_to_post,
+                "in_window": in_win,
+            }
+        )
+
+    first_post_time = post_dts[0][2] if post_dts else ""
+    last_post_time = post_dts[-1][2] if post_dts else ""
+    meeting_window_active = False
+    if post_dts:
+        win_start = post_dts[0][1] - timedelta(minutes=pre_window_minutes)
+        win_end = post_dts[-1][1] + timedelta(minutes=post_grace_minutes)
+        meeting_window_active = win_start <= now_dt <= win_end
+
+    next_race_no: int | None = None
+    next_post_time = ""
+    minutes_to_next_race: float | None = None
+    for item in schedule:
+        mtp = item.get("minutes_to_post")
+        if mtp is not None and mtp >= -float(post_grace_minutes):
+            next_race_no = int(item["race_no"])
+            next_post_time = str(item.get("post_time") or "")
+            minutes_to_next_race = float(mtp)
+            break
+
+    return {
+        "window_active": len(in_window_races) > 0,
+        "meeting_window_active": meeting_window_active,
+        "in_window_races": in_window_races,
+        "upcoming_races": upcoming_races,
+        "first_post_time": first_post_time,
+        "last_post_time": last_post_time,
+        "next_race_no": next_race_no,
+        "next_post_time": next_post_time,
+        "minutes_to_next_race": minutes_to_next_race,
+        "pre_window_minutes": int(pre_window_minutes),
+        "post_grace_minutes": int(post_grace_minutes),
+        "races_schedule": schedule,
+    }
+
+
+def _graphql_headers_for_endpoint(endpoint: str) -> dict[str, str]:
+    ep = str(endpoint or "").strip().lower()
+    is_direct = "info.cld.hkjc.com" in ep or "bet.hkjc.com" in ep
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": HEADERS["User-Agent"],
+    }
+    if is_direct:
+        headers["Origin"] = "https://bet.hkjc.com"
+        headers["Referer"] = "https://bet.hkjc.com/"
+    else:
+        proxy_token = os.environ.get("HKJC_PROXY_TOKEN", "").strip()
+        if proxy_token:
+            headers["X-Proxy-Token"] = proxy_token
+    return headers
+
+
+def probe_race_day_via_graphql(
+    target_date: str,
+    endpoint: str | None = None,
+    timeout_sec: float = 12.0,
+    transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Lightweight race-day schedule probe via HKJC GraphQL (or Cloudflare Worker `hkjc_proxy_worker.js`).
+    Returns `is_race_day=True` with venue_code & per-race post_time if HKJC has a meeting on `target_date`.
+    """
+    ep = (
+        str(endpoint).strip()
+        if endpoint is not None and str(endpoint).strip()
+        else (os.environ.get("HKJC_PROXY_URL", "").strip() or HKJC_DIRECT_GRAPHQL_URL)
+    )
+    payload = {
+        "operationName": "sp4e_racing_schedule",
+        "variables": {"date": str(target_date).strip()},
+        "query": RACE_SCHEDULE_GRAPHQL_QUERY,
+    }
+    try:
+        if transport is not None:
+            body = transport(payload)
+        elif requests is not None:
+            resp = requests.post(
+                ep,
+                json=payload,
+                headers=_graphql_headers_for_endpoint(ep),
+                timeout=timeout_sec,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        else:
+            req = urllib.request.Request(
+                ep,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=_graphql_headers_for_endpoint(ep),
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                body = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "is_race_day": False, "error": str(exc), "races": []}
+
+    meetings = ((body or {}).get("data") or {}).get("raceMeetings") or []
+    matched = None
+    for m in meetings:
+        if not isinstance(m, dict):
+            continue
+        m_dt = str(m.get("date") or "").strip()[:10]
+        if not m_dt or m_dt == str(target_date).strip()[:10]:
+            matched = m
+            break
+    if matched is None:
+        return {"ok": True, "is_race_day": False, "date": target_date, "venue_code": "", "races": []}
+
+    m_date = str(matched.get("date") or target_date).strip()[:10]
+    vc = str(matched.get("venueCode") or "").strip().upper()
+    venue = "跑馬地" if vc == "HV" else ("沙田" if vc == "ST" else "香港")
+    races_out: list[dict[str, Any]] = []
+    for r in matched.get("races") or []:
+        if not isinstance(r, dict):
+            continue
+        rno = _to_int(r.get("no") or r.get("raceNo") or r.get("race_no"))
+        if not rno:
+            continue
+        races_out.append(
+            {
+                "race_no": rno,
+                "post_time": _normalize_post_time_hhmm(m_date, r.get("postTime") or r.get("post_time")),
+                "status": str(r.get("status") or ""),
+                "venue_code": vc,
+                "venue": venue,
+                "date": m_date,
+            }
+        )
+    races_out.sort(key=lambda x: x["race_no"])
+    return {
+        "ok": True,
+        "is_race_day": True,
+        "date": m_date,
+        "venue_code": vc,
+        "venue": venue,
+        "meeting_status": str(matched.get("status") or ""),
+        "races": races_out,
+    }
+
+
+def _atomic_write_json_local(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def probe_today_race_day(
+    target_date: str | None = None,
+    now_hkt: datetime | None = None,
+    sync_racecard: bool = True,
+    pre_window_minutes: int = 35,
+    post_grace_minutes: int = 5,
+    session: Any = None,
+    graphql_endpoint: str | None = None,
+    graphql_transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    racecard_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Auto-detect whether `target_date` (default: today HKT) is an HKJC race day
+    (covering Sat, Sun, Wed nights, AND any public-holiday / special race day).
+
+    Flow:
+    1. Fetch official `RaceCard.aspx` via `fetch_upcoming_meeting()`. If `meeting.date == target_date`,
+       sync `racecard.json` (with all per-race `post_time`) and evaluate pre-race capture window.
+    2. Fallback to HKJC GraphQL / `hkjc_proxy_worker.js` schedule probe if `RaceCard.aspx` fails
+       or hasn't flipped to today yet; if GraphQL confirms today's meeting, refetch that exact
+       `(racedate, venue_code)` racecard or patch cached `racecard.json` `post_time`s.
+    3. On non-race days, returns `is_race_day=False` cleanly so callers can immediately `exit 0`.
+    """
+    now_dt = now_hkt or datetime.now(HKT)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=HKT)
+    else:
+        now_dt = now_dt.astimezone(HKT)
+    date_str = (str(target_date or "").strip()[:10]) or now_dt.strftime("%Y-%m-%d")
+    rc_path = racecard_path or (DATA_DIR / "racecard.json")
+
+    meeting_data: dict[str, Any] | None = None
+    next_meeting_date = ""
+    source = ""
+    errors: list[str] = []
+
+    # 1. Primary probe: official HKJC RaceCard.aspx
+    try:
+        rc = fetch_upcoming_meeting(session=session)
+        if rc.get("ok") and rc.get("races"):
+            rc_date = str((rc.get("meeting") or {}).get("date") or "").strip()[:10]
+            if rc_date == date_str:
+                meeting_data = rc
+                source = "racecard"
+            elif rc_date:
+                next_meeting_date = rc_date
+        elif rc.get("error"):
+            errors.append(f"racecard: {rc['error']}")
+    except Exception as exc:
+        errors.append(f"racecard: {exc}")
+
+    # 2. Fallback / secondary confirmation via HKJC GraphQL / hkjc_proxy_worker.js
+    gql_res: dict[str, Any] | None = None
+    if meeting_data is None:
+        gql_res = probe_race_day_via_graphql(
+            date_str,
+            endpoint=graphql_endpoint,
+            transport=graphql_transport,
+        )
+        if gql_res.get("ok") and gql_res.get("is_race_day"):
+            source = "graphql_proxy"
+            vc = str(gql_res.get("venue_code") or "").strip().upper()
+            # Try fetching the full RaceCard for that exact date & venue
+            if vc:
+                try:
+                    rc_exact = fetch_upcoming_meeting(session=session, racedate=date_str, venue_code=vc)
+                    if rc_exact.get("ok") and rc_exact.get("races"):
+                        meeting_data = rc_exact
+                        source = "graphql_proxy+racecard"
+                except Exception as exc:
+                    errors.append(f"racecard_exact: {exc}")
+
+            # If RaceCard couldn't be scraped, merge GraphQL post_times into cached racecard if same date
+            if meeting_data is None:
+                cached_rc = None
+                if rc_path.exists():
+                    try:
+                        cached_rc = json.loads(rc_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        cached_rc = None
+                gql_pt_by_rno = {int(r["race_no"]): r.get("post_time", "") for r in gql_res.get("races", [])}
+                if cached_rc and str((cached_rc.get("meeting") or {}).get("date") or "")[:10] == date_str:
+                    for r in cached_rc.get("races") or []:
+                        rno = int(r.get("race_no") or 0)
+                        if gql_pt_by_rno.get(rno):
+                            r["post_time"] = gql_pt_by_rno[rno]
+                    meeting_data = cached_rc
+                else:
+                    meeting_data = {
+                        "ok": True,
+                        "meeting": {
+                            "date": date_str,
+                            "weekday": "",
+                            "venue": gql_res.get("venue") or "",
+                            "venue_code": vc,
+                            "total_races": len(gql_res.get("races") or []),
+                            "updated_at": now_dt.strftime("%Y-%m-%d %H:%M HKT"),
+                        },
+                        "races": gql_res.get("races") or [],
+                    }
+        elif gql_res.get("error"):
+            errors.append(f"graphql: {gql_res['error']}")
+
+    if meeting_data is None:
+        return {
+            "ok": True,
+            "is_race_day": False,
+            "target_date": date_str,
+            "race_date": "",
+            "venue": "",
+            "venue_code": "",
+            "races_count": 0,
+            "next_meeting_date": next_meeting_date,
+            "racecard_synced": False,
+            "source": "none",
+            "window_active": False,
+            "meeting_window_active": False,
+            "in_window_races": [],
+            "upcoming_races": [],
+            "first_post_time": "",
+            "last_post_time": "",
+            "next_race_no": None,
+            "next_post_time": "",
+            "minutes_to_next_race": None,
+            "races_schedule": [],
+            "errors": errors,
+        }
+
+    # Sync racecard.json when full runner data is present (or no existing file for this date)
+    racecard_synced = False
+    races = meeting_data.get("races") or []
+    has_runners = any(bool(r.get("runners")) for r in races)
+    if sync_racecard and races and (has_runners or not rc_path.exists()):
+        _atomic_write_json_local(rc_path, meeting_data)
+        racecard_synced = True
+
+    m_info = meeting_data.get("meeting") or {}
+    win_info = evaluate_pre_race_window(
+        races,
+        meeting_date=date_str,
+        now_hkt=now_dt,
+        pre_window_minutes=pre_window_minutes,
+        post_grace_minutes=post_grace_minutes,
+    )
+    return {
+        "ok": True,
+        "is_race_day": True,
+        "target_date": date_str,
+        "race_date": date_str,
+        "venue": str(m_info.get("venue") or ""),
+        "venue_code": str(m_info.get("venue_code") or ""),
+        "races_count": len(races),
+        "next_meeting_date": "",
+        "racecard_synced": racecard_synced,
+        "source": source,
+        **win_info,
+        "errors": errors,
+    }
+
+
+def _write_probe_github_outputs(probe: dict[str, Any]) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not gh_out:
+        return
+    in_win_str = ",".join(str(x) for x in (probe.get("in_window_races") or []))
+    upcoming_str = ",".join(str(x) for x in (probe.get("upcoming_races") or []))
+    lines = [
+        f"is_race_day={'true' if probe.get('is_race_day') else 'false'}",
+        f"target_date={probe.get('target_date', '')}",
+        f"race_date={probe.get('race_date', '')}",
+        f"venue_code={probe.get('venue_code', '')}",
+        f"races_count={int(probe.get('races_count') or 0)}",
+        f"racecard_synced={'true' if probe.get('racecard_synced') else 'false'}",
+        f"window_active={'true' if probe.get('window_active') else 'false'}",
+        f"meeting_window_active={'true' if probe.get('meeting_window_active') else 'false'}",
+        f"in_window_races={in_win_str}",
+        f"upcoming_races={upcoming_str}",
+        f"first_post_time={probe.get('first_post_time', '')}",
+        f"last_post_time={probe.get('last_post_time', '')}",
+        f"next_race_no={probe.get('next_race_no') or ''}",
+        f"next_post_time={probe.get('next_post_time', '')}",
+    ]
+    with open(gh_out, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="HKJC Race Card Fetcher & Race-Day Auto-Prober")
+    parser.add_argument("--probe-race-day", action="store_true", help="Check if target HKT date is an HKJC race day")
+    parser.add_argument("--date", default="", help="Override target HKT date (YYYY-MM-DD)")
+    parser.add_argument("--sync-racecard", action="store_true", help="Sync data/racecard.json when today is a race day")
+    parser.add_argument("--no-sync-racecard", action="store_true", help="Do not write data/racecard.json during probe")
+    parser.add_argument("--pre-window-min", type=int, default=35, help="Pre-race capture window start (minutes before post_time)")
+    parser.add_argument("--post-grace-min", type=int, default=5, help="Late-gate grace window after post_time (minutes)")
+    parser.add_argument("--json", action="store_true", help="Output probe result as JSON")
+    parser.add_argument("--refresh", action="store_true", help="Full refresh of racecard + recent results + weather")
+    parser.add_argument("--max-meetings", type=int, default=16, help="Recent meetings to fetch on --refresh")
+    args = parser.parse_args()
+
+    if args.probe_race_day:
+        do_sync = not args.no_sync_racecard
+        if args.sync_racecard:
+            do_sync = True
+        probe = probe_today_race_day(
+            target_date=args.date.strip() or None,
+            sync_racecard=do_sync,
+            pre_window_minutes=args.pre_window_min,
+            post_grace_minutes=args.post_grace_min,
+        )
+        _write_probe_github_outputs(probe)
+        if args.json:
+            print(json.dumps(probe, ensure_ascii=False, indent=2))
+        elif not probe["is_race_day"]:
+            nxt = f"（下一賽日：{probe['next_meeting_date']}）" if probe.get("next_meeting_date") else ""
+            print(f"今日 {probe['target_date']} HKT 非香港賽馬日{nxt}，直接結束（exit 0）。")
+        else:
+            in_win = ",".join(f"R{x}" for x in probe["in_window_races"]) or "無"
+            print(
+                f"探測到香港賽馬日：{probe['race_date']} {probe['venue']} ({probe['venue_code']})，"
+                f"共 {probe['races_count']} 場（首場 {probe['first_post_time'] or '-'} / 尾場 {probe['last_post_time'] or '-'} HKT，"
+                f"來源 {probe['source']}，racecard_synced={probe['racecard_synced']}）\n"
+                f"開跑前視窗（T-{probe['pre_window_minutes']}m 至 T+{probe['post_grace_minutes']}m）："
+                f"window_active={probe['window_active']}，視窗內場次={in_win}，"
+                f"下一場=R{probe['next_race_no'] or '-'} ({probe['next_post_time'] or '-'})"
+            )
+        return
+
+    if args.refresh:
+        summary = refresh_racing_data(max_meetings=args.max_meetings)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

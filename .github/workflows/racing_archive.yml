@@ -2,11 +2,12 @@ name: HKJC Racing Daily Archive, Scratchings & Settlement
 
 on:
   schedule:
-    # 賽日開跑前快照＋退出馬檢查（週三夜賽 18:15 HKT / 週末日賽 11:45 HKT）
-    - cron: "15 10 * * 3"
-    - cron: "45 3 * * 6,0"
-    # 完場賽果自動歸檔＋復盤結算（週末日賽 19:00 HKT / 每日夜賽・假期補跑 23:45 HKT）
-    - cron: "0 11 * * 6,0"
+    # 賽期自動探測＋開跑前快照與退出馬檢查（每日喚醒覆蓋六、日、週三及節日賽；非賽日立即 exit 0）
+    # 日賽 11:45 HKT (UTC 03:45) / 夜賽 18:15 HKT (UTC 10:15)
+    - cron: "45 3 * * *"
+    - cron: "15 10 * * *"
+    # 完場賽果自動歸檔＋復盤結算（日賽 19:00 HKT / 每日夜賽・假期補跑 23:45 HKT）
+    - cron: "0 11 * * *"
     - cron: "45 15 * * *"
 
   workflow_dispatch:
@@ -59,6 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     outputs:
+      is_race_day: ${{ steps.probe.outputs.is_race_day }}
       race_date: ${{ steps.archive.outputs.race_date }}
       archived_races_count: ${{ steps.archive.outputs.archived_races_count }}
       scratched_count: ${{ steps.archive.outputs.scratched_count }}
@@ -80,8 +82,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt lxml
+          pip install requests beautifulsoup4 lxml
 
       - name: Resolve Mode & Notification Settings
         id: resolve
@@ -94,7 +95,7 @@ jobs:
         run: |
           if [ "${EVENT_NAME}" = "schedule" ]; then
             case "${SCHEDULE_EXPR}" in
-              "15 10 * * 3"|"45 3 * * 6,0")
+              "15 10 * * *"|"45 3 * * *")
                 MODE="archive"
                 SEND_TG="false"
                 DRY_RUN="false"
@@ -115,8 +116,25 @@ jobs:
           echo "send_telegram=${SEND_TG}" >> "${GITHUB_OUTPUT}"
           echo "telegram_dry_run=${DRY_RUN}" >> "${GITHUB_OUTPUT}"
 
+      - name: Probe Today's HKJC Race Day (Sat/Sun/Holiday Auto-Detect)
+        id: probe
+        env:
+          HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python racing_analyzer/data_fetcher.py \
+            --probe-race-day \
+            --sync-racecard \
+            --pre-window-min 35 \
+            --post-grace-min 5
+          if [ "${EVENT_NAME}" = "schedule" ] && grep -q "^is_race_day=false$" "${GITHUB_OUTPUT}"; then
+            echo "今日非賽馬日，立即結束歸檔排程（exit 0）。"
+            exit 0
+          fi
+
       - name: Run Race-Day Snapshot, Scratchings & Results Archiver
         id: archive
+        if: github.event_name != 'schedule' || steps.probe.outputs.is_race_day == 'true'
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
           MODE: ${{ steps.resolve.outputs.mode }}
@@ -139,7 +157,9 @@ jobs:
           python racing_analyzer/race_day_archive.py ${ARGS}
 
       - name: Build Fresh Racing Data Snapshot (No Pages Deploy)
-        if: steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full'
+        if: >-
+          (github.event_name != 'schedule' || steps.probe.outputs.is_race_day == 'true') &&
+          (steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full')
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
           MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
@@ -149,30 +169,41 @@ jobs:
             --skip-archive \
             --output football_analyzer/dist/racing
 
-      - name: Persist Daily Archives, Snapshots & Post-Race Review
+      - name: Persist Racing Snapshots & Post-Race Review
         id: persist
+        if: github.event_name != 'schedule' || steps.probe.outputs.is_race_day == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for p in racing_analyzer/data/archives racing_analyzer/data/prediction_snapshots racing_analyzer/data/post_race_review.json; do
+          for p in racing_analyzer/data/prediction_snapshots racing_analyzer/data/post_race_review.json racing_analyzer/data/last_review_notified.json; do
             if [ -e "$p" ]; then
               git add "$p"
             fi
           done
           if ! git diff --cached --quiet; then
-            git commit -m "chore(racing): archive race-day snapshots, scratchings & results (${{ steps.archive.outputs.race_date }}) [skip ci]"
-            git pull --rebase --autostash origin main
-            git push origin HEAD:main
+            git commit -m "chore(racing): persist race-day snapshots & review (${{ steps.archive.outputs.race_date }}) [skip ci]"
+            for attempt in 1 2 3; do
+              git pull --rebase --autostash origin main
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 3
+            done
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "No changes in racing archives or review data; skipping commit."
+            echo "No changes in prediction_snapshots/, post_race_review.json, or last_review_notified.json; skipping commit."
             echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
 
       # 已停用此 workflow 嘅本 repo GitHub Pages 部署（避免覆蓋 daily_scan.yml 嘅 docs/ 根目錄 /）；
       # 賽馬靜態頁交由外部 FootballAnalyzer repo 發布，如已設定 FOOTBALL_ANALYZER_TOKEN 則主動觸發同步。
       - name: Trigger FootballAnalyzer Pages Sync (Optional Cross-Repo Dispatch)
-        if: steps.persist.outputs.changed == 'true' || steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full'
+        if: >-
+          (github.event_name != 'schedule' || steps.probe.outputs.is_race_day == 'true') &&
+          (steps.persist.outputs.changed == 'true' || steps.resolve.outputs.mode == 'archive' || steps.resolve.outputs.mode == 'full')
         env:
           SYNC_TOKEN: ${{ secrets.FOOTBALL_ANALYZER_TOKEN }}
           TARGET_OWNER: ${{ github.repository_owner }}
@@ -202,6 +233,7 @@ jobs:
     if: >-
       always() &&
       needs.archive-and-settle.result == 'success' &&
+      (github.event_name != 'schedule' || needs.archive-and-settle.outputs.is_race_day == 'true') &&
       needs.archive-and-settle.outputs.send_telegram == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -218,7 +250,7 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt lxml
+        run: pip install requests beautifulsoup4 lxml
 
       - name: Send HKJC Post-Race Review to Telegram
         env:
@@ -241,11 +273,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -f racing_analyzer/data/last_review_notified.json ]; then
-            git add racing_analyzer/data/last_review_notified.json
-          fi
+          for p in racing_analyzer/data/last_review_notified.json racing_analyzer/data/post_race_review.json; do
+            if [ -f "$p" ]; then
+              git add "$p"
+            fi
+          done
           if ! git diff --cached --quiet; then
             git commit -m "chore(racing): persist last_review_notified state [skip ci]"
-            git pull --rebase --autostash origin main
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              git pull --rebase --autostash origin main
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 3
+            done
           fi

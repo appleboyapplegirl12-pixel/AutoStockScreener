@@ -31,7 +31,7 @@ function getCorsHeaders(origin) {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-Normalize-Scratchings, X-Proxy-Token",
     "Access-Control-Expose-Headers":
-      "X-Scratched-Hash, X-Scratched-Nos, X-Snapshot-Timestamp, X-Race-Date, X-Venue-Code, X-Proxy-Updated-At",
+      "X-Scratched-Hash, X-Scratched-Nos, X-Snapshot-Timestamp, X-Race-Date, X-Venue-Code, X-Proxy-Updated-At, X-Race-Day-Found, X-Race-Count",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -343,6 +343,14 @@ export default {
           const raceDateHint = String(parsed?.variables?.date || "").trim();
           const venueCodeHint = String(parsed?.variables?.venueCode || "").trim().toUpperCase();
           const scrInfo = extractScratchingsFromGraphQL(respJson, raceNoHint);
+          const meetingsList = Array.isArray(respJson?.data?.raceMeetings) ? respJson.data.raceMeetings : [];
+          const activeMeetings = meetingsList.filter((m) => m && typeof m === "object");
+          const raceCount = activeMeetings.reduce(
+            (acc, m) => acc + (Array.isArray(m.races) ? m.races.length : 0),
+            0
+          );
+          extraHeaders["X-Race-Day-Found"] = activeMeetings.length > 0 ? "1" : "0";
+          extraHeaders["X-Race-Count"] = String(raceCount);
           extraHeaders["X-Scratched-Hash"] = scrInfo.scratchedHash;
           extraHeaders["X-Scratched-Nos"] = scrInfo.scratchedNos.join(",");
           if (raceDateHint) extraHeaders["X-Race-Date"] = raceDateHint;

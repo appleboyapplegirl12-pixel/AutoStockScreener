@@ -2,25 +2,30 @@ name: HKJC Racing Pre-Race Snapshot & Post-Race Review
 
 on:
   schedule:
-    # 賽前快照（抓實盤賠率與排位並鎖存 prediction_snapshots/）
-    # 週末日賽 11:30 HKT (UTC 03:30) ／ 週三夜賽 18:00 HKT (UTC 10:00)
-    - cron: "30 3 * * 6,0"
-    - cron: "0 10 * * 3"
+    # 賽期自動探測＋早盤／初盤快照（每日喚醒以覆蓋六、日、週三及節日賽；非賽日探測後立即 exit 0）
+    # 日賽／節日日賽 11:30 HKT (UTC 03:30) ／ 夜賽／節日夜賽 18:00 HKT (UTC 10:00)
+    - cron: "30 3 * * *"
+    - cron: "0 10 * * *"
+    # 開跑前短密抓飛視窗（HKT 11:45–23:45 每 15 分鐘喚醒；先探測當日是否賽馬日，
+    # 有賽日且處於各場開跑前約 35 分鐘起至 post_time + 5m 兜底視窗內才啟動短密抓飛）
+    - cron: "45 3 * * *"
+    - cron: "*/15 4-15 * * *"
     # 完場對帳與賽後檢討（抓最新官方賽果、結算並推送 Telegram --mode review）
-    # 週末日賽 18:45 HKT (UTC 10:45) ／ 每日夜賽・假期賽・補跑 23:35 HKT (UTC 15:35)
-    - cron: "45 10 * * 6,0"
+    # 日賽／節日日賽 18:45 HKT (UTC 10:45) ／ 每日夜賽・假期賽・補跑 23:35 HKT (UTC 15:35)
+    - cron: "45 10 * * *"
     - cron: "35 15 * * *"
 
   workflow_dispatch:
     inputs:
       mode:
-        description: "執行模式（pre_race 賽前快照 / post_race 完場對帳＋檢討 / both 兩者皆跑）"
+        description: "執行模式（pre_race 早盤快照 / pre_race_poll 開跑前短密抓飛 / post_race 完場對帳＋檢討 / both 兩者皆跑）"
         required: true
         default: "post_race"
         type: choice
         options:
           - post_race
           - pre_race
+          - pre_race_poll
           - both
       send_telegram:
         description: "完場對帳後是否推送 Telegram 賽後檢討（--mode review）"
@@ -37,11 +42,22 @@ on:
         required: false
         default: "16"
         type: string
+      poll_cycles:
+        description: "開跑前短密抓飛輪數（pre_race_poll 模式，預設 4 輪）"
+        required: false
+        default: "4"
+        type: string
+      poll_interval_sec:
+        description: "開跑前短密抓飛間隔秒數（pre_race_poll 模式，預設 90 秒）"
+        required: false
+        default: "90"
+        type: string
 
 permissions:
   contents: write
 
-# GitHub Pages 根目錄 / 由 daily_scan.yml 嘅 docs/ 獨佔；此 workflow 僅保留賽馬快照、賽後檢討提交與 Telegram 推送
+# GitHub Pages 根目錄 / 由 daily_scan.yml 嘅 docs/ 獨佔；
+# 與 racing_archive.yml / football_daily.yml 共用 racing-data-sync 避免 git commit/push 衝突
 concurrency:
   group: "racing-data-sync"
   cancel-in-progress: false
@@ -53,6 +69,8 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
       send_telegram: ${{ steps.mode.outputs.send_telegram }}
+      is_race_day: ${{ steps.probe.outputs.is_race_day }}
+      should_run_post_race: ${{ steps.probe.outputs.should_run_post_race }}
 
     steps:
       - name: Checkout repository
@@ -66,10 +84,9 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install racing dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt lxml
+          pip install requests beautifulsoup4 lxml
 
       - name: Resolve Execution Mode
         id: mode
@@ -81,8 +98,12 @@ jobs:
         run: |
           if [ "${EVENT_NAME}" = "schedule" ]; then
             case "${SCHEDULE_EXPR}" in
-              "30 3 * * 6,0"|"0 10 * * 3")
+              "30 3 * * *"|"0 10 * * *")
                 MODE="pre_race"
+                SEND_TG="false"
+                ;;
+              "45 3 * * *"|"*/15 4-15 * * *")
+                MODE="pre_race_poll"
                 SEND_TG="false"
                 ;;
               *)
@@ -98,19 +119,96 @@ jobs:
           echo "mode=${MODE}" >> "${GITHUB_OUTPUT}"
           echo "send_telegram=${SEND_TG}" >> "${GITHUB_OUTPUT}"
 
-      - name: Capture Pre-Race Prediction Snapshot (No Pages Deploy)
-        if: steps.mode.outputs.mode == 'pre_race' || steps.mode.outputs.mode == 'both'
+      - name: Probe Today's HKJC Race Day & Sync Racecard Post Times
+        id: probe
+        env:
+          HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_EXPR: ${{ github.event.schedule }}
+          MODE: ${{ steps.mode.outputs.mode }}
+        run: |
+          python racing_analyzer/data_fetcher.py \
+            --probe-race-day \
+            --sync-racecard \
+            --pre-window-min 35 \
+            --post-grace-min 5
+
+          HAS_PENDING=$(python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("racing_analyzer/data/post_race_review.json")
+          pending = 0
+          if p.exists():
+              try:
+                  d = json.loads(p.read_text(encoding="utf-8"))
+                  pending = int((d.get("cumulative") or {}).get("pending_meetings_count") or 0)
+              except Exception:
+                  pending = 0
+          print("true" if pending > 0 else "false")
+          PY
+          )
+          echo "has_pending_reviews=${HAS_PENDING}" >> "${GITHUB_OUTPUT}"
+
+          SHOULD_POST="false"
+          if [ "${MODE}" = "post_race" ] || [ "${MODE}" = "both" ]; then
+            if [ "${EVENT_NAME}" != "schedule" ]; then
+              SHOULD_POST="true"
+            elif grep -q "^is_race_day=true$" "${GITHUB_OUTPUT}"; then
+              SHOULD_POST="true"
+            elif [ "${SCHEDULE_EXPR}" = "35 15 * * *" ] && [ "${HAS_PENDING}" = "true" ]; then
+              SHOULD_POST="true"
+            fi
+          fi
+          echo "should_run_post_race=${SHOULD_POST}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${EVENT_NAME}" = "schedule" ] && grep -q "^is_race_day=false$" "${GITHUB_OUTPUT}"; then
+            if [ "${MODE}" = "pre_race" ] || [ "${MODE}" = "pre_race_poll" ] || [ "${SHOULD_POST}" != "true" ]; then
+              echo "今日非賽馬日（且無須補跑賽後結算），略過後續步驟（exit 0）。"
+              exit 0
+            fi
+          fi
+
+      - name: Capture Pre-Race Prediction Snapshot (Early / Full)
+        if: >-
+          (steps.mode.outputs.mode == 'pre_race' || steps.mode.outputs.mode == 'both') &&
+          (github.event_name != 'schedule' || steps.probe.outputs.is_race_day == 'true')
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
           MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
         run: |
           python racing_analyzer/build_static_site.py \
             --refresh \
+            --reuse-racecard \
+            --snapshots-only \
+            --post-grace-min 5 \
+            --max-meetings "${MAX_MEETINGS}" \
+            --output football_analyzer/dist/racing
+
+      - name: Short-Interval Pre-Race Odds Capture (T-35m to post_time+5m)
+        if: >-
+          steps.mode.outputs.mode == 'pre_race_poll' &&
+          (
+            github.event_name != 'schedule' ||
+            (steps.probe.outputs.is_race_day == 'true' && steps.probe.outputs.window_active == 'true')
+          )
+        env:
+          HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
+          POLL_CYCLES: ${{ inputs.poll_cycles || '4' }}
+          POLL_INTERVAL_SEC: ${{ inputs.poll_interval_sec || '90' }}
+        run: |
+          python racing_analyzer/build_static_site.py \
+            --pre-race-poll \
+            --poll-cycles "${POLL_CYCLES}" \
+            --poll-interval-sec "${POLL_INTERVAL_SEC}" \
+            --pre-window-min 35 \
+            --post-grace-min 5 \
+            --snapshots-only \
             --max-meetings "${MAX_MEETINGS}" \
             --output football_analyzer/dist/racing
 
       - name: Refresh Official Results & Run Post-Race Review Settlement
-        if: steps.mode.outputs.mode == 'post_race' || steps.mode.outputs.mode == 'both'
+        if: steps.probe.outputs.should_run_post_race == 'true'
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
           MAX_MEETINGS: ${{ inputs.max_meetings || '16' }}
@@ -124,22 +222,30 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -d racing_analyzer/data/archives ]; then
-            git add racing_analyzer/data/archives/
-          fi
           if [ -d racing_analyzer/data/prediction_snapshots ]; then
             git add racing_analyzer/data/prediction_snapshots/
           fi
           if [ -f racing_analyzer/data/post_race_review.json ]; then
             git add racing_analyzer/data/post_race_review.json
           fi
+          if [ -f racing_analyzer/data/last_review_notified.json ]; then
+            git add racing_analyzer/data/last_review_notified.json
+          fi
           if ! git diff --cached --quiet; then
             git commit -m "chore(racing): persist snapshots & post-race review (${{ steps.mode.outputs.mode }}) [skip ci]"
-            git pull --rebase --autostash origin main
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              git pull --rebase --autostash origin main
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 3
+            done
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "No changes in racing snapshots or post-race review; skipping commit."
+            echo "No changes in prediction_snapshots/, post_race_review.json, or last_review_notified.json; skipping commit."
             echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -169,7 +275,7 @@ jobs:
     if: >-
       always() &&
       needs.racing-sync.result == 'success' &&
-      (needs.racing-sync.outputs.mode == 'post_race' || needs.racing-sync.outputs.mode == 'both') &&
+      needs.racing-sync.outputs.should_run_post_race == 'true' &&
       needs.racing-sync.outputs.send_telegram == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -185,8 +291,8 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt lxml
+      - name: Install racing dependencies
+        run: pip install requests beautifulsoup4 lxml
 
       - name: Send HKJC Post-Race Review to Telegram
         env:
@@ -213,8 +319,16 @@ jobs:
           fi
           if ! git diff --cached --quiet; then
             git commit -m "chore(racing): persist last_review_notified state [skip ci]"
-            git pull --rebase --autostash origin main
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              git pull --rebase --autostash origin main
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 3
+            done
           else
-            echo "No changes in last_review_notified.json; skipping commit."
+            echo "No changes in last_review_notified.json or post_race_review.json; skipping commit."
           fi

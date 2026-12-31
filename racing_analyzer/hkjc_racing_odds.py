@@ -472,6 +472,7 @@ def enrich_meeting_with_live_odds(
             race["live_odds_meta"] = {
                 "available": False,
                 "sell_status": (r_odds or {}).get("sell_status", ""),
+                "pool_status": (r_odds or {}).get("pool_status", ""),
                 "updated_at": (r_odds or {}).get("updated_at", ""),
                 "scratched_nos": race.get("scratched_nos", []),
                 "scratched_hash": race.get("scratched_hash", compute_scratched_hash({})),
@@ -534,6 +535,7 @@ def enrich_meeting_with_live_odds(
             race["live_odds_meta"] = {
                 "available": False,
                 "sell_status": r_odds.get("sell_status", ""),
+                "pool_status": r_odds.get("pool_status", ""),
                 "updated_at": r_odds.get("updated_at", ""),
                 "scratched_nos": race.get("scratched_nos", []),
                 "scratched_hash": race.get("scratched_hash", compute_scratched_hash({})),
@@ -826,10 +828,13 @@ def enrich_meeting_with_live_odds(
         race["live_odds_meta"] = {
             "available": True,
             "sell_status": r_odds.get("sell_status", ""),
+            "pool_status": r_odds.get("pool_status", ""),
             "updated_at": r_odds.get("updated_at", ""),
             "win_overround": round(sum(1.0 / o for o in win_map.values()), 4) if len(win_map) >= 4 else r_odds.get("win_overround"),
             "win_odds": {str(k): v for k, v in win_map.items()},
             "place_odds": {str(k): v for k, v in pla_map.items()},
+            "hot_favs": sorted(hot_set),
+            "odds_drops": {str(k): v for k, v in drop_map.items()},
             "scratched_nos": race.get("scratched_nos", []),
             "scratched_hash": race.get("scratched_hash", compute_scratched_hash({})),
             "value_horses": race_value_horses[:3],
