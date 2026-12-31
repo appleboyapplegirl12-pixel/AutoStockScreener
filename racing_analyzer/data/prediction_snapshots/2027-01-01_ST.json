@@ -61,7 +61,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 8,
         "horse_name": "增旺",
@@ -548,7 +548,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 6,
         "horse_name": "騰雲絕影",
@@ -1052,7 +1052,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 1,
         "horse_name": "包裝戰仕",
@@ -1402,7 +1402,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 4,
         "horse_name": "喜豐年",
@@ -1906,7 +1906,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 2,
         "horse_name": "極速神影",
@@ -2403,7 +2403,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 3,
         "horse_name": "量子力奇",
@@ -2906,7 +2906,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 3,
         "horse_name": "熱氣球",
@@ -3393,7 +3393,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 7,
         "horse_name": "實力股",
@@ -3756,7 +3756,7 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2026-12-31 01:42 HKT",
-      "locked": false,
+      "locked": true,
       "banker": {
         "horse_no": 2,
         "horse_name": "超和平",
