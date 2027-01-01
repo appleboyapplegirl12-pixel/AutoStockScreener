@@ -46,20 +46,33 @@ RESULTS_URL = "https://racing.hkjc.com/racing/information/Chinese/Racing/LocalRe
 
 GOING_KEYWORDS = (
     "好至快地",
+    "好至快",
     "好至黏地",
+    "好至黏",
     "黏至軟地",
+    "黏至軟",
+    "大爛地",
+    "濕慢地",
+    "濕慢",
+    "濕快地",
+    "濕快",
+    "正常場地",
     "好地",
     "快地",
     "黏地",
     "軟地",
-    "大爛地",
-    "濕慢地",
-    "濕快地",
-    "正常場地",
     "慢地",
     "封地",
     "濕地",
 )
+
+GOING_CANONICAL_MAP: dict[str, str] = {
+    "好至快": "好至快地",
+    "好至黏": "好至黏地",
+    "黏至軟": "黏至軟地",
+    "濕慢": "濕慢地",
+    "濕快": "濕快地",
+}
 
 SCRATCHED_MARKER_RE = re.compile(
     r"(退出競賽|已退出|退出|退賽|停售|取消|SCRATCHED|WITHDRAWN|NON[- ]?RUNNER|SUSPENDED|\bSCR\b|\bWD\b|\bNR\b|\bSUSP\b)",
@@ -317,10 +330,20 @@ def _parse_rating_band(text: str) -> tuple[str, int | None, int | None]:
     return band, None, None
 
 
+def _is_placeholder_going(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s or s in ("-", "---", "N/A", "未知"):
+        return True
+    return "待掛牌" in s or "未掛牌" in s
+
+
 def _parse_going(text: str) -> str:
+    raw = str(text or "")
+    if _is_placeholder_going(raw):
+        return ""
     for g in GOING_KEYWORDS:
-        if g in text:
-            return g
+        if g in raw:
+            return GOING_CANONICAL_MAP.get(g, g)
     return ""
 
 
@@ -1303,6 +1326,255 @@ def _atomic_write_json_local(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+def _load_locked_going_from_snapshots(
+    meeting_date: str,
+    venue_code: str = "",
+    snapshots_dir: Path | None = None,
+) -> tuple[set[int], dict[int, str]]:
+    """
+    Read persisted `prediction_snapshots/` for `meeting_date` to discover already-locked races
+    and the going label recorded when each locked race froze.
+    """
+    s_dir = snapshots_dir or (DATA_DIR / "prediction_snapshots")
+    if not meeting_date or not s_dir.exists():
+        return set(), {}
+    vc = re.sub(r"[^A-Za-z0-9]", "", str(venue_code or "")).upper()
+    candidates: list[Path] = []
+    if vc:
+        pref = s_dir / f"{meeting_date}_{vc}.json"
+        if pref.exists():
+            candidates.append(pref)
+    if not candidates:
+        candidates = [p for p in sorted(s_dir.glob(f"{meeting_date}*.json")) if p.is_file()]
+    if not candidates:
+        return set(), {}
+    try:
+        doc = json.loads(candidates[0].read_text(encoding="utf-8"))
+    except Exception:
+        return set(), {}
+    locked_rnos: set[int] = set()
+    locked_going: dict[int, str] = {}
+    for r in doc.get("races") or []:
+        if not isinstance(r, dict) or r.get("race_no") is None:
+            continue
+        if r.get("locked"):
+            rno = int(r["race_no"])
+            locked_rnos.add(rno)
+            g = str(r.get("going") or "").strip()
+            if g:
+                locked_going[rno] = g
+    return locked_rnos, locked_going
+
+
+def fetch_live_track_going(
+    meeting_date: str,
+    venue_code: str = "",
+    race_nos: list[int] | None = None,
+    surface_by_race: dict[int, str] | None = None,
+    session: Any = None,
+    fetch_all_races: bool = False,
+) -> dict[str, Any]:
+    """
+    Lightweight live HKJC track going fetcher:
+    1. Queries HKJC `RaceCard.aspx` for representative unlocked turf & AWT race(s) (or all
+       specified unlocked races if `fetch_all_races=True`) to extract official per-race going
+       from HKJC's live race header (where HKJC publishes race-day going changes in real time).
+    2. Falls back / supplements with `weather_track.HKJC_TRACK_URLS` for penetrometer / Clegg
+       hammer readings if available.
+    """
+    from weather_track import HKJC_TRACK_URLS, normalize_going_label, parse_hkjc_track_conditions_html
+
+    now_str = datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT")
+    out: dict[str, Any] = {
+        "ok": False,
+        "meeting_date": str(meeting_date or "").strip()[:10],
+        "venue_code": str(venue_code or "").strip().upper(),
+        "turf_going": "",
+        "awt_going": "",
+        "by_race": {},
+        "penetrometer": None,
+        "clegg_hammer": None,
+        "source": "",
+        "updated_at": now_str,
+    }
+    if requests is None or BeautifulSoup is None:
+        return out
+
+    sess = session or requests.Session()
+    m_date = out["meeting_date"]
+    vc = out["venue_code"]
+    rnos_clean = sorted({int(x) for x in (race_nos or []) if int(x) > 0})
+    surf_map = {int(k): str(v) for k, v in (surface_by_race or {}).items()}
+
+    # Choose minimal representative races (1 unlocked turf + 1 unlocked AWT) to keep polling fast (~0.3s)
+    target_rnos: list[int] = []
+    if fetch_all_races and rnos_clean:
+        target_rnos = rnos_clean
+    elif rnos_clean:
+        turf_rno = next((r for r in rnos_clean if surf_map.get(r, "草地") != "全天候跑道"), None)
+        awt_rno = next((r for r in rnos_clean if surf_map.get(r) == "全天候跑道"), None)
+        if turf_rno is not None:
+            target_rnos.append(turf_rno)
+        if awt_rno is not None:
+            target_rnos.append(awt_rno)
+        if not target_rnos:
+            target_rnos.append(rnos_clean[0])
+
+    # 1. Primary source: live HKJC RaceCard.aspx race header (officially updated on race day!)
+    if m_date and vc and target_rnos:
+        d_slash = m_date.replace("-", "/")
+        for rno in target_rnos:
+            try:
+                url = f"{RACECARD_URL}?racedate={d_slash}&Racecourse={vc}&RaceNo={rno}"
+                resp = sess.get(url, headers=HEADERS, timeout=12)
+                if resp.status_code != 200 or len(resp.text) < 500:
+                    continue
+                resp.encoding = "utf-8"
+                sp = _make_soup(resp.text)
+                meta = _parse_race_header(sp, rno)
+                if meta.get("date") and meta["date"] != m_date:
+                    continue
+                surf = meta.get("surface") or surf_map.get(rno, "草地")
+                g = normalize_going_label(meta.get("going"), surface=surf)
+                if g:
+                    out["by_race"][rno] = g
+                    if surf == "全天候跑道":
+                        if not out["awt_going"]:
+                            out["awt_going"] = g
+                    elif not out["turf_going"]:
+                        out["turf_going"] = g
+                    out["ok"] = True
+                    out["source"] = "馬會排位表掛牌"
+            except Exception:
+                continue
+
+    # 2. Secondary / supplemental source: HKJC TrackConditions / Weather pages (penetrometer / Clegg / fallback going)
+    need_turf = not out["turf_going"]
+    need_awt = any(v == "全天候跑道" for v in surf_map.values()) and not out["awt_going"]
+    if need_turf or need_awt or out["penetrometer"] is None:
+        for url in HKJC_TRACK_URLS:
+            try:
+                r = sess.get(url, headers=HEADERS, timeout=10)
+                if r.status_code != 200 or len(r.text) < 500:
+                    continue
+                r.encoding = "utf-8"
+                parsed = parse_hkjc_track_conditions_html(r.text)
+                if not parsed:
+                    continue
+                if need_turf and parsed.get("turf_going"):
+                    g_t = normalize_going_label(parsed["turf_going"], surface="草地")
+                    if g_t:
+                        out["turf_going"] = g_t
+                        out["ok"] = True
+                        out["source"] = out["source"] or "馬會場地報告"
+                if need_awt and parsed.get("awt_going"):
+                    g_a = normalize_going_label(parsed["awt_going"], surface="全天候跑道")
+                    if g_a:
+                        out["awt_going"] = g_a
+                        out["ok"] = True
+                        out["source"] = out["source"] or "馬會場地報告"
+                if parsed.get("penetrometer") is not None and out["penetrometer"] is None:
+                    out["penetrometer"] = parsed["penetrometer"]
+                if parsed.get("clegg_hammer") is not None and out["clegg_hammer"] is None:
+                    out["clegg_hammer"] = parsed["clegg_hammer"]
+                if out["turf_going"] and out["penetrometer"] is not None:
+                    break
+            except Exception:
+                continue
+
+    return out
+
+
+def apply_going_update_to_racecard(
+    racecard: dict[str, Any],
+    going_info: dict[str, Any] | None = None,
+    locked_race_nos: set[int] | None = None,
+    locked_going_by_race: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Apply latest official HKJC track going onto `racecard["races"]` and `racecard["meeting"]`.
+
+    Safety rules:
+    - Races in `locked_race_nos` NEVER have their `going` overwritten by later mid-meeting changes
+      (if `locked_going_by_race` supplies the locked-time going, it is preserved verbatim).
+    - Unlocked races update whenever a real (non-placeholder) going is available, and are never
+      downgraded from a real going back to empty / '待掛牌'.
+    """
+    from weather_track import normalize_going_label
+
+    locked_set = {int(x) for x in (locked_race_nos or set()) if int(x) > 0}
+    locked_map = {int(k): str(v) for k, v in (locked_going_by_race or {}).items() if v}
+    g_info = going_info or {}
+    by_race = {
+        int(k): str(v)
+        for k, v in (g_info.get("by_race") or {}).items()
+        if str(k).isdigit() and v
+    }
+    inc_turf = normalize_going_label(g_info.get("turf_going"), surface="草地")
+    inc_awt = normalize_going_label(g_info.get("awt_going"), surface="全天候跑道")
+    g_source = str(g_info.get("source") or "馬會掛牌")
+    now_str = str(g_info.get("updated_at") or datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"))
+
+    changed_races: list[dict[str, Any]] = []
+    latest_turf = inc_turf
+    latest_awt = inc_awt
+
+    for race in racecard.get("races") or []:
+        if not isinstance(race, dict) or race.get("race_no") is None:
+            continue
+        rno = int(race["race_no"])
+        surf = str(race.get("surface") or "草地")
+        old_g = str(race.get("going") or "").strip()
+
+        if rno in locked_set:
+            # Strictly preserve the going recorded when this race locked!
+            preserved_g = locked_map.get(rno) or old_g
+            if preserved_g and preserved_g != old_g:
+                race["going"] = preserved_g
+            continue
+
+        cand_raw = by_race.get(rno) or (inc_awt if surf == "全天候跑道" else inc_turf)
+        cand_norm = normalize_going_label(cand_raw, surface=surf)
+        if not cand_norm:
+            # Normalize any existing shorthand on the race itself, without clobbering with placeholder
+            existing_norm = normalize_going_label(old_g, surface=surf)
+            if existing_norm and existing_norm != old_g:
+                race["going"] = existing_norm
+                cand_norm = existing_norm
+            else:
+                cand_norm = existing_norm
+
+        if cand_norm:
+            if surf == "全天候跑道":
+                latest_awt = latest_awt or cand_norm
+            else:
+                latest_turf = latest_turf or cand_norm
+            if cand_norm != old_g:
+                race["going"] = cand_norm
+                race["going_updated_at"] = now_str
+                changed_races.append({"race_no": rno, "old_going": old_g, "new_going": cand_norm})
+
+    meeting = racecard.setdefault("meeting", {})
+    if latest_turf:
+        meeting["turf_going"] = latest_turf
+    if latest_awt:
+        meeting["awt_going"] = latest_awt
+    if latest_turf or latest_awt:
+        meeting["going"] = latest_turf or latest_awt
+        meeting["going_source"] = g_source
+        meeting["going_updated_at"] = now_str
+
+    return {
+        "changed": len(changed_races) > 0,
+        "changed_races": changed_races,
+        "turf_going": latest_turf,
+        "awt_going": latest_awt,
+        "going": latest_turf or latest_awt,
+        "source": g_source,
+        "updated_at": now_str,
+    }
+
+
 def probe_today_race_day(
     target_date: str | None = None,
     now_hkt: datetime | None = None,
@@ -1313,6 +1585,8 @@ def probe_today_race_day(
     graphql_endpoint: str | None = None,
     graphql_transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     racecard_path: Path | None = None,
+    snapshots_dir: Path | None = None,
+    going_fetcher: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Auto-detect whether `target_date` (default: today HKT) is an HKJC race day
@@ -1433,9 +1707,57 @@ def probe_today_race_day(
             "errors": errors,
         }
 
+    # Sync latest official HKJC track going while preserving going on already-locked races
+    races = meeting_data.get("races") or []
+    m_info = meeting_data.get("meeting") or {}
+    m_vc = str(m_info.get("venue_code") or "").strip().upper()
+    locked_rnos, locked_going_map = _load_locked_going_from_snapshots(
+        date_str,
+        venue_code=m_vc,
+        snapshots_dir=snapshots_dir,
+    )
+    # Also preserve any previously synced going on cached racecard.json for locked races
+    if rc_path.exists():
+        try:
+            prev_rc = json.loads(rc_path.read_text(encoding="utf-8"))
+            if str((prev_rc.get("meeting") or {}).get("date") or "")[:10] == date_str:
+                for pr in prev_rc.get("races") or []:
+                    prno = int(pr.get("race_no") or 0)
+                    pg = str(pr.get("going") or "").strip()
+                    if prno in locked_rnos and prno not in locked_going_map and pg:
+                        locked_going_map[prno] = pg
+        except Exception:
+            pass
+
+    unlocked_rnos = [int(r["race_no"]) for r in races if r.get("race_no") and int(r["race_no"]) not in locked_rnos]
+    need_live_going_fetch = bool(
+        going_fetcher is not None
+        or any(_is_placeholder_going(r.get("going")) for r in races if int(r.get("race_no") or 0) in unlocked_rnos)
+    )
+    live_going_info: dict[str, Any] = {}
+    if need_live_going_fetch and unlocked_rnos:
+        surf_by_rno = {int(r["race_no"]): str(r.get("surface") or "草地") for r in races if r.get("race_no")}
+        try:
+            fetcher_fn = going_fetcher or fetch_live_track_going
+            live_going_info = fetcher_fn(
+                date_str,
+                venue_code=m_vc,
+                race_nos=unlocked_rnos,
+                surface_by_race=surf_by_rno,
+                session=session,
+            ) or {}
+        except Exception as exc:
+            errors.append(f"going: {exc}")
+
+    going_apply_res = apply_going_update_to_racecard(
+        meeting_data,
+        going_info=live_going_info,
+        locked_race_nos=locked_rnos,
+        locked_going_by_race=locked_going_map,
+    )
+
     # Sync racecard.json when full runner data is present (or no existing file for this date)
     racecard_synced = False
-    races = meeting_data.get("races") or []
     has_runners = any(bool(r.get("runners")) for r in races)
     if sync_racecard and races and (has_runners or not rc_path.exists()):
         _atomic_write_json_local(rc_path, meeting_data)
@@ -1460,6 +1782,10 @@ def probe_today_race_day(
         "next_meeting_date": "",
         "racecard_synced": racecard_synced,
         "source": source,
+        "going": going_apply_res.get("going") or str(m_info.get("going") or ""),
+        "turf_going": going_apply_res.get("turf_going") or str(m_info.get("turf_going") or ""),
+        "awt_going": going_apply_res.get("awt_going") or str(m_info.get("awt_going") or ""),
+        "going_changed_races": going_apply_res.get("changed_races") or [],
         **win_info,
         "errors": errors,
     }
@@ -1486,6 +1812,9 @@ def _write_probe_github_outputs(probe: dict[str, Any]) -> None:
         f"last_post_time={probe.get('last_post_time', '')}",
         f"next_race_no={probe.get('next_race_no') or ''}",
         f"next_post_time={probe.get('next_post_time', '')}",
+        f"going={probe.get('going', '')}",
+        f"turf_going={probe.get('turf_going', '')}",
+        f"awt_going={probe.get('awt_going', '')}",
     ]
     with open(gh_out, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

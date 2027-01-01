@@ -2616,6 +2616,7 @@ console.log(JSON.stringify({{
                     snapshots_only=True,
                     snapshots_dir=snap_dir,
                     odds_client=fake_cli,
+                    going_fetcher=lambda *a, **kw: {},
                     sleep_fn=lambda _: None,
                     now_fn=lambda: next(times),
                 )
@@ -2642,6 +2643,229 @@ console.log(JSON.stringify({{
 
         ra_wf = (wf_dir / "racing_archive.yml").read_text(encoding="utf-8")
         self.assertIn("--probe-race-day", ra_wf)
+
+    def test_live_going_sync_placeholder_upgrade_and_locked_race_preservation(self) -> None:
+        import copy
+        import json
+        import tempfile
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from build_static_site import export_racing_site, run_pre_race_odds_poll
+        from data_fetcher import HKT, _parse_going, probe_today_race_day
+        from post_race_review import load_all_prediction_snapshots
+        from weather_track import compile_weather_track_summary, normalize_going_label
+
+        # 1. Normalization of shorthand, full Chinese, English, and placeholder going labels
+        self.assertEqual(normalize_going_label("好至快"), "好至快地")
+        self.assertEqual(normalize_going_label("好至黏"), "好至黏地")
+        self.assertEqual(normalize_going_label("黏至軟"), "黏至軟地")
+        self.assertEqual(normalize_going_label("Good to Yielding"), "好至黏地")
+        self.assertEqual(normalize_going_label("Soft"), "軟地")
+        self.assertEqual(normalize_going_label("好地（待掛牌）"), "")
+        self.assertEqual(_parse_going('草地, "B+2" 賽道, 1400米, 好至快 獎金'), "好至快地")
+        self.assertEqual(_parse_going("好地（待掛牌）"), "")
+
+        rc_base = _build_synthetic_racecard_fixture()
+        rc_base["ok"] = True
+        rr = _build_synthetic_recent_results_fixture()
+        m_date = rc_base["meeting"]["date"]  # 2026-12-30
+        m_venue = rc_base["meeting"]["venue_code"]  # HV
+        # Start with un-posted going ("") on every race to simulate morning '好地（待掛牌）'
+        for r in rc_base["races"]:
+            r["going"] = ""
+
+        r1_h, r1_m = (int(x) for x in rc_base["races"][0]["post_time"].split(":"))
+        r1_post_dt = datetime.strptime(m_date, "%Y-%m-%d").replace(hour=r1_h, minute=r1_m, tzinfo=HKT)
+
+        # Stale morning weather_track cache stuck on '好地（待掛牌）' for the SAME meeting_date
+        stale_wt_cache = compile_weather_track_summary(
+            venue_code=m_venue,
+            meeting_date=m_date,
+            dominant_track="A",
+            racecard_turf_going="",
+        )
+        self.assertEqual(stale_wt_cache["track"]["turf_going"], "好地（待掛牌）")
+        wt_store = {"current": copy.deepcopy(stale_wt_cache)}
+
+        def _make_odds_client(r1_closed: bool = False) -> Any:
+            class _Cli:
+                def fetch_meeting_odds(self, date_str: str, venue_code: str, race_numbers: list[int]) -> dict[str, object]:
+                    by_race = {}
+                    for r in rc_base["races"]:
+                        rno = int(r["race_no"])
+                        closed = r1_closed and rno == 1
+                        win_map = {int(h["horse_no"]): round(2.6 + i * 1.4, 1) for i, h in enumerate(r["runners"])}
+                        pla_map = {k: round(1.0 + (v - 1.0) * 0.3, 1) for k, v in win_map.items()}
+                        by_race[rno] = {
+                            "race_no": rno,
+                            "available": not closed,
+                            "sell_status": "STOP_SELL" if closed else "START_SELL",
+                            "pool_status": "CLOSED" if closed else "START_SELL",
+                            "updated_at": f"{m_date} 18:45 HKT",
+                            "win_odds": {} if closed else win_map,
+                            "place_odds": {} if closed else pla_map,
+                            "hot_favs": [1],
+                            "odds_drops": {},
+                            "scratched_nos": [],
+                        }
+                    return {
+                        "ok": True,
+                        "date": date_str,
+                        "venue_code": venue_code,
+                        "open_races": sum(1 for v in by_race.values() if v["available"]),
+                        "total_races_queried": len(race_numbers),
+                        "by_race": by_race,
+                        "fetched_at": f"{m_date} 18:45 HKT",
+                    }
+            return _Cli()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "dist"
+            snap_dir = root / "snapshots"
+            rc_path = root / "racecard.json"
+
+            # Step A: probe_today_race_day syncs racecard.json with initial placeholder -> '黏地' from going_fetcher
+            with patch("data_fetcher.fetch_upcoming_meeting", return_value=copy.deepcopy(rc_base)):
+                probe_res = probe_today_race_day(
+                    target_date=m_date,
+                    now_hkt=r1_post_dt - timedelta(minutes=25),
+                    sync_racecard=True,
+                    racecard_path=rc_path,
+                    snapshots_dir=snap_dir,
+                    going_fetcher=lambda *a, **kw: {"ok": True, "turf_going": "好地", "source": "馬會排位表掛牌"},
+                )
+            self.assertTrue(probe_res["is_race_day"])
+            self.assertTrue(probe_res["racecard_synced"])
+            self.assertEqual(probe_res["turf_going"], "好地")
+            rc_disk = json.loads(rc_path.read_text(encoding="utf-8"))
+            self.assertTrue(all(r["going"] == "好地" for r in rc_disk["races"]))
+
+            # Reset racecard on disk to empty going ("待掛牌") to prove --pre-race-poll upgrades it end-to-end
+            rc_placeholder = copy.deepcopy(rc_base)
+            rc_path.write_text(json.dumps(rc_placeholder, ensure_ascii=False), encoding="utf-8")
+
+            def _load_rc_from_disk() -> dict[str, Any]:
+                return json.loads(rc_path.read_text(encoding="utf-8"))
+
+            def _save_wt(payload: dict[str, Any]) -> None:
+                wt_store["current"] = copy.deepcopy(payload)
+
+            with (
+                patch("build_static_site.load_racecard", side_effect=_load_rc_from_disk),
+                patch("build_static_site.load_recent_results", return_value=rr),
+                patch("build_static_site.load_weather_track_cache", side_effect=lambda: copy.deepcopy(wt_store["current"])),
+                patch("build_static_site.save_weather_track_cache", side_effect=_save_wt),
+                patch("build_static_site.load_live_odds_cache", return_value=None),
+                patch("build_static_site.save_live_odds_cache", return_value=None),
+                patch("build_static_site.build_and_save_post_race_review", return_value={"cumulative": {}}),
+            ):
+                # Step B: Initial capture at T-30m with stale '好地（待掛牌）' (no live going yet)
+                export_racing_site(
+                    output_dir=out_dir,
+                    odds_only=True,
+                    snapshots_only=True,
+                    now_hkt=r1_post_dt - timedelta(minutes=30),
+                    odds_client=_make_odds_client(r1_closed=False),
+                    snapshots_dir=snap_dir,
+                    going_fetcher=lambda *a, **kw: {},
+                    racecard_path=rc_path,
+                )
+                snap_init = load_all_prediction_snapshots(snap_dir, archives_dir=None)[0]
+                self.assertEqual(snap_init["races"][0]["going"], "好地（待掛牌）")
+
+                # Step C: --pre-race-poll at T-15m picks up official '好地' (overriding cached '好地（待掛牌）'!)
+                run_pre_race_odds_poll(
+                    output_dir=out_dir,
+                    poll_cycles=1,
+                    poll_interval_sec=0,
+                    snapshots_only=True,
+                    snapshots_dir=snap_dir,
+                    odds_client=_make_odds_client(r1_closed=False),
+                    going_fetcher=lambda *a, **kw: {"ok": True, "turf_going": "好地", "source": "馬會排位表掛牌"},
+                    racecard_path=rc_path,
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: r1_post_dt - timedelta(minutes=15),
+                )
+                snap_good = load_all_prediction_snapshots(snap_dir, archives_dir=None)[0]
+                self.assertEqual(snap_good["races"][0]["going"], "好地")
+                self.assertEqual(snap_good["races"][1]["going"], "好地")
+                self.assertEqual(snap_good["weather_track_summary"]["turf_going"], "好地")
+                site_good = json.loads((out_dir / "data" / "racing_snapshot.json").read_text(encoding="utf-8"))
+                self.assertEqual(site_good["races"][0]["going"], "好地")
+
+                # Step D: Mid-meeting rain! R1 pool closes (STOP_SELL -> locked at '好地'),
+                # while HKJC updates going to '黏地' -> then '軟地' for unlocked R2 & R3!
+                run_pre_race_odds_poll(
+                    output_dir=out_dir,
+                    poll_cycles=1,
+                    poll_interval_sec=0,
+                    snapshots_only=True,
+                    snapshots_dir=snap_dir,
+                    odds_client=_make_odds_client(r1_closed=True),
+                    going_fetcher=lambda *a, **kw: {"ok": True, "turf_going": "黏地", "source": "馬會排位表掛牌"},
+                    racecard_path=rc_path,
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: r1_post_dt + timedelta(minutes=2),
+                )
+                # Immediately after R1 locks on this cycle, racecard.json & snapshot must already keep R1='好地' and R2/R3='黏地'!
+                rc_mid = json.loads(rc_path.read_text(encoding="utf-8"))
+                self.assertEqual(rc_mid["races"][0]["going"], "好地")
+                self.assertEqual(rc_mid["races"][1]["going"], "黏地")
+                # Lock R1 is now persisted; next poll brings '軟地'
+                run_pre_race_odds_poll(
+                    output_dir=out_dir,
+                    poll_cycles=1,
+                    poll_interval_sec=0,
+                    snapshots_only=True,
+                    snapshots_dir=snap_dir,
+                    odds_client=_make_odds_client(r1_closed=True),
+                    going_fetcher=lambda *a, **kw: {"ok": True, "turf_going": "軟地", "source": "馬會排位表掛牌"},
+                    racecard_path=rc_path,
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: r1_post_dt + timedelta(minutes=12),
+                )
+
+                # Verify prediction_snapshots: R1 locked & preserved at '好地'; R2/R3 updated to '軟地' with history!
+                snap_rain = load_all_prediction_snapshots(snap_dir, archives_dir=None)[0]
+                self.assertTrue(snap_rain["races"][0]["locked"])
+                self.assertEqual(snap_rain["races"][0]["going"], "好地")
+                self.assertFalse(snap_rain["races"][1]["locked"])
+                self.assertEqual(snap_rain["races"][1]["going"], "軟地")
+                self.assertEqual(snap_rain["races"][2]["going"], "軟地")
+                r2_hist_labels = [x["going"] for x in snap_rain["races"][1]["going_history"]]
+                self.assertEqual(r2_hist_labels, ["好地（待掛牌）", "好地", "黏地", "軟地"])
+
+                # Verify racecard.json on disk: R1 preserved at '好地', R2/R3 updated to '軟地'
+                rc_after = json.loads(rc_path.read_text(encoding="utf-8"))
+                self.assertEqual(rc_after["races"][0]["going"], "好地")
+                self.assertEqual(rc_after["races"][1]["going"], "軟地")
+                self.assertEqual(rc_after["races"][2]["going"], "軟地")
+
+                # Verify racing_snapshot.json: R1 preserved at '好地', R2/R3 show '軟地' & wetness_level=2
+                site_rain = json.loads((out_dir / "data" / "racing_snapshot.json").read_text(encoding="utf-8"))
+                self.assertEqual(site_rain["races"][0]["going"], "好地")
+                self.assertEqual(site_rain["races"][0]["track_profile"]["going_label"], "好地")
+                self.assertEqual(site_rain["races"][1]["going"], "軟地")
+                self.assertEqual(site_rain["races"][1]["track_profile"]["wetness_level"], 2)
+                self.assertTrue(site_rain["races"][1]["track_profile"]["is_affected_going"])
+
+                # Step E: Empty/failed going fetch must NOT downgrade '軟地' back to '好地（待掛牌）'
+                run_pre_race_odds_poll(
+                    output_dir=out_dir,
+                    poll_cycles=1,
+                    poll_interval_sec=0,
+                    snapshots_only=True,
+                    snapshots_dir=snap_dir,
+                    odds_client=_make_odds_client(r1_closed=True),
+                    going_fetcher=lambda *a, **kw: {},
+                    racecard_path=rc_path,
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: r1_post_dt + timedelta(minutes=15),
+                )
+                snap_final = load_all_prediction_snapshots(snap_dir, archives_dir=None)[0]
+                self.assertEqual(snap_final["races"][0]["going"], "好地")
+                self.assertEqual(snap_final["races"][1]["going"], "軟地")
 
 
 if __name__ == "__main__":

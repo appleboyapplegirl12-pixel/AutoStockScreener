@@ -57,6 +57,7 @@ from post_race_review import (
     _parse_race_post_dt_hkt,
     build_and_save_post_race_review,
     evaluate_race_lock_state,
+    merge_race_going_history,
     merge_race_odds_history,
     save_prediction_snapshot,
 )
@@ -296,6 +297,7 @@ def archive_pre_race_snapshot(
                 continue
 
             merge_race_odds_history(old_r, new_r, meeting_date=m_date)
+            merge_race_going_history(old_r, new_r, captured_at_str=eff_hkt_str)
             new_r["first_captured_at"] = old_r.get("first_captured_at") or old_r.get("captured_at") or eff_hkt_str
             new_r["pre_race_updates"] = int(old_r.get("pre_race_updates") or 0) + 1
             if lock_reason:

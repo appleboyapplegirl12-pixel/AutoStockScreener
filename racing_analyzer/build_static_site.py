@@ -20,7 +20,9 @@ from data_fetcher import (
     DATA_DIR,
     HKT,
     STATIC_DIR,
+    apply_going_update_to_racecard,
     evaluate_pre_race_window,
+    fetch_live_track_going,
     fetch_recent_results,
     load_racecard,
     load_recent_results,
@@ -44,11 +46,43 @@ from post_race_review import (
 )
 from race_day_archive import sync_race_day_archive
 from weather_track import (
+    apply_live_going_to_weather_track,
     compile_weather_track_summary,
     fetch_meeting_weather_and_track,
+    is_placeholder_going,
     load_weather_track_cache,
+    normalize_going_label,
     save_weather_track_cache,
 )
+
+
+def _load_locked_races_from_snapshot(
+    m_date: str,
+    m_venue: str,
+    snapshots_dir: Path = SNAPSHOTS_DIR,
+) -> tuple[set[int], dict[int, str]]:
+    """Return `(locked_race_nos, locked_going_by_race)` from the persisted snapshot for `m_date`."""
+    if not m_date:
+        return set(), {}
+    snap_path = _find_existing_snapshot_path(m_date, m_venue, snapshots_dir)
+    if not snap_path or not snap_path.exists():
+        return set(), {}
+    try:
+        snap_doc = json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception:
+        return set(), {}
+    locked_rnos: set[int] = set()
+    locked_going: dict[int, str] = {}
+    for sr in snap_doc.get("races") or []:
+        if not isinstance(sr, dict) or sr.get("race_no") is None:
+            continue
+        if sr.get("locked"):
+            rno = int(sr["race_no"])
+            locked_rnos.add(rno)
+            g = str(sr.get("going") or "").strip()
+            if g:
+                locked_going[rno] = g
+    return locked_rnos, locked_going
 
 
 def _hydrate_snapshot_state_onto_meeting(
@@ -89,6 +123,16 @@ def _hydrate_snapshot_state_onto_meeting(
         race["early_odds"] = sr.get("early_odds")
         race["last_pre_race_odds"] = sr.get("last_pre_race_odds")
         race["odds_snapshots"] = list(sr.get("odds_snapshots") or [])
+        if isinstance(sr.get("going_history"), list):
+            race["going_history"] = list(sr["going_history"])
+        # Preserve locked race's recorded going so mid-meeting going changes never retroactively mutate it
+        if sr.get("locked") and sr.get("going"):
+            race["going"] = str(sr["going"])
+            tp = race.get("track_profile")
+            if isinstance(tp, dict):
+                tp["going_label"] = str(sr["going"])
+                if sr.get("going_source"):
+                    tp["going_source"] = str(sr["going_source"])
         live_meta = race.setdefault("live_odds_meta", {})
         if sr.get("sell_status") and not live_meta.get("sell_status"):
             live_meta["sell_status"] = sr["sell_status"]
@@ -97,6 +141,15 @@ def _hydrate_snapshot_state_onto_meeting(
         live_meta["locked"] = bool(sr.get("locked"))
         live_meta["lock_reason"] = str(sr.get("lock_reason") or "")
         live_meta["odds_snapshots_count"] = len(race["odds_snapshots"])
+    # Sync locked races' preserved going into best_bets cards too
+    locked_going_map = {
+        int(sr["race_no"]): str(sr["going"])
+        for sr in (snap_doc.get("races") or [])
+        if isinstance(sr, dict) and sr.get("race_no") is not None and sr.get("locked") and sr.get("going")
+    }
+    for b in analyzed.get("best_bets") or []:
+        if isinstance(b, dict) and b.get("race_no") is not None and int(b["race_no"]) in locked_going_map:
+            b["going"] = locked_going_map[int(b["race_no"])]
     analyzed["snapshot_locked"] = bool(snap_doc.get("locked"))
     return snap_doc
 
@@ -182,6 +235,8 @@ def export_racing_site(
     now_hkt: datetime | None = None,
     odds_client: HKJCRacingOddsClient | None = None,
     snapshots_dir: Path = SNAPSHOTS_DIR,
+    going_fetcher: Any = None,
+    racecard_path: Path | None = None,
 ) -> dict[str, Any]:
     if refresh and not odds_only:
         if reuse_racecard and (DATA_DIR / "racecard.json").exists():
@@ -215,8 +270,52 @@ def export_racing_site(
     m_venue = meeting.get("venue_code") or ""
     race_nos = [int(r["race_no"]) for r in racecard.get("races", [])]
 
+    # Sync latest HKJC official track going for unlocked races (preserving locked races' going!)
+    locked_rnos, locked_going_map = _load_locked_races_from_snapshot(m_date, m_venue, snapshots_dir=snapshots_dir)
+    unlocked_rnos = [rno for rno in race_nos if rno not in locked_rnos]
+    live_going_info: dict[str, Any] = {}
+    if (refresh or odds_only) and m_date and m_venue and unlocked_rnos:
+        surf_by_rno = {int(r["race_no"]): str(r.get("surface") or "草地") for r in racecard.get("races", []) if r.get("race_no")}
+        try:
+            g_fn = going_fetcher or fetch_live_track_going
+            live_going_info = g_fn(
+                m_date,
+                venue_code=m_venue,
+                race_nos=unlocked_rnos,
+                surface_by_race=surf_by_rno,
+            ) or {}
+        except Exception as exc:
+            print(f"即時場地掛牌同步略過：{exc}")
+
+    going_apply = apply_going_update_to_racecard(
+        racecard,
+        going_info=live_going_info,
+        locked_race_nos=locked_rnos,
+        locked_going_by_race=locked_going_map,
+    )
+    if going_apply.get("changed"):
+        changed_desc = ", ".join(
+            f"R{c['race_no']}:{c['old_going'] or '待掛牌'}→{c['new_going']}"
+            for c in going_apply["changed_races"][:6]
+        )
+        print(f"偵測到馬會場地掛牌更新（僅更新未鎖定場次）：{changed_desc}")
+        rc_write_path = racecard_path or (DATA_DIR / "racecard.json")
+        if rc_write_path.parent.exists() and (racecard_path is not None or (DATA_DIR / "racecard.json").exists()):
+            try:
+                _atomic_write_json(rc_write_path, racecard, compact=False)
+            except Exception as exc:
+                print(f"寫回 racecard.json 場地掛牌略過：{exc}")
+
     weather_track_payload = load_weather_track_cache()
-    if (refresh or odds_only) and (not weather_track_payload or weather_track_payload.get("meeting_date") != m_date):
+    wt_has_placeholder = bool(
+        weather_track_payload
+        and is_placeholder_going(((weather_track_payload.get("track") or {}).get("turf_going")))
+    )
+    if (refresh or odds_only) and (
+        not weather_track_payload
+        or weather_track_payload.get("meeting_date") != m_date
+        or (refresh and wt_has_placeholder)
+    ):
         try:
             print(f"正在抓取天文台／Open-Meteo 馬場天氣與馬會賽道狀況 ({m_date} {m_venue})...")
             weather_track_payload = fetch_meeting_weather_and_track(meeting, racecard.get("races", []))
@@ -234,9 +333,41 @@ def export_racing_site(
             meeting_date=m_date,
             dominant_track=dom_trk,
             has_awt_races=any(r.get("surface") == "全天候跑道" for r in races_list),
-            racecard_turf_going=next((r.get("going") for r in races_list if r.get("surface") != "全天候跑道" and r.get("going")), ""),
-            racecard_awt_going=next((r.get("going") for r in races_list if r.get("surface") == "全天候跑道" and r.get("going")), ""),
+            racecard_turf_going=next(
+                (
+                    normalize_going_label(r.get("going"), surface="草地")
+                    for r in races_list
+                    if r.get("surface") != "全天候跑道" and not is_placeholder_going(r.get("going"))
+                ),
+                "",
+            ),
+            racecard_awt_going=next(
+                (
+                    normalize_going_label(r.get("going"), surface="全天候跑道")
+                    for r in races_list
+                    if r.get("surface") == "全天候跑道" and not is_placeholder_going(r.get("going"))
+                ),
+                "",
+            ),
         )
+
+    # Always overlay latest live going onto weather_track_payload so cached '待掛牌' or stale going updates immediately
+    live_turf_g = going_apply.get("turf_going") or live_going_info.get("turf_going") or ""
+    live_awt_g = going_apply.get("awt_going") or live_going_info.get("awt_going") or ""
+    if live_turf_g or live_awt_g or live_going_info.get("penetrometer") is not None or live_going_info.get("clegg_hammer") is not None:
+        weather_track_payload, wt_changed = apply_live_going_to_weather_track(
+            weather_track_payload,
+            turf_going=live_turf_g,
+            awt_going=live_awt_g,
+            penetrometer=live_going_info.get("penetrometer"),
+            clegg_hammer=live_going_info.get("clegg_hammer"),
+            going_source=live_going_info.get("source") or going_apply.get("source") or "馬會掛牌",
+        )
+        if wt_changed and (refresh or odds_only):
+            try:
+                save_weather_track_cache(weather_track_payload)
+            except Exception:
+                pass
 
     analyzed = analyze_full_meeting(racecard, results, weather_track=weather_track_payload)
 
@@ -293,7 +424,27 @@ def export_racing_site(
             late_gate_grace_minutes=late_gate_grace_minutes,
         )
 
-    _hydrate_snapshot_state_onto_meeting(analyzed, snapshots_dir=snapshots_dir)
+    persisted_snap = _hydrate_snapshot_state_onto_meeting(analyzed, snapshots_dir=snapshots_dir)
+    # If any race just transitioned to locked during this run, reconcile its preserved going back to racecard.json
+    if isinstance(persisted_snap, dict):
+        post_locked_going = {
+            int(sr["race_no"]): str(sr["going"])
+            for sr in (persisted_snap.get("races") or [])
+            if isinstance(sr, dict) and sr.get("race_no") is not None and sr.get("locked") and sr.get("going")
+        }
+        rc_reconciled = False
+        for rc_r in racecard.get("races") or []:
+            rno_i = int(rc_r.get("race_no") or 0)
+            if rno_i in post_locked_going and rc_r.get("going") != post_locked_going[rno_i]:
+                rc_r["going"] = post_locked_going[rno_i]
+                rc_reconciled = True
+        if rc_reconciled:
+            rc_write_path = racecard_path or (DATA_DIR / "racecard.json")
+            if rc_write_path.parent.exists() and (racecard_path is not None or (DATA_DIR / "racecard.json").exists()):
+                try:
+                    _atomic_write_json(rc_write_path, racecard, compact=False)
+                except Exception:
+                    pass
     post_race_review = build_and_save_post_race_review(recent_results=results)
     analyzed["post_race_review"] = post_race_review
     attach_review_insights_to_meeting(analyzed, post_race_review)
@@ -348,13 +499,16 @@ def run_pre_race_odds_poll(
     snapshots_only: bool = True,
     snapshots_dir: Path = SNAPSHOTS_DIR,
     odds_client: HKJCRacingOddsClient | None = None,
+    going_fetcher: Any = None,
+    racecard_path: Path | None = None,
     sleep_fn: Any = time.sleep,
     now_fn: Any = None,
 ) -> dict[str, Any]:
     """
-    Short-interval pre-race odds capture loop (for race-day windows from T-35m to post_time+5m).
-    - Cycle 1 runs `export_racing_site(odds_only=True, snapshots_only=snapshots_only)` to capture
-      or update early/latest pre-race odds with dynamic pool/result-based locking.
+    Short-interval pre-race odds & live going capture loop (for race-day windows from T-35m to post_time+5m).
+    - Each cycle runs `export_racing_site(odds_only=True, snapshots_only=snapshots_only)` to capture
+      live HKJC going updates (unlocked races only) and early/latest pre-race odds with dynamic
+      pool/result-based locking.
     - Stops early if all in-window races are already locked (pool closed / official result / grace exceeded)
       or if no race is inside the `[post_time - 35m, post_time + 5m]` window.
     """
@@ -367,7 +521,7 @@ def run_pre_race_odds_poll(
     for cycle in range(1, total_cycles + 1):
         cur_now = now_fn() if callable(now_fn) else datetime.now(HKT)
         cycles_run = cycle
-        print(f"[Pre-Race Odds Poll] 第 {cycle}/{total_cycles} 輪抓飛 ({cur_now.strftime('%H:%M:%S HKT')})...")
+        print(f"[Pre-Race Odds Poll] 第 {cycle}/{total_cycles} 輪抓飛＋場地掛牌 ({cur_now.strftime('%H:%M:%S HKT')})...")
         last_analyzed = export_racing_site(
             output_dir=output_dir,
             refresh=False,
@@ -380,6 +534,8 @@ def run_pre_race_odds_poll(
             now_hkt=cur_now,
             odds_client=odds_client,
             snapshots_dir=snapshots_dir,
+            going_fetcher=going_fetcher,
+            racecard_path=racecard_path,
         )
         m_date = str((last_analyzed.get("meeting") or {}).get("date") or "")
         races = last_analyzed.get("races") or []

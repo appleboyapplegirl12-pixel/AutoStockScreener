@@ -412,6 +412,66 @@ def merge_race_odds_history(
     return appended
 
 
+def _is_placeholder_going_str(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s or s in ("-", "---", "N/A", "未知"):
+        return True
+    return "待掛牌" in s or "未掛牌" in s
+
+
+def merge_race_going_history(
+    old_r: dict[str, Any] | None,
+    new_r: dict[str, Any],
+    captured_at_str: str = "",
+) -> bool:
+    """
+    Preserve chronological `going_history` across unlocked pre-race updates and guard against
+    downgrading a real published going (e.g. '黏地') back to a placeholder ('好地（待掛牌）').
+
+    Returns True if going changed to a distinct new value.
+    """
+    old_going = str((old_r or {}).get("going") or "").strip()
+    old_source = str((old_r or {}).get("going_source") or "").strip()
+    new_going = str(new_r.get("going") or "").strip()
+    new_source = str(new_r.get("going_source") or "").strip()
+
+    # Never downgrade a real published going back to an empty / '待掛牌' placeholder
+    if old_going and not _is_placeholder_going_str(old_going) and _is_placeholder_going_str(new_going):
+        new_r["going"] = old_going
+        if old_source:
+            new_r["going_source"] = old_source
+        new_going = old_going
+        new_source = old_source
+
+    history: list[dict[str, Any]] = []
+    if isinstance(old_r, dict) and isinstance(old_r.get("going_history"), list):
+        history = [dict(x) for x in old_r["going_history"] if isinstance(x, dict) and x.get("going")]
+    elif old_going:
+        history = [
+            {
+                "going": old_going,
+                "source": old_source or ("預設／待馬會掛牌" if _is_placeholder_going_str(old_going) else "馬會掛牌"),
+                "recorded_at": str((old_r or {}).get("first_captured_at") or (old_r or {}).get("captured_at") or ""),
+            }
+        ]
+
+    changed = False
+    if new_going:
+        last_g = str(history[-1].get("going") or "") if history else ""
+        if new_going != last_g:
+            history.append(
+                {
+                    "going": new_going,
+                    "source": new_source or ("預設／待馬會掛牌" if _is_placeholder_going_str(new_going) else "馬會掛牌"),
+                    "recorded_at": captured_at_str or str(new_r.get("captured_at") or ""),
+                }
+            )
+            changed = bool(old_going and new_going != old_going)
+
+    new_r["going_history"] = history
+    return changed
+
+
 def _atomic_write_json(path: Path, payload: Any, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -647,6 +707,13 @@ def _build_race_snapshot_entry(
             "ev": _safe_float(dk_runner.get("live_ev")),
         }
 
+    tp_meta = race.get("track_profile") or {}
+    going_val = str(race.get("going") or tp_meta.get("going_label") or "").strip()
+    going_src = str(
+        tp_meta.get("going_source")
+        or ("預設／待馬會掛牌" if _is_placeholder_going_str(going_val) else ("馬會掛牌" if going_val else ""))
+    )
+
     entry = {
         "race_no": int(race["race_no"]),
         "race_name": race.get("race_name", ""),
@@ -655,7 +722,11 @@ def _build_race_snapshot_entry(
         "venue_code": race.get("venue_code", ""),
         "surface": race.get("surface", "草地"),
         "track": race.get("track", ""),
-        "going": race.get("going", ""),
+        "going": going_val,
+        "going_source": going_src,
+        "going_history": (
+            [{"going": going_val, "source": going_src, "recorded_at": captured_at_str}] if going_val else []
+        ),
         "distance": int(race.get("distance") or 1200),
         "race_class": race.get("race_class", ""),
         "rating_band": race.get("rating_band", ""),
@@ -883,13 +954,28 @@ def save_prediction_snapshot(
 
             # Rule 4: Never downgrade an existing live-odds snapshot to a no-odds snapshot
             # UNLESS scratchings changed (scratched_hash mismatch forces pre-race refresh).
+            # If only going updated to a real non-placeholder label on an unlocked race during a no-odds run,
+            # preserve live odds & predictions while still recording the going update!
             if old_r.get("live_odds_available") and not new_r.get("live_odds_available") and not scratched_changed:
+                old_g = str(old_r.get("going") or "").strip()
+                new_g = str(new_r.get("going") or "").strip()
+                if new_g and not _is_placeholder_going_str(new_g) and new_g != old_g:
+                    patched = dict(old_r)
+                    patched["going"] = new_g
+                    if new_r.get("going_source"):
+                        patched["going_source"] = new_r["going_source"]
+                    merge_race_going_history(old_r, patched, captured_at_str=now_str)
+                    patched["captured_at"] = now_str
+                    merged_races.append(patched)
+                    updated_count += 1
+                    continue
                 merged_races.append(old_r)
                 preserved_count += 1
                 continue
 
-            # Preserve immutable early_odds, update last_pre_race_odds & odds_snapshots
+            # Preserve immutable early_odds, update last_pre_race_odds & odds_snapshots & going_history
             odds_appended = merge_race_odds_history(old_r, new_r, meeting_date=m_date)
+            going_changed = merge_race_going_history(old_r, new_r, captured_at_str=now_str)
             new_r["first_captured_at"] = old_r.get("first_captured_at") or old_r.get("captured_at") or now_str
             new_r["pre_race_updates"] = int(old_r.get("pre_race_updates") or 0) + 1
             if lock_reason:
@@ -898,9 +984,10 @@ def save_prediction_snapshot(
                 new_r["scratched_refresh"] = True
                 scratched_changed_races.append(rno)
 
-            # Skip pure no-op update when odds, scratchings, and prediction fields are unchanged
+            # Skip pure no-op update when odds, going, scratchings, and prediction fields are unchanged
             if (
                 not odds_appended
+                and not going_changed
                 and not scratched_changed
                 and _race_substantive_signature(old_r) == _race_substantive_signature(new_r)
             ):
