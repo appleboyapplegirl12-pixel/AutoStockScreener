@@ -14,7 +14,7 @@
   "model_version": "v2.2 (Weather & Track Conditions + Bayesian Shrinkage + Anchor Risk Guards + Discounted Harville)",
   "first_captured_at": "2026-12-31 01:32 HKT",
   "updated_at": "2027-01-01 05:32 HKT",
-  "locked": false,
+  "locked": true,
   "live_odds_available": false,
   "live_odds_open_races": 0,
   "weather_track_summary": {
@@ -4262,8 +4262,8 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2027-01-01 05:32 HKT",
-      "locked": false,
-      "lock_reason": "",
+      "locked": true,
+      "lock_reason": "official_result",
       "early_odds": null,
       "last_pre_race_odds": null,
       "odds_snapshots": [],
@@ -4729,7 +4729,8 @@
           "odds_drop_value": null
         }
       ],
-      "pre_race_updates": 2
+      "pre_race_updates": 2,
+      "locked_at": "2027-01-01 19:37 HKT"
     },
     {
       "race_no": 11,
@@ -4765,8 +4766,8 @@
       "value_picks_count": 0,
       "first_captured_at": "2026-12-31 01:32 HKT",
       "captured_at": "2027-01-01 05:32 HKT",
-      "locked": false,
-      "lock_reason": "",
+      "locked": true,
+      "lock_reason": "official_result",
       "early_odds": null,
       "last_pre_race_odds": null,
       "odds_snapshots": [],
@@ -5230,7 +5231,8 @@
           "odds_drop_value": null
         }
       ],
-      "pre_race_updates": 2
+      "pre_race_updates": 2,
+      "locked_at": "2027-01-01 19:37 HKT"
     }
   ]
 }
