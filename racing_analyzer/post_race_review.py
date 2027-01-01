@@ -296,9 +296,9 @@ def _extract_odds_point_from_race_entry(
         hk = str(hno)
         wo = _safe_float(r.get("live_win_odds"))
         po = _safe_float(r.get("live_place_odds"))
-        if wo is not None and 1.01 <= wo <= 999.0:
+        if wo is not None and 1.01 <= wo < 999.0:
             win_odds[hk] = round(wo, 2)
-        if po is not None and 1.01 <= po <= 999.0:
+        if po is not None and 1.01 <= po < 999.0:
             place_odds[hk] = round(po, 2)
         if r.get("hot_favourite"):
             hot_favs.append(hno)
@@ -1666,7 +1666,40 @@ def evaluate_post_race_review(
                 day_unsettled_count += 1
                 continue
 
-            sorted_res = sorted(res_rows, key=lambda x: int(x.get("place") or 99))
+            runners_snap = sr.get("runners") or []
+            if not runners_snap:
+                day_unsettled_count += 1
+                continue
+
+            raw_sorted_res = sorted(res_rows, key=lambda x: int(x.get("place") or 99))
+
+            # Map each snapshot runner -> actual result row first so foreign-race / cross-date
+            # contaminated rows (e.g. HKJC LocalResults fallback to prior meeting) are filtered out!
+            matched_rows: dict[int, dict[str, Any]] = {}
+            official_odds_map: dict[int, float] = {}
+            for r in runners_snap:
+                hno = int(r["horse_no"])
+                mrow = _match_result_row(r, raw_sorted_res)
+                if mrow is not None:
+                    matched_rows[hno] = mrow
+                    ow = _safe_float(mrow.get("win_odds"))
+                    if ow is not None and 1.0 < ow < 999.0:
+                        official_odds_map[hno] = ow
+
+            if not matched_rows:
+                day_unsettled_count += 1
+                continue
+
+            # Prefer strictly matched runner result rows (eliminates duplicate place=1 rows from
+            # cross-date pollution while preserving normal synthetic tests where >=3 runners match).
+            if len(matched_rows) >= min(3, len(runners_snap)):
+                sorted_res = sorted(
+                    matched_rows.values(),
+                    key=lambda x: (int(x.get("place") or 99), _norm_name(x.get("horse_name"))),
+                )
+            else:
+                sorted_res = raw_sorted_res
+
             winners = [x for x in sorted_res if int(x.get("place") or 99) == 1]
             if not winners:
                 day_unsettled_count += 1
@@ -1676,27 +1709,6 @@ def evaluate_post_race_review(
             place_spots = 3 if actual_field >= 8 else 2
             top2_rows = [x for x in sorted_res if int(x.get("place") or 99) <= 2]
             top_place_rows = [x for x in sorted_res if int(x.get("place") or 99) <= place_spots]
-
-            runners_snap = sr.get("runners") or []
-            if not runners_snap:
-                day_unsettled_count += 1
-                continue
-
-            # Map each snapshot runner -> actual result row
-            matched_rows: dict[int, dict[str, Any]] = {}
-            official_odds_map: dict[int, float] = {}
-            for r in runners_snap:
-                hno = int(r["horse_no"])
-                mrow = _match_result_row(r, sorted_res)
-                if mrow is not None:
-                    matched_rows[hno] = mrow
-                    ow = _safe_float(mrow.get("win_odds"))
-                    if ow is not None and ow > 1.0:
-                        official_odds_map[hno] = ow
-
-            if not matched_rows:
-                day_unsettled_count += 1
-                continue
 
             # Exclude late-scratched runners (recorded in snapshot or archived scratched_runners.json)
             # that did not actually run (absent from matched_rows) from calibration, legs, top3, and dark_horse.
@@ -1717,13 +1729,18 @@ def evaluate_post_race_review(
             if not active_runners_snap:
                 active_runners_snap = list(runners_snap)
 
-            # Determine pre-race live odds vs official SP fallback for EV calculation
+            # Determine pre-race live odds vs official SP fallback for EV calculation.
+            # Guard against HKJC unopened-pool sentinel odds (>= 999.0) or sparse pools (<50% coverage /
+            # broken overround <0.50) which previously caused +4600%~+17800% EV anomalies.
             pre_race_odds_map = {
                 int(r["horse_no"]): float(r["live_win_odds"])
                 for r in active_runners_snap
-                if _safe_float(r.get("live_win_odds")) and float(r["live_win_odds"]) > 1.0
+                if _safe_float(r.get("live_win_odds")) is not None and 1.01 <= float(r["live_win_odds"]) < 999.0
             }
-            use_pre_race_odds = len(pre_race_odds_map) >= 2
+            min_pre_coverage = max(2, int(len(active_runners_snap) * 0.5)) if len(active_runners_snap) >= 4 else 2
+            pre_overround = sum(1.0 / o for o in pre_race_odds_map.values()) if pre_race_odds_map else 0.0
+            pre_overround_ok = True if len(pre_race_odds_map) < 4 else (pre_overround >= 0.50)
+            use_pre_race_odds = len(pre_race_odds_map) >= min_pre_coverage and pre_overround_ok
             eval_odds_map = pre_race_odds_map if use_pre_race_odds else official_odds_map
             odds_source = "pre_race_live" if use_pre_race_odds else ("official_sp_fallback" if len(official_odds_map) >= 2 else "no_odds")
             day_odds_sources.add(odds_source)
@@ -2012,15 +2029,23 @@ def evaluate_post_race_review(
             ]
 
             bk_hno_int = int(bk["horse_no"]) if bk.get("horse_no") is not None else None
-            bk_ev_eff = bk.get("ev")
-            if bk_ev_eff is None and bk_hno_int is not None and bk_hno_int in blended_map:
+            bk_pre_odd = (
+                pre_race_odds_map.get(bk_hno_int)
+                if (use_pre_race_odds and bk_hno_int is not None)
+                else None
+            )
+            if use_pre_race_odds and bk.get("ev") is not None and bk_pre_odd is not None:
+                bk_ev_eff = bk.get("ev")
+            elif bk_hno_int is not None and bk_hno_int in blended_map:
                 bk_ev_eff = blended_map[bk_hno_int]["ev"]
+            else:
+                bk_ev_eff = None
 
             if bk and (bk.get("is_overbet_no_edge") or bk.get("gate_status") == "OVERBET_NO_EDGE"):
                 cum_overbet_gate_blocked += 1
                 day_overbet_gate_blocked += 1
 
-            bk_eval_odd = eval_odds_map.get(bk_hno_int) if bk_hno_int is not None else _safe_float(bk.get("live_win_odds"))
+            bk_eval_odd = eval_odds_map.get(bk_hno_int) if bk_hno_int is not None else bk_pre_odd
             hot_loss = classify_hot_banker_loss_causes(
                 sr,
                 bk,
@@ -2063,10 +2088,18 @@ def evaluate_post_race_review(
                     "banker": {
                         "horse_no": bk.get("horse_no"),
                         "horse_name": bk.get("horse_name", ""),
-                        "win_prob": bk.get("blended_win_prob") if bk.get("blended_win_prob") is not None else bk.get("win_prob"),
-                        "place_prob": bk.get("blended_place_prob") if bk.get("blended_place_prob") is not None else bk.get("place_prob"),
+                        "win_prob": (
+                            bk.get("blended_win_prob")
+                            if (use_pre_race_odds and bk.get("blended_win_prob") is not None)
+                            else bk.get("win_prob")
+                        ),
+                        "place_prob": (
+                            bk.get("blended_place_prob")
+                            if (use_pre_race_odds and bk.get("blended_place_prob") is not None)
+                            else bk.get("place_prob")
+                        ),
                         "fair_win_odds": bk.get("fair_win_odds"),
-                        "pre_race_odds": bk.get("live_win_odds"),
+                        "pre_race_odds": bk_pre_odd,
                         "official_odds": bk_actual_odds,
                         "ev": round(float(bk_ev_eff), 4) if bk_ev_eff is not None else None,
                         "actual_place": bk_actual_place,

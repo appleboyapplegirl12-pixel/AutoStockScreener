@@ -63,7 +63,7 @@ function parseValidOdd(val) {
   const s = String(val).trim().toUpperCase();
   if (!s || isEmptyOrDashOdds(s) || isExplicitScratchedValue(s)) return null;
   const n = Number(s);
-  return Number.isFinite(n) && n >= 1.01 && n <= 999 ? n : null;
+  return Number.isFinite(n) && n >= 1.01 && n < 999 ? n : null;
 }
 
 // Synchronous pure-JS SHA-256 (returns lowercase hex; matches Python hashlib.sha256)

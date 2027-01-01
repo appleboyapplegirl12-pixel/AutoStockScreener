@@ -843,9 +843,28 @@ def archive_race_results(
             "settled_races_count": 0,
         }
 
-    # Merge existing & incoming rows by (race_no, horse_no, brand_no, horse_name) so settled races are never lost
+    # Replace per-race rows cleanly when incoming official results have a full race (>=4 runners)
+    # so previously archived cross-date/fallback contaminants are purged instead of accumulated.
+    incoming_by_rno: dict[int, list[dict[str, Any]]] = {}
+    for row in incoming_rows:
+        rn = int(row.get("race_no") or 0)
+        if rn > 0:
+            incoming_by_rno.setdefault(rn, []).append(row)
+    replaced_rnos = {rn for rn, rlist in incoming_by_rno.items() if len(rlist) >= 4}
+
     merged_map: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for row in existing_rows + incoming_rows:
+    for row in existing_rows:
+        rn = int(row.get("race_no") or 0)
+        if rn in replaced_rnos:
+            continue
+        key = (
+            rn,
+            int(row["horse_no"]) if row.get("horse_no") is not None else -1,
+            str(row.get("brand_no") or "").strip().upper(),
+            str(row.get("horse_name") or "").strip(),
+        )
+        merged_map[key] = row
+    for row in incoming_rows:
         key = (
             int(row.get("race_no") or 0),
             int(row["horse_no"]) if row.get("horse_no") is not None else -1,

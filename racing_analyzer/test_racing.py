@@ -2867,6 +2867,177 @@ console.log(JSON.stringify({{
                 self.assertEqual(snap_final["races"][0]["going"], "好地")
                 self.assertEqual(snap_final["races"][1]["going"], "軟地")
 
+    def test_cross_date_result_contamination_and_999_sentinel_odds_guards(self) -> None:
+        from unittest.mock import patch
+        import data_fetcher as df_mod
+        from data_fetcher import _extract_results_page_date_and_race, _parse_results_page
+        from hkjc_racing_odds import _safe_odd, parse_race_pm_pools
+        from post_race_review import evaluate_post_race_review
+
+        # 1. _extract_results_page_date_and_race & _parse_results_page reject HKJC silent fallback page
+        class _FakeEl:
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def get_text(self, *_args: object, **_kwargs: object) -> str:
+                return self._text
+
+        class _FakeResultsSoup:
+            def __init__(self, date_hdr: str, race_tab: str) -> None:
+                self._date_el = _FakeEl(date_hdr)
+                self._tab_el = _FakeEl(race_tab)
+
+            def select(self, sel: str) -> list[_FakeEl]:
+                return [self._date_el] if "raceMeeting" in sel or "f_fs13" in sel else []
+
+            def select_one(self, sel: str) -> _FakeEl | None:
+                return self._tab_el if "race_tab" in sel else None
+
+            def get_text(self, *_args: object, **_kwargs: object) -> str:
+                return f"{self._date_el._text} {self._tab_el._text}"
+
+            def find_all(self, *_args: object, **_kwargs: object) -> list[object]:
+                return []
+
+        fake_fallback_soup = _FakeResultsSoup(
+            "賽事日期: 29/12/2026 跑馬地",
+            "第 1 場 (298) 第五班 - 1650米 - (40-0) 好地",
+        )
+        p_date, p_rno = _extract_results_page_date_and_race(fake_fallback_soup)
+        self.assertEqual(p_date, "2026-12-29")
+        self.assertEqual(p_rno, 1)
+        with patch.object(df_mod, "_make_soup", return_value=fake_fallback_soup):
+            # Requesting 2027-01-01 when HKJC returned 2026-12-29 -> MUST return empty!
+            self.assertEqual(_parse_results_page("<html></html>", "2027-01-01", 1), [])
+            # Requesting Race 3 when page shows Race 1 -> MUST return empty!
+            self.assertEqual(_parse_results_page("<html></html>", "2026-12-29", 3), [])
+
+        if df_mod.BeautifulSoup is not None and df_mod.requests is not None:
+            fallback_html = """
+            <html><body>
+              <div class="raceMeeting_select">賽事日期: 29/12/2026 跑馬地</div>
+              <div class="race_tab">第 1 場 (298) 第五班 - 1650米 - (40-0) 好地</div>
+              <table>
+                <tr><th>名次</th><th>馬號</th><th>馬名</th><th>騎師</th><th>練馬師</th><th>實際負磅</th><th>排位體重</th><th>檔位</th><th>頭馬距離</th><th>沿途走位</th><th>完成時間</th><th>獨贏賠率</th></tr>
+                <tr><td>1</td><td>8</td><td>銳一 (J037)</td><td>布文</td><td>方嘉柏</td><td>126</td><td>1100</td><td>3</td><td>-</td><td>4 4 3 1</td><td>1.40.10</td><td>2.7</td></tr>
+                <tr><td>2</td><td>1</td><td>安定神駒 (L059)</td><td>潘頓</td><td>蔡約翰</td><td>128</td><td>1120</td><td>1</td><td>1</td><td>2 2 2 2</td><td>1.40.25</td><td>19</td></tr>
+                <tr><td>3</td><td>2</td><td>無極勇將 (J169)</td><td>田泰安</td><td>告東尼</td><td>125</td><td>1090</td><td>4</td><td>2</td><td>3 3 4 3</td><td>1.40.40</td><td>10</td></tr>
+                <tr><td>4</td><td>3</td><td>第四馬 (K111)</td><td>艾兆禮</td><td>呂健威</td><td>124</td><td>1080</td><td>5</td><td>3</td><td>5 5 5 4</td><td>1.40.60</td><td>8.5</td></tr>
+              </table>
+            </body></html>
+            """
+            self.assertEqual(_parse_results_page(fallback_html, "2027-01-01", 1), [])
+            self.assertEqual(_parse_results_page(fallback_html, "2026-12-29", 3), [])
+            valid_recs = _parse_results_page(fallback_html, "2026-12-29", 1)
+            self.assertEqual(len(valid_recs), 4)
+            self.assertEqual(valid_recs[0]["horse_name"], "銳一")
+
+        # 2. HKJC 999 unopened-pool sentinel odds are rejected & not misclassified as scratched
+        self.assertIsNone(_safe_odd("999"))
+        self.assertIsNone(_safe_odd(999.0))
+        self.assertEqual(_safe_odd("24.5"), 24.5)
+        unopened_resp = {
+            "data": {
+                "raceMeetings": [
+                    {
+                        "pmPools": [
+                            {
+                                "id": "MTG_20270101_0003WIN3",
+                                "status": "START_SELL",
+                                "sellStatus": "START_SELL",
+                                "oddsType": "WIN",
+                                "oddsNodes": [
+                                    {"combString": "01", "oddsValue": "1.6"},
+                                    {"combString": "02", "oddsValue": "999"},
+                                    {"combString": "03", "oddsValue": "999"},
+                                    {"combString": "04", "oddsValue": "999"},
+                                    {"combString": "05", "oddsValue": "999"},
+                                    {"combString": "06", "oddsValue": "999"},
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        parsed_unopened = parse_race_pm_pools(unopened_resp, race_no=3)
+        self.assertFalse(parsed_unopened["available"])
+        self.assertEqual(parsed_unopened["win_odds"], {})
+        self.assertEqual(parsed_unopened["scratched_nos"], [])
+        self.assertEqual(parsed_unopened["sentinel_999_nos"], [2, 3, 4, 5, 6])
+
+        # 3. evaluate_post_race_review self-heals polluted results (duplicate 1. 銳一) & 999.0 EV explosions!
+        poisoned_snap = {
+            "meeting": {"date": "2027-01-01", "weekday": "星期五", "venue": "沙田", "venue_code": "ST", "total_races": 1},
+            "locked": True,
+            "live_odds_available": True,
+            "races": [
+                {
+                    "race_no": 3,
+                    "race_name": "洋紫荊短途錦標",
+                    "post_time": "13:30",
+                    "surface": "草地",
+                    "going": "好地",
+                    "distance": 1000,
+                    "field_size": 5,
+                    "place_spots": 2,
+                    "tier": "C",
+                    "live_odds_available": True,
+                    "banker": {
+                        "horse_no": 1,
+                        "horse_name": "包裝戰仕",
+                        "brand_no": "K001",
+                        "win_prob": 0.40,
+                        "place_prob": 0.72,
+                        "blended_win_prob": 0.18,
+                        "fair_win_odds": 2.5,
+                        "live_win_odds": 999.0,
+                        "ev": 178.2783,
+                    },
+                    "legs": [
+                        {"horse_no": 2, "horse_name": "千帆駒", "brand_no": "L153"},
+                        {"horse_no": 3, "horse_name": "櫻花酒杯", "brand_no": "L230"},
+                        {"horse_no": 4, "horse_name": "一起美麗", "brand_no": "K600"},
+                    ],
+                    "top3": [
+                        {"horse_no": 1, "horse_name": "包裝戰仕", "brand_no": "K001"},
+                        {"horse_no": 2, "horse_name": "千帆駒", "brand_no": "L153"},
+                        {"horse_no": 3, "horse_name": "櫻花酒杯", "brand_no": "L230"},
+                    ],
+                    "runners": [
+                        {"horse_no": 1, "horse_name": "包裝戰仕", "brand_no": "K001", "win_prob": 0.40, "place_prob": 0.72, "live_win_odds": 999.0, "ev": 178.2783},
+                        {"horse_no": 2, "horse_name": "千帆駒", "brand_no": "L153", "win_prob": 0.20, "place_prob": 0.50, "live_win_odds": 999.0, "ev": 43.76},
+                        {"horse_no": 3, "horse_name": "櫻花酒杯", "brand_no": "L230", "win_prob": 0.15, "place_prob": 0.40, "live_win_odds": 999.0, "ev": 31.25},
+                        {"horse_no": 4, "horse_name": "一起美麗", "brand_no": "K600", "win_prob": 0.15, "place_prob": 0.35, "live_win_odds": 999.0, "ev": 28.94},
+                        {"horse_no": 5, "horse_name": "超輕鬆", "brand_no": "L148", "win_prob": 0.10, "place_prob": 0.25, "live_win_odds": 999.0, "ev": 20.0},
+                    ],
+                }
+            ],
+        }
+        polluted_results = [
+            # Foreign-race contaminants from 2026-12-29 HV R1 stamped with 2027-01-01
+            {"date": "2027-01-01", "race_no": 3, "place": 1, "horse_name": "銳一", "brand_no": "J037", "win_odds": 2.7, "field_size": 12},
+            {"date": "2027-01-01", "race_no": 3, "place": 2, "horse_name": "安定神駒", "brand_no": "L059", "win_odds": 19.0, "field_size": 12},
+            {"date": "2027-01-01", "race_no": 3, "place": 3, "horse_name": "無極勇將", "brand_no": "J169", "win_odds": 10.0, "field_size": 12},
+            # Real 2027-01-01 ST R3 results
+            {"date": "2027-01-01", "race_no": 3, "place": 1, "horse_name": "櫻花酒杯", "brand_no": "L230", "win_odds": 11.0, "field_size": 5},
+            {"date": "2027-01-01", "race_no": 3, "place": 2, "horse_name": "千帆駒", "brand_no": "L153", "win_odds": 5.9, "field_size": 5},
+            {"date": "2027-01-01", "race_no": 3, "place": 3, "horse_name": "超輕鬆", "brand_no": "L148", "win_odds": 15.0, "field_size": 5},
+            {"date": "2027-01-01", "race_no": 3, "place": 4, "horse_name": "包裝戰仕", "brand_no": "K001", "win_odds": 1.8, "field_size": 5},
+            {"date": "2027-01-01", "race_no": 3, "place": 5, "horse_name": "一起美麗", "brand_no": "K600", "win_odds": 20.0, "field_size": 5},
+        ]
+        rev = evaluate_post_race_review(snapshots=[poisoned_snap], recent_results=polluted_results)
+        r3 = rev["daily_reviews"][0]["races"][0]
+        # Top 3 must be ONLY real ST R3 finishers (1, 2, 3), NEVER '銳一'!
+        self.assertEqual([x["place"] for x in r3["actual_top3"]], [1, 2, 3])
+        self.assertEqual([x["horse_name"] for x in r3["actual_top3"]], ["櫻花酒杯", "千帆駒", "超輕鬆"])
+        # Poisoned 999.0 odds must be rejected -> falls back to official SP, EV is reasonable (not +17827%!)
+        self.assertEqual(r3["odds_source"], "official_sp_fallback")
+        self.assertIsNone(r3["banker"]["pre_race_odds"])
+        self.assertLess(abs(r3["banker"]["ev"]), 2.0)
+        # Positive-EV value picks are recovered (instead of dropped by 999.0 > max_odds=25.0)!
+        self.assertGreaterEqual(rev["daily_reviews"][0]["summary"]["value_bets"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

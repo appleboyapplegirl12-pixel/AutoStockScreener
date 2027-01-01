@@ -792,11 +792,68 @@ def _extract_results_race_meta(soup: Any, race_no: int) -> dict[str, Any]:
     }
 
 
+def _extract_results_page_date_and_race(soup: Any) -> tuple[str, int | None]:
+    """
+    Extract the actual meeting date (YYYY-MM-DD) and race number displayed on a LocalResults.aspx
+    page so we can reject HKJC silent fallbacks to the previous race day or wrong race number.
+    """
+    page_date = ""
+    page_race_no: int | None = None
+
+    # 1. Check dedicated date header blocks first (e.g. "賽事日期: 29/12/2026 跑馬地")
+    for sel in (".raceMeeting_select", "span.f_fl.f_fs13", ".f_fs13"):
+        for el in soup.select(sel):
+            txt = _clean(el.get_text(" ", strip=True))
+            if not page_date:
+                m_dmy = re.search(r"賽事日期[:：]?\s*(\d{1,2})/(\d{1,2})/(\d{4})", txt)
+                if m_dmy:
+                    page_date = f"{int(m_dmy.group(3)):04d}-{int(m_dmy.group(2)):02d}-{int(m_dmy.group(1)):02d}"
+                else:
+                    m_zh = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", txt)
+                    if m_zh:
+                        page_date = f"{int(m_zh.group(1)):04d}-{int(m_zh.group(2)):02d}-{int(m_zh.group(3)):02d}"
+            if page_date:
+                break
+        if page_date:
+            break
+
+    # Fallback: check selected <option selected> in date dropdown or full text "賽事日期: DD/MM/YYYY"
+    if not page_date:
+        sel_opt = soup.select_one("select option[selected]")
+        if sel_opt:
+            m_opt = re.match(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*$", sel_opt.get_text(strip=True))
+            if m_opt:
+                page_date = f"{int(m_opt.group(3)):04d}-{int(m_opt.group(2)):02d}-{int(m_opt.group(1)):02d}"
+    if not page_date:
+        full_txt = _clean(soup.get_text(" ", strip=True))
+        m_full = re.search(r"賽事日期[:：]\s*(\d{1,2})/(\d{1,2})/(\d{4})", full_txt)
+        if m_full:
+            page_date = f"{int(m_full.group(3)):04d}-{int(m_full.group(2)):02d}-{int(m_full.group(1)):02d}"
+
+    # 2. Extract displayed race number from dedicated .race_tab block
+    race_tab = soup.select_one(".race_tab")
+    if race_tab:
+        rt_txt = _clean(race_tab.get_text(" ", strip=True))
+        m_rno = re.search(r"第\s*(\d{1,2})\s*場", rt_txt)
+        if m_rno:
+            page_race_no = int(m_rno.group(1))
+
+    return page_date, page_race_no
+
+
 def _parse_results_page(html_text: str, date_str: str, race_no: int) -> list[dict[str, Any]]:
-    """Parse one race's official results from LocalResults.aspx."""
+    """Parse one race's official results from LocalResults.aspx with strict date/race verification."""
     soup = _make_soup(html_text)
     full_txt = _clean(soup.get_text(" ", strip=True))
     if "沒有相關資料" in full_txt:
+        return []
+
+    # Reject HKJC silent fallback pages (e.g. querying an unrun today date returns previous race day!)
+    req_date = str(date_str or "").strip()[:10]
+    page_date, page_race_no = _extract_results_page_date_and_race(soup)
+    if req_date and page_date and page_date != req_date:
+        return []
+    if page_race_no is not None and int(page_race_no) != int(race_no):
         return []
 
     meta = _extract_results_race_meta(soup, race_no)
@@ -933,6 +990,9 @@ def fetch_recent_results(
                 continue
             d_iso = d_slash.replace("/", "-")
             recs = _parse_results_page(html_txt, d_iso, 1)
+            if not recs:
+                # Race 1 has no valid results for this date (e.g. unrun race day); skip R2..RN
+                continue
             all_records.extend(recs)
             # Find max race number from links on page
             sp = _make_soup(html_txt)
