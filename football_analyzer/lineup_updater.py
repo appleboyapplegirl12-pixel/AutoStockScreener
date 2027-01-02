@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sys
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,12 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from config import DEFAULT_SETTINGS, LEAGUES
+from hkjc_odds_fetcher import (
+    HKJCFootballClient,
+    detect_gender,
+    extract_hkjc_fixture_odds,
+    resolve_hkjc_team_name,
+)
 from risk_controls import (
     assess_match_risk,
     enrich_market_risk,
@@ -44,12 +51,26 @@ try:
 except Exception:  # pragma: no cover - stdlib fallback for local test envs without requests
     requests = None  # type: ignore[assignment]
 
+import urllib.error
 import urllib.request
 
 HKT = timezone(timedelta(hours=8))
 
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
 ESPN_SUMMARY_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary"
+SOFASCORE_EVENTS_URL = "https://api.sofascore.com/api/v1/sport/football/scheduled-events/{date_iso}"
+SOFASCORE_LINEUPS_URL = "https://api.sofascore.com/api/v1/event/{event_id}/lineups"
+FOTMOB_MATCHES_URL = "https://www.fotmob.com/api/matches?date={date_ymd}"
+FOTMOB_DETAILS_URL = "https://www.fotmob.com/api/matchDetails?matchId={match_id}"
+
+FALLBACK_HTTP_TIMEOUT_SEC = 5.0
+FALLBACK_BREAKER_THRESHOLD = 2
+
+_YOUTH_RESERVE_RE = re.compile(
+    r"(青年|預備組|後備|\b(?:u-?1[7-9]|u-?2[0-3]|youth|reserves?|b\s*team)\b)",
+    re.IGNORECASE,
+)
+
 HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -57,6 +78,14 @@ HTTP_HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
 }
+
+
+def is_lineup_fallback_enabled(explicit: bool | None = None) -> bool:
+    """Gray-launch switch for keyless public JSON lineup fallbacks (default OFF = 0)."""
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("LINEUP_FALLBACK_ENABLED", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +168,12 @@ def build_stage_record(item: Mapping[str, Any], timestamp_hkt: str) -> dict[str,
             "AH_LINE": odds.get("AH_LINE"),
             "AHH": odds.get("AHH"),
             "AHA": odds.get("AHA"),
+            "HT_H": odds.get("HT_H"),
+            "HT_D": odds.get("HT_D"),
+            "HT_A": odds.get("HT_A"),
+            "HT_OU_LINE": odds.get("HT_OU_LINE"),
+            "HT_O": odds.get("HT_O"),
+            "HT_U": odds.get("HT_U"),
         },
         "captured_at_hkt": timestamp_hkt,
     }
@@ -152,6 +187,7 @@ def ensure_pre_lineup_baseline(item: dict[str, Any], timestamp_hkt: str) -> dict
     if not isinstance(lm.get("pre_lineup"), dict):
         lm["pre_lineup"] = build_stage_record(item, timestamp_hkt)
     lm.setdefault("status", "PRE_LINEUP")
+    lm.setdefault("source", None)
     lm.setdefault("updated_at_hkt", timestamp_hkt)
     lm.setdefault("home_formation", None)
     lm.setdefault("away_formation", None)
@@ -213,25 +249,74 @@ def _fold_name(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _teams_match(canon: str, candidate: str) -> bool:
+def _teams_match(canon: str, candidate: str, expected_gender: str = "male") -> bool:
+    """Match canonical team name against external feed name with strict gender hard-isolation."""
+    if not canon or not candidate:
+        return False
+    # Hard-block any female team/competition name from matching senior men's teams
+    cand_gender = detect_gender(candidate)
+    canon_gender = detect_gender(canon)
+    if expected_gender != "female" and (cand_gender == "female" or canon_gender == "female"):
+        return False
+    if expected_gender == "female" and cand_gender == "male":
+        return False
+    if expected_gender == "male" and _YOUTH_RESERVE_RE.search(str(candidate)):
+        return False
+
     a, b = _fold_name(canon), _fold_name(candidate)
     if not a or not b:
         return False
-    return a == b or (len(a) >= 4 and a in b) or (len(b) >= 4 and b in a)
+    if a == b:
+        return True
+    # Avoid city-rival collisions (e.g. 'sydney' inside 'western sydney wanderers')
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 4 and shorter in longer:
+        if "western sydney" in longer and "western sydney" not in shorter:
+            return False
+        if ("man utd" in longer and "man city" in shorter) or ("man city" in longer and "man utd" in shorter):
+            return False
+        # Require whole-word boundary containment
+        if re.search(rf"\b{re.escape(shorter)}\b", longer):
+            return True
+    return False
 
 
-def _http_get_json(url: str, timeout: int = 12) -> dict[str, Any] | None:
+def _http_get_json_status(
+    url: str,
+    timeout: float = 12.0,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, int | None, str | None]:
+    """Single-attempt HTTP GET returning (json_payload, http_status, error_kind)."""
+    headers = dict(HTTP_HEADERS)
+    if extra_headers:
+        headers.update(extra_headers)
     try:
         if requests is not None:
-            resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            resp = requests.get(url, headers=headers, timeout=timeout)
             if resp.status_code != 200:
-                return None
-            return resp.json()
-        req = urllib.request.Request(url, headers=HTTP_HEADERS)
+                return None, int(resp.status_code), f"http_{resp.status_code}"
+            return resp.json(), 200, None
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+            status = int(getattr(resp, "status", 200))
+            if status != 200:
+                return None, status, f"http_{status}"
+            return json.loads(resp.read().decode("utf-8")), 200, None
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        return None, code or None, f"http_{code}" if code else "http_error"
+    except TimeoutError:
+        return None, None, "timeout"
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "timed out" in msg or "timeout" in msg:
+            return None, None, "timeout"
+        return None, None, "network_error"
+
+
+def _http_get_json(url: str, timeout: float = 12.0) -> dict[str, Any] | None:
+    payload, _, _ = _http_get_json_status(url, timeout=timeout)
+    return payload
 
 
 def parse_espn_summary_lineup(summary_json: Mapping[str, Any]) -> dict[str, Any]:
@@ -381,6 +466,9 @@ def fetch_espn_lineup_for_fixture(
             sb = http_get_fn(f"{ESPN_SCOREBOARD_URL.format(slug=slug)}?dates={dkey}&limit=100")
             scoreboard_cache[ckey] = list((sb or {}).get("events") or [])
         for ev in scoreboard_cache[ckey]:
+            ev_name = str(ev.get("name") or ev.get("shortName") or "")
+            if detect_gender(ev_name) == "female":
+                continue
             comps = ev.get("competitions") or []
             if not comps:
                 continue
@@ -392,21 +480,516 @@ def fetch_espn_lineup_for_fixture(
                     h_name = tn
                 elif c.get("homeAway") == "away":
                     a_name = tn
-            if _teams_match(home_team, h_name) and _teams_match(away_team, a_name):
+            if detect_gender(h_name, a_name) == "female":
+                continue
+            if _teams_match(home_team, h_name, expected_gender="male") and _teams_match(away_team, a_name, expected_gender="male"):
                 event_id = str(ev.get("id") or "")
                 break
         if event_id:
             break
 
     if not event_id:
-        return {"confirmed": False}
+        return {"confirmed": False, "source": None}
 
     summary = http_get_fn(f"{ESPN_SUMMARY_URL.format(slug=slug)}?event={event_id}")
     if not summary:
-        return {"confirmed": False}
+        return {"confirmed": False, "source": None}
     parsed = parse_espn_summary_lineup(summary)
     parsed["espn_event_id"] = event_id
+    parsed["source"] = "espn" if parsed.get("confirmed") else None
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# 2B. Gray-Launch Keyless Public JSON Fallbacks (SofaScore / FotMob) + Circuit Breaker
+# ---------------------------------------------------------------------------
+class FallbackCircuitBreaker:
+    """Zero-retry per-provider circuit breaker (trips after >=2 consecutive 403/timeout failures)."""
+
+    def __init__(self, threshold: int = FALLBACK_BREAKER_THRESHOLD) -> None:
+        self.threshold = max(1, int(threshold))
+        self.stats: dict[str, dict[str, Any]] = {}
+
+    def _slot(self, provider: str) -> dict[str, Any]:
+        if provider not in self.stats:
+            self.stats[provider] = {
+                "attempts": 0,
+                "consecutive_failures": 0,
+                "http_403": 0,
+                "timeouts": 0,
+                "other_errors": 0,
+                "hits": 0,
+                "rejected_predicted": 0,
+                "rejected_gender": 0,
+                "tripped": False,
+                "elapsed_ms": 0.0,
+            }
+        return self.stats[provider]
+
+    def is_open(self, provider: str) -> bool:
+        return bool(self._slot(provider)["tripped"])
+
+    def record_success(self, provider: str, elapsed_ms: float = 0.0) -> None:
+        st = self._slot(provider)
+        st["attempts"] += 1
+        st["consecutive_failures"] = 0
+        st["elapsed_ms"] = round(st["elapsed_ms"] + elapsed_ms, 1)
+
+    def record_failure(self, provider: str, status_code: int | None, err_kind: str | None, elapsed_ms: float = 0.0) -> None:
+        st = self._slot(provider)
+        st["attempts"] += 1
+        st["elapsed_ms"] = round(st["elapsed_ms"] + elapsed_ms, 1)
+        is_breaker_err = (
+            status_code in (403, 429)
+            or err_kind in ("http_403", "http_429", "timeout", "network_error")
+        )
+        if status_code == 403 or err_kind == "http_403":
+            st["http_403"] += 1
+        elif err_kind == "timeout":
+            st["timeouts"] += 1
+        else:
+            st["other_errors"] += 1
+
+        if is_breaker_err:
+            st["consecutive_failures"] += 1
+            if st["consecutive_failures"] >= self.threshold:
+                st["tripped"] = True
+
+    def record_hit(self, provider: str) -> None:
+        self._slot(provider)["hits"] += 1
+
+    def record_rejection(self, provider: str, reason: str) -> None:
+        st = self._slot(provider)
+        if reason == "gender_mismatch":
+            st["rejected_gender"] += 1
+        elif reason == "predicted_or_unconfirmed":
+            st["rejected_predicted"] += 1
+
+
+def _extract_fotmob_starters(team_obj: Mapping[str, Any] | None) -> list[str]:
+    """Extract starting XI player names from FotMob team lineup (flat list or formation rows)."""
+    if not isinstance(team_obj, Mapping):
+        return []
+    raw_list = team_obj.get("startingLineup") or team_obj.get("starters") or team_obj.get("players") or []
+    starters: list[str] = []
+    for entry in raw_list:
+        if isinstance(entry, list):
+            for sub in entry:
+                if isinstance(sub, Mapping):
+                    nm = str(sub.get("name") or sub.get("fullName") or (sub.get("name") or "")).strip()
+                    if isinstance(sub.get("name"), Mapping):
+                        nm = str(sub["name"].get("fullName") or sub["name"].get("lastName") or "").strip()
+                    if nm:
+                        starters.append(nm)
+        elif isinstance(entry, Mapping):
+            raw_nm = entry.get("name")
+            if isinstance(raw_nm, Mapping):
+                nm = str(raw_nm.get("fullName") or raw_nm.get("lastName") or "").strip()
+            else:
+                nm = str(raw_nm or entry.get("fullName") or "").strip()
+            if nm:
+                starters.append(nm)
+    return starters
+
+
+def parse_sofascore_lineup(
+    lineups_json: Mapping[str, Any] | None,
+    event_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse SofaScore `/api/v1/event/{id}/lineups` payload with strict official & gender guards."""
+    if not isinstance(lineups_json, Mapping):
+        return {"confirmed": False, "source": None, "rejected_reason": "empty"}
+
+    meta = event_meta or {}
+    tourn_obj = meta.get("tournament") or {}
+    home_meta = meta.get("homeTeam") or {}
+    away_meta = meta.get("awayTeam") or {}
+    if (
+        str(home_meta.get("gender") or "").upper() == "F"
+        or str(away_meta.get("gender") or "").upper() == "F"
+        or detect_gender(
+            tourn_obj.get("name"),
+            tourn_obj.get("slug"),
+            (tourn_obj.get("category") or {}).get("name"),
+            home_meta.get("name"),
+            away_meta.get("name"),
+        ) == "female"
+    ):
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+
+    # Strict anti-Predicted-XI guard: root `confirmed` MUST be boolean True
+    if lineups_json.get("confirmed") is not True:
+        return {"confirmed": False, "source": None, "rejected_reason": "predicted_or_unconfirmed"}
+
+    home_obj = lineups_json.get("home") or {}
+    away_obj = lineups_json.get("away") or {}
+
+    def _extract_side(side_obj: Mapping[str, Any]) -> tuple[str | None, list[str], int]:
+        form = side_obj.get("formation") or None
+        starters: list[str] = []
+        for entry in side_obj.get("players") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("substitute") is True:
+                continue
+            p_obj = entry.get("player") or {}
+            nm = str(p_obj.get("shortName") or p_obj.get("name") or "").strip()
+            if nm:
+                starters.append(nm)
+        missing = len(side_obj.get("missingPlayers") or [])
+        return (str(form) if form else None), starters, int(missing)
+
+    h_form, h_starters, h_miss = _extract_side(home_obj)
+    a_form, a_starters, a_miss = _extract_side(away_obj)
+    if len(h_starters) < 11 or len(a_starters) < 11:
+        return {"confirmed": False, "source": None, "rejected_reason": "incomplete_xi"}
+
+    return {
+        "confirmed": True,
+        "source": "sofascore",
+        "home_formation": h_form,
+        "away_formation": a_form,
+        "home_starters": h_starters[:11],
+        "away_starters": a_starters[:11],
+        "home_missing_count": h_miss,
+        "away_missing_count": a_miss,
+    }
+
+
+def parse_fotmob_lineup(
+    details_json: Mapping[str, Any] | None,
+    match_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse FotMob `/api/matchDetails?matchId=` payload with strict official & gender guards."""
+    if not isinstance(details_json, Mapping):
+        return {"confirmed": False, "source": None, "rejected_reason": "empty"}
+
+    general = details_json.get("general") or {}
+    meta = match_meta or {}
+    if (
+        detect_gender(
+            meta.get("league_name"),
+            meta.get("home_name"),
+            meta.get("away_name"),
+            general.get("leagueName"),
+            (general.get("homeTeam") or {}).get("name"),
+            (general.get("awayTeam") or {}).get("name"),
+        ) == "female"
+    ):
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+
+    content = details_json.get("content") or {}
+    lineup_obj = content.get("lineup") or {}
+    if not isinstance(lineup_obj, Mapping):
+        return {"confirmed": False, "source": None, "rejected_reason": "empty"}
+
+    # Strict anti-Predicted-XI guard: `confirmed` MUST be True and lineupType != 'predicted'
+    ltype = str(lineup_obj.get("lineupType") or "").strip().lower()
+    if lineup_obj.get("confirmed") is not True or "predict" in ltype:
+        return {"confirmed": False, "source": None, "rejected_reason": "predicted_or_unconfirmed"}
+
+    home_obj = lineup_obj.get("homeTeam")
+    away_obj = lineup_obj.get("awayTeam")
+    if (home_obj is None or away_obj is None) and isinstance(lineup_obj.get("lineup"), list) and len(lineup_obj["lineup"]) >= 2:
+        home_obj = lineup_obj["lineup"][0]
+        away_obj = lineup_obj["lineup"][1]
+
+    if not isinstance(home_obj, Mapping) or not isinstance(away_obj, Mapping):
+        return {"confirmed": False, "source": None, "rejected_reason": "incomplete_xi"}
+
+    h_starters = _extract_fotmob_starters(home_obj)
+    a_starters = _extract_fotmob_starters(away_obj)
+    if len(h_starters) < 11 or len(a_starters) < 11:
+        return {"confirmed": False, "source": None, "rejected_reason": "incomplete_xi"}
+
+    h_miss = len(home_obj.get("unavailable") or [])
+    a_miss = len(away_obj.get("unavailable") or [])
+    return {
+        "confirmed": True,
+        "source": "fotmob",
+        "home_formation": str(home_obj.get("formation")) if home_obj.get("formation") else None,
+        "away_formation": str(away_obj.get("formation")) if away_obj.get("formation") else None,
+        "home_starters": h_starters[:11],
+        "away_starters": a_starters[:11],
+        "home_missing_count": int(h_miss),
+        "away_missing_count": int(a_miss),
+    }
+
+
+def _fetch_provider_json_guarded(
+    provider: str,
+    url: str,
+    breaker: FallbackCircuitBreaker,
+    http_status_fn: Callable[[str, float, Mapping[str, str] | None], tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+    extra_headers: Mapping[str, str] | None = None,
+    timeout: float = FALLBACK_HTTP_TIMEOUT_SEC,
+) -> dict[str, Any] | None:
+    if breaker.is_open(provider):
+        return None
+    t0 = time.monotonic()
+    payload, status_code, err_kind = http_status_fn(url, min(float(timeout), FALLBACK_HTTP_TIMEOUT_SEC), extra_headers)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if payload is not None and status_code == 200:
+        breaker.record_success(provider, elapsed_ms=elapsed_ms)
+        return payload
+    breaker.record_failure(provider, status_code=status_code, err_kind=err_kind, elapsed_ms=elapsed_ms)
+    return None
+
+
+def fetch_sofascore_lineup_for_fixture(
+    date_str: str,
+    home_team: str,
+    away_team: str,
+    breaker: FallbackCircuitBreaker,
+    events_cache: dict[str, list[dict[str, Any]]],
+    http_status_fn: Callable[..., tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+) -> dict[str, Any]:
+    """Fetch official confirmed starting XI from SofaScore keyless JSON with breaker & gender guard."""
+    if breaker.is_open("sofascore"):
+        return {"confirmed": False, "source": None, "rejected_reason": "circuit_open"}
+    if detect_gender(home_team, away_team) == "female":
+        breaker.record_rejection("sofascore", "gender_mismatch")
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+
+    try:
+        dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        date_keys = [dt.strftime("%Y-%m-%d"), (dt - timedelta(days=1)).strftime("%Y-%m-%d")]
+    except ValueError:
+        return {"confirmed": False, "source": None}
+
+    matched_ev: dict[str, Any] | None = None
+    for dkey in date_keys:
+        if dkey not in events_cache:
+            if breaker.is_open("sofascore"):
+                break
+            body = _fetch_provider_json_guarded(
+                "sofascore",
+                SOFASCORE_EVENTS_URL.format(date_iso=dkey),
+                breaker=breaker,
+                http_status_fn=http_status_fn,
+                extra_headers={"Origin": "https://www.sofascore.com", "Referer": "https://www.sofascore.com/"},
+            )
+            events_cache[dkey] = list((body or {}).get("events") or [])
+        for ev in events_cache[dkey]:
+            if not isinstance(ev, dict):
+                continue
+            tourn = ev.get("tournament") or {}
+            h_obj = ev.get("homeTeam") or {}
+            a_obj = ev.get("awayTeam") or {}
+            if (
+                str(h_obj.get("gender") or "").upper() == "F"
+                or str(a_obj.get("gender") or "").upper() == "F"
+                or detect_gender(tourn.get("name"), (tourn.get("category") or {}).get("name"), h_obj.get("name"), a_obj.get("name")) == "female"
+            ):
+                continue
+            if _teams_match(home_team, str(h_obj.get("name") or ""), expected_gender="male") and _teams_match(
+                away_team, str(a_obj.get("name") or ""), expected_gender="male"
+            ):
+                matched_ev = ev
+                break
+        if matched_ev:
+            break
+
+    if not matched_ev or not matched_ev.get("id"):
+        return {"confirmed": False, "source": None}
+
+    lineups_body = _fetch_provider_json_guarded(
+        "sofascore",
+        SOFASCORE_LINEUPS_URL.format(event_id=matched_ev["id"]),
+        breaker=breaker,
+        http_status_fn=http_status_fn,
+        extra_headers={"Origin": "https://www.sofascore.com", "Referer": "https://www.sofascore.com/"},
+    )
+    if not lineups_body:
+        return {"confirmed": False, "source": None}
+    parsed = parse_sofascore_lineup(lineups_body, event_meta=matched_ev)
+    if parsed.get("confirmed"):
+        breaker.record_hit("sofascore")
+    elif parsed.get("rejected_reason"):
+        breaker.record_rejection("sofascore", str(parsed["rejected_reason"]))
+    return parsed
+
+
+def fetch_fotmob_lineup_for_fixture(
+    date_str: str,
+    home_team: str,
+    away_team: str,
+    breaker: FallbackCircuitBreaker,
+    matches_cache: dict[str, list[dict[str, Any]]],
+    http_status_fn: Callable[..., tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+) -> dict[str, Any]:
+    """Fetch official confirmed starting XI from FotMob keyless JSON with breaker & gender guard."""
+    if breaker.is_open("fotmob"):
+        return {"confirmed": False, "source": None, "rejected_reason": "circuit_open"}
+    if detect_gender(home_team, away_team) == "female":
+        breaker.record_rejection("fotmob", "gender_mismatch")
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+
+    try:
+        dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        date_keys = [dt.strftime("%Y%m%d"), (dt - timedelta(days=1)).strftime("%Y%m%d")]
+    except ValueError:
+        return {"confirmed": False, "source": None}
+
+    matched_meta: dict[str, Any] | None = None
+    for dkey in date_keys:
+        if dkey not in matches_cache:
+            if breaker.is_open("fotmob"):
+                break
+            body = _fetch_provider_json_guarded(
+                "fotmob",
+                FOTMOB_MATCHES_URL.format(date_ymd=dkey),
+                breaker=breaker,
+                http_status_fn=http_status_fn,
+                extra_headers={"Origin": "https://www.fotmob.com", "Referer": "https://www.fotmob.com/"},
+            )
+            flat_matches: list[dict[str, Any]] = []
+            for lg_grp in (body or {}).get("leagues") or []:
+                if not isinstance(lg_grp, dict):
+                    continue
+                lg_name = str(lg_grp.get("name") or "")
+                for m in lg_grp.get("matches") or []:
+                    if isinstance(m, dict) and m.get("id"):
+                        flat_matches.append(
+                            {
+                                "id": m.get("id"),
+                                "league_name": lg_name,
+                                "home_name": str((m.get("home") or {}).get("name") or ""),
+                                "away_name": str((m.get("away") or {}).get("name") or ""),
+                            }
+                        )
+            matches_cache[dkey] = flat_matches
+
+        for m in matches_cache[dkey]:
+            if detect_gender(m.get("league_name"), m.get("home_name"), m.get("away_name")) == "female":
+                continue
+            if _teams_match(home_team, m.get("home_name", ""), expected_gender="male") and _teams_match(
+                away_team, m.get("away_name", ""), expected_gender="male"
+            ):
+                matched_meta = m
+                break
+        if matched_meta:
+            break
+
+    if not matched_meta or not matched_meta.get("id"):
+        return {"confirmed": False, "source": None}
+
+    details_body = _fetch_provider_json_guarded(
+        "fotmob",
+        FOTMOB_DETAILS_URL.format(match_id=matched_meta["id"]),
+        breaker=breaker,
+        http_status_fn=http_status_fn,
+        extra_headers={"Origin": "https://www.fotmob.com", "Referer": "https://www.fotmob.com/"},
+    )
+    if not details_body:
+        return {"confirmed": False, "source": None}
+    parsed = parse_fotmob_lineup(details_body, match_meta=matched_meta)
+    if parsed.get("confirmed"):
+        breaker.record_hit("fotmob")
+    elif parsed.get("rejected_reason"):
+        breaker.record_rejection("fotmob", str(parsed["rejected_reason"]))
+    return parsed
+
+
+def fetch_lineup_with_fallback(
+    league: str,
+    date_str: str,
+    home_team: str,
+    away_team: str,
+    scoreboard_cache: dict[tuple[str, str], list[dict[str, Any]]],
+    fallback_enabled: bool = False,
+    breaker: FallbackCircuitBreaker | None = None,
+    fallback_caches: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    espn_http_fn: Callable[[str], dict[str, Any] | None] = _http_get_json,
+    fallback_http_fn: Callable[..., tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+) -> dict[str, Any]:
+    """Fetch official starting XI from ESPN first; optionally cascade to keyless JSON fallbacks."""
+    if detect_gender(league, home_team, away_team) == "female":
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+
+    espn_res = fetch_espn_lineup_for_fixture(
+        league=league,
+        date_str=date_str,
+        home_team=home_team,
+        away_team=away_team,
+        scoreboard_cache=scoreboard_cache,
+        http_get_fn=espn_http_fn,
+    )
+    if espn_res.get("confirmed"):
+        espn_res.setdefault("source", "espn")
+        return espn_res
+
+    if not fallback_enabled:
+        return espn_res
+
+    br = breaker or FallbackCircuitBreaker()
+    caches = fallback_caches if fallback_caches is not None else {"sofascore": {}, "fotmob": {}}
+
+    sf_res = fetch_sofascore_lineup_for_fixture(
+        date_str=date_str,
+        home_team=home_team,
+        away_team=away_team,
+        breaker=br,
+        events_cache=caches.setdefault("sofascore", {}),
+        http_status_fn=fallback_http_fn,
+    )
+    if sf_res.get("confirmed"):
+        return sf_res
+
+    fm_res = fetch_fotmob_lineup_for_fixture(
+        date_str=date_str,
+        home_team=home_team,
+        away_team=away_team,
+        breaker=br,
+        matches_cache=caches.setdefault("fotmob", {}),
+        http_status_fn=fallback_http_fn,
+    )
+    if fm_res.get("confirmed"):
+        return fm_res
+
+    return {"confirmed": False, "source": None}
+
+
+def probe_keyless_fallback_providers(
+    date_iso: str | None = None,
+    http_status_fn: Callable[..., tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+) -> dict[str, Any]:
+    """Run a single lightweight availability probe against SofaScore & FotMob (timeout <= 5s, 0 retry)."""
+    target_dt = datetime.strptime(date_iso[:10], "%Y-%m-%d") if date_iso else datetime.now(HKT)
+    iso_s = target_dt.strftime("%Y-%m-%d")
+    ymd_s = target_dt.strftime("%Y%m%d")
+
+    probes = [
+        (
+            "sofascore",
+            SOFASCORE_EVENTS_URL.format(date_iso=iso_s),
+            {"Origin": "https://www.sofascore.com", "Referer": "https://www.sofascore.com/"},
+        ),
+        (
+            "fotmob",
+            FOTMOB_MATCHES_URL.format(date_ymd=ymd_s),
+            {"Origin": "https://www.fotmob.com", "Referer": "https://www.fotmob.com/"},
+        ),
+    ]
+    report: dict[str, Any] = {"date": iso_s, "providers": {}}
+    for name, url, hdrs in probes:
+        t0 = time.monotonic()
+        body, status, err = http_status_fn(url, FALLBACK_HTTP_TIMEOUT_SEC, hdrs)
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        count = 0
+        if isinstance(body, dict):
+            if name == "sofascore":
+                count = len(body.get("events") or [])
+            elif name == "fotmob":
+                count = sum(len(lg.get("matches") or []) for lg in (body.get("leagues") or []) if isinstance(lg, dict))
+        report["providers"][name] = {
+            "ok": status == 200 and body is not None,
+            "http_status": status,
+            "error": err,
+            "items": count,
+            "elapsed_ms": ms,
+        }
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -696,23 +1279,38 @@ def compute_snapshot_semantic_hash(snapshot: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _fetch_latest_hkjc_flat_odds_map() -> dict[tuple[str, str], dict[str, Any]]:
-    """Fetch latest HKJC Football odds non-blockingly, keyed by (folded_home, folded_away)."""
+def _fetch_latest_hkjc_flat_odds_map(
+    client: HKJCFootballClient | None = None,
+    known_teams_by_league: Mapping[str, set[str]] | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Fetch latest HKJC Football pre-match odds (incl. FHA/FHL) with strict gender & in-play guards."""
     try:
-        from hkjc_odds_fetcher import fetch_hkjc_football_odds
-    except Exception:
-        return {}
-    try:
-        res = fetch_hkjc_football_odds(leagues=set(LEAGUES.keys()), max_pages=3)
+        cli = client or HKJCFootballClient(page_size=25, max_pages=3, request_delay_sec=0.35)
+        res = cli.fetch_matches()
     except Exception:
         return {}
     out: dict[tuple[str, str], dict[str, Any]] = {}
-    for m in res.get("matches") or []:
-        flat = m.get("flat_odds") or {}
+    for pm in res.get("matches") or []:
+        if not isinstance(pm, Mapping):
+            continue
+        # Strict gender hard-isolation & in-play exclusion
+        if pm.get("is_inplay") or pm.get("gender") == "female":
+            continue
+        lg = pm.get("league")
+        if not lg or lg not in LEAGUES:
+            continue
+        known = (known_teams_by_league or {}).get(str(lg))
+        home_canon = resolve_hkjc_team_name(pm.get("home_team_obj"), known_teams=known, expected_gender="male")
+        away_canon = resolve_hkjc_team_name(pm.get("away_team_obj"), known_teams=known, expected_gender="male")
+        if not home_canon or not away_canon:
+            continue
+        if detect_gender(home_canon, away_canon) == "female":
+            continue
+        flat = extract_hkjc_fixture_odds(pm)
         if not flat:
             continue
-        hk = _fold_name(m.get("home_canonical") or m.get("home_en") or "")
-        ak = _fold_name(m.get("away_canonical") or m.get("away_en") or "")
+        hk = _fold_name(home_canon)
+        ak = _fold_name(away_canon)
         if hk and ak:
             out[(hk, ak)] = {
                 "H": flat.get("odds_h"),
@@ -727,7 +1325,37 @@ def _fetch_latest_hkjc_flat_odds_map() -> dict[tuple[str, str], dict[str, Any]]:
                 "CORNER_LINE": flat.get("corner_line"),
                 "CO": flat.get("odds_co"),
                 "CU": flat.get("odds_cu"),
+                "HT_H": flat.get("odds_ht_h"),
+                "HT_D": flat.get("odds_ht_d"),
+                "HT_A": flat.get("odds_ht_a"),
+                "HT_OU_LINE": flat.get("ht_ou_line"),
+                "HT_O": flat.get("odds_ht_o"),
+                "HT_U": flat.get("odds_ht_u"),
             }
+    return out
+
+
+def _enforce_confirmed_lineup_guards(
+    lineup_data: Mapping[str, Any] | None,
+    home_team: str,
+    away_team: str,
+    league: str,
+) -> dict[str, Any]:
+    """Final validation gate on any provider payload: reject female, predicted, or <11 starters."""
+    if not isinstance(lineup_data, Mapping):
+        return {"confirmed": False, "source": None}
+    if detect_gender(league, home_team, away_team) == "female":
+        return {"confirmed": False, "source": None, "rejected_reason": "gender_mismatch"}
+    if lineup_data.get("confirmed") is not True:
+        return {"confirmed": False, "source": None, "rejected_reason": lineup_data.get("rejected_reason")}
+    h_st = list(lineup_data.get("home_starters") or [])
+    a_st = list(lineup_data.get("away_starters") or [])
+    if len(h_st) < 11 or len(a_st) < 11:
+        return {"confirmed": False, "source": None, "rejected_reason": "incomplete_xi"}
+    out = dict(lineup_data)
+    out["home_starters"] = h_st[:11]
+    out["away_starters"] = a_st[:11]
+    out["source"] = lineup_data.get("source") or "espn"
     return out
 
 
@@ -739,14 +1367,23 @@ def update_snapshot_with_lineups(
     lineup_fetcher: Callable[..., dict[str, Any]] | None = None,
     hkjc_odds_map: Mapping[tuple[str, str], dict[str, Any]] | None = None,
     fetch_hkjc: bool = True,
+    fallback_enabled: bool | None = None,
+    espn_http_fn: Callable[[str], dict[str, Any] | None] = _http_get_json,
+    fallback_http_fn: Callable[..., tuple[dict[str, Any] | None, int | None, str | None]] = _http_get_json_status,
+    hkjc_client: HKJCFootballClient | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Update fixtures in kickoff window with confirmed lineups + latest HKJC odds.
 
     Returns (updated_snapshot, summary_dict_with_changed_flag).
     """
+    t_start = time.monotonic()
     now = now_hkt or datetime.now(HKT)
     ts_str = now.strftime("%Y-%m-%d %H:%M HKT")
     before_hash = compute_snapshot_semantic_hash(snapshot)
+    use_fallback = is_lineup_fallback_enabled(fallback_enabled)
+    breaker = FallbackCircuitBreaker()
+    fallback_caches: dict[str, dict[str, list[dict[str, Any]]]] = {"sofascore": {}, "fotmob": {}}
+    source_hits: dict[str, int] = {}
 
     fixtures = snapshot.get("fixtures") or []
     # Step 1: Ensure every fixture has a preserved pre_lineup baseline
@@ -771,11 +1408,31 @@ def update_snapshot_with_lineups(
             "window_matches": 0,
             "confirmed_count": 0,
             "unconfirmed_count": 0,
+            "source_hits": {},
+            "fallback_enabled": use_fallback,
+            "fallback_stats": {},
+            "elapsed_sec": round(time.monotonic() - t_start, 3),
             "updated_at_hkt": ts_str,
         }
 
+    # Build known teams per league from snapshot for accurate HKJC team canonicalization
+    known_by_lg: dict[str, set[str]] = {}
+    for item in fixtures:
+        lg_k = str(item.get("league") or "")
+        an_k = item.get("analysis") or {}
+        if lg_k:
+            s = known_by_lg.setdefault(lg_k, set())
+            if an_k.get("home_team"):
+                s.add(str(an_k["home_team"]))
+            if an_k.get("away_team"):
+                s.add(str(an_k["away_team"]))
+
     # Step 2: Fetch latest HKJC odds once for all in-window matches
-    odds_lookup = dict(hkjc_odds_map) if hkjc_odds_map is not None else (_fetch_latest_hkjc_flat_odds_map() if fetch_hkjc else {})
+    odds_lookup = (
+        dict(hkjc_odds_map)
+        if hkjc_odds_map is not None
+        else (_fetch_latest_hkjc_flat_odds_map(client=hkjc_client, known_teams_by_league=known_by_lg) if fetch_hkjc else {})
+    )
     sb_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
     confirmed_cnt = 0
     unconfirmed_cnt = 0
@@ -785,6 +1442,8 @@ def update_snapshot_with_lineups(
         home = str(an.get("home_team") or "")
         away = str(an.get("away_team") or "")
         lg = str(item.get("league") or "")
+        if item.get("gender") == "female" or detect_gender(lg, item.get("league_zh"), home, away) == "female":
+            continue
         lm = ensure_pre_lineup_baseline(item, str(snapshot.get("generated_at_hkt") or ts_str))
 
         # Match latest HKJC odds if available
@@ -792,7 +1451,7 @@ def update_snapshot_with_lineups(
         live_odds = odds_lookup.get((f_home, f_away))
         if live_odds is None:
             for (ok_h, ok_a), ov in odds_lookup.items():
-                if _teams_match(home, ok_h) and _teams_match(away, ok_a):
+                if _teams_match(home, ok_h, expected_gender="male") and _teams_match(away, ok_a, expected_gender="male"):
                     live_odds = ov
                     break
 
@@ -808,10 +1467,22 @@ def update_snapshot_with_lineups(
 
         # Fetch official starting XI
         if lineup_fetcher is not None:
-            lineup_data = lineup_fetcher(lg, str(item.get("date") or ""), home, away)
+            raw_lineup = lineup_fetcher(lg, str(item.get("date") or ""), home, away)
         else:
-            lineup_data = fetch_espn_lineup_for_fixture(lg, str(item.get("date") or ""), home, away, sb_cache)
+            raw_lineup = fetch_lineup_with_fallback(
+                league=lg,
+                date_str=str(item.get("date") or ""),
+                home_team=home,
+                away_team=away,
+                scoreboard_cache=sb_cache,
+                fallback_enabled=use_fallback,
+                breaker=breaker,
+                fallback_caches=fallback_caches,
+                espn_http_fn=espn_http_fn,
+                fallback_http_fn=fallback_http_fn,
+            )
 
+        lineup_data = _enforce_confirmed_lineup_guards(raw_lineup, home_team=home, away_team=away, league=lg)
         adj = evaluate_lineup_xg_adjustment(lineup_data)
         lm["status"] = adj["status"]
         lm["updated_at_hkt"] = ts_str
@@ -819,6 +1490,9 @@ def update_snapshot_with_lineups(
 
         if adj["status"] == "LINEUP_CONFIRMED":
             confirmed_cnt += 1
+            src_name = str(lineup_data.get("source") or "espn")
+            lm["source"] = src_name
+            source_hits[src_name] = source_hits.get(src_name, 0) + 1
             lm["home_formation"] = lineup_data.get("home_formation")
             lm["away_formation"] = lineup_data.get("away_formation")
             lm["home_starters"] = list(lineup_data.get("home_starters") or [])
@@ -848,6 +1522,7 @@ def update_snapshot_with_lineups(
             lm["diff"] = compute_lineup_diff(pre, post_rec)
         else:
             unconfirmed_cnt += 1
+            lm["source"] = None
             # Keep initial pre_lineup probabilities untouched; mark LINEUP_UNCONFIRMED explicitly
             lm["post_lineup"] = None
             lm["diff"] = None
@@ -879,6 +1554,10 @@ def update_snapshot_with_lineups(
         "window_matches": len(window_items),
         "confirmed_count": confirmed_cnt,
         "unconfirmed_count": unconfirmed_cnt,
+        "source_hits": source_hits,
+        "fallback_enabled": use_fallback,
+        "fallback_stats": breaker.stats,
+        "elapsed_sec": round(time.monotonic() - t_start, 3),
         "updated_at_hkt": ts_str,
         "before_hash": before_hash[:12],
         "after_hash": after_hash[:12],
@@ -891,7 +1570,13 @@ def main() -> int:
     parser.add_argument("--live-url", default="", help="Optional live GitHub Pages snapshot.json URL to bootstrap from if local snapshot is absent or older")
     parser.add_argument("--output", default=str(BASE_DIR / "dist" / "data" / "snapshot.json"), help="Output snapshot.json path")
     parser.add_argument("--window-minutes", type=int, default=90, help="Pre-kickoff window in minutes (default 90)")
+    parser.add_argument("--enable-fallback", action="store_true", help="Enable keyless public JSON fallback providers (overrides LINEUP_FALLBACK_ENABLED)")
+    parser.add_argument("--probe-fallback", action="store_true", help="Run a single availability probe against keyless JSON fallback providers and log status")
     args = parser.parse_args()
+
+    if args.probe_fallback:
+        probe_res = probe_keyless_fallback_providers()
+        print("🔍 無 Key 公開 JSON 來源實測結果：" + json.dumps(probe_res, ensure_ascii=False))
 
     snap_path = Path(args.snapshot)
     snapshot: dict[str, Any] | None = None
@@ -914,15 +1599,20 @@ def main() -> int:
                 fh.write("changed=false\n")
         return 0
 
+    fb_override = True if args.enable_fallback else None
     updated, summary = update_snapshot_with_lineups(
         snapshot=snapshot,
         minutes_before=args.window_minutes,
+        fallback_enabled=fb_override,
     )
     print(
         f"正選更新檢查完成：開波窗內 {summary['window_matches']} 場｜"
         f"已確認正選 {summary['confirmed_count']} 場｜未確認 {summary['unconfirmed_count']} 場｜"
-        f"資料有變更={summary['changed']}"
+        f"來源命中={summary['source_hits']}｜fallback_enabled={summary['fallback_enabled']}｜"
+        f"耗時={summary['elapsed_sec']}s｜資料有變更={summary['changed']}"
     )
+    if summary.get("fallback_stats"):
+        print("Fallback 統計：" + json.dumps(summary["fallback_stats"], ensure_ascii=False))
 
     out_path = Path(args.output)
     if summary["changed"] or not out_path.exists():

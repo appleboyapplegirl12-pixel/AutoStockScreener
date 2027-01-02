@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      enable_lineup_fallback:
+        description: "灰度實測：啟用無 Key 公開 JSON 正選 fallback（預設關閉 = 0）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -73,6 +78,7 @@ jobs:
       - name: Build Football Data Snapshot (No Pages Deploy)
         env:
           HKJC_PROXY_URL: ${{ secrets.HKJC_PROXY_URL }}
+          LINEUP_FALLBACK_ENABLED: ${{ inputs.enable_lineup_fallback == true && '1' || '0' }}
         run: python football_analyzer/build_static_site.py --refresh --output football_analyzer/dist
 
       - name: Build HKJC Horse Racing Data Snapshot (No Pages Deploy)

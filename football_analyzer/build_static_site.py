@@ -355,8 +355,12 @@ def export_static_site(
             if lu_sum.get("window_matches", 0) > 0:
                 print(
                     f"  - 賽前正選檢查：開波窗內 {lu_sum['window_matches']} 場｜"
-                    f"已確認正選 {lu_sum['confirmed_count']} 場｜未確認 {lu_sum['unconfirmed_count']} 場"
+                    f"已確認正選 {lu_sum['confirmed_count']} 場｜未確認 {lu_sum['unconfirmed_count']} 場｜"
+                    f"來源命中={lu_sum.get('source_hits', {})}｜fallback={lu_sum.get('fallback_enabled', False)}｜"
+                    f"耗時={lu_sum.get('elapsed_sec', 0)}s"
                 )
+                if lu_sum.get("fallback_stats"):
+                    print(f"  - 正選 Fallback 統計：{json.dumps(lu_sum['fallback_stats'], ensure_ascii=False)}")
         except Exception as exc:
             print(f"  - 賽前正選檢查略過（不影響主快照）：{exc}")
 
