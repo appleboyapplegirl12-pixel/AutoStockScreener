@@ -15,6 +15,7 @@ import argparse
 import csv
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -118,14 +119,81 @@ TEXT_INSPECT_KEYS: Tuple[str, ...] = (
 )
 
 HKT = timezone(timedelta(hours=8))
+MAX_VALID_STOP_LOSS_PCT = 50.0
+
+
+def _clean_text(val: Any) -> str:
+    """Return stripped text for valid non-empty strings/scalars; return '' for None/bool/NaN/null-like."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, float) and not math.isfinite(val):
+        return ""
+    text = str(val).strip()
+    if text.lower() in {"", "nan", "none", "null", "inf", "-inf", "infinity", "-infinity"}:
+        return ""
+    return text
+
+
+def _parse_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return num if math.isfinite(num) else None
+    if isinstance(val, str):
+        s = val.strip().rstrip("%").strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def sanitize_stop_loss_pct(
+    raw_pct: Any = None,
+    close: Any = None,
+    stop_loss: Any = None,
+    max_pct: float = MAX_VALID_STOP_LOSS_PCT,
+) -> Optional[float]:
+    """Validate/compute a bounded long stop-loss distance percentage in (0, max_pct].
+
+    Rejects None, NaN, inf, 0, negative, inverted (stop_loss >= close), and extreme (> max_pct or >= 100) values.
+    """
+    pct = _parse_finite_float(raw_pct)
+    if pct is None and close is not None and stop_loss is not None:
+        c_val = _parse_finite_float(close)
+        sl_val = _parse_finite_float(stop_loss)
+        if c_val is None or sl_val is None or c_val <= 0.0 or sl_val <= 0.0 or sl_val >= c_val:
+            return None
+        pct = ((c_val - sl_val) / c_val) * 100.0
+
+    if pct is None or not math.isfinite(pct):
+        return None
+    upper = min(float(max_pct), 100.0)
+    rounded = round(pct, 2)
+    if rounded <= 0.0 or rounded >= 100.0 or rounded > upper:
+        return None
+    return rounded
 
 
 def normalize_hk_ticker_4digit(raw: Any) -> Optional[str]:
     """Normalize any HK ticker format (e.g. 992, 0992, 00992.HK, HKEX:992) to 4-digit `XXXX.HK`."""
-    text = str(raw or "").strip().upper()
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        text = str(raw)
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        text = str(int(raw))
+    else:
+        text = str(raw).strip().upper()
     if not text:
         return None
-    match = re.fullmatch(r"(?:HKEX:)?0*(\d{1,5})(?:\.HK)?", text)
+    match = re.fullmatch(r"(?:(?:HKEX|SEHK|HKG):\s*)?0*(\d{1,5})(?:\.HKG?)?", text)
     if not match:
         return None
     num = int(match.group(1))
@@ -138,7 +206,7 @@ def _is_truthy_flag(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
-        return val != 0
+        return math.isfinite(val) and val != 0
     if isinstance(val, str):
         return val.strip().lower() in {"1", "true", "yes", "y", "suspended", "halted", "delisted", "停牌", "除牌"}
     return False
@@ -148,6 +216,8 @@ def _parse_optional_bool(val: Any) -> Optional[bool]:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
+        if not math.isfinite(val):
+            return None
         return bool(val)
     if isinstance(val, str):
         low = val.strip().lower()
@@ -228,6 +298,8 @@ def _extract_records_from_json(raw: Any) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     if isinstance(data, dict):
         for raw_key, raw_val in data.items():
+            if isinstance(raw_key, str) and raw_key.startswith("_"):
+                continue
             if isinstance(raw_val, dict):
                 rec = dict(raw_val)
                 rec.setdefault("ticker", raw_key)
@@ -270,8 +342,9 @@ def load_smallcap_records(input_path: Path) -> List[Dict[str, Any]]:
 def _extract_code_and_meta(record: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
     raw_code = None
     for k in ("ticker", "symbol", "code", "stock_code", "stockCode", "hk_code", "displayCode"):
-        if record.get(k):
-            raw_code = record[k]
+        val = record.get(k)
+        if val is not None and str(val).strip() != "":
+            raw_code = val
             break
     norm = normalize_hk_ticker_4digit(raw_code)
     if not norm:
@@ -279,14 +352,16 @@ def _extract_code_and_meta(record: Dict[str, Any]) -> Tuple[Optional[str], Dict[
 
     name = ""
     for k in ("name", "company", "stock_name", "stockName", "title"):
-        if record.get(k):
-            name = str(record[k]).strip()
+        cleaned = _clean_text(record.get(k))
+        if cleaned:
+            name = cleaned
             break
 
     sector = ""
     for k in ("sector", "industry", "category"):
-        if record.get(k):
-            sector = str(record[k]).strip()
+        cleaned = _clean_text(record.get(k))
+        if cleaned:
+            sector = cleaned
             break
 
     stock_connect: Optional[bool] = None
@@ -295,11 +370,24 @@ def _extract_code_and_meta(record: Dict[str, Any]) -> Tuple[Optional[str], Dict[
             stock_connect = _parse_optional_bool(record.get(k))
             break
 
+    raw_sl_pct = record.get("stopLossPct")
+    if raw_sl_pct is None:
+        raw_sl_pct = record.get("stop_loss_pct")
+    raw_close = record.get("close")
+    if raw_close is None:
+        raw_close = record.get("price")
+    raw_stop_loss = record.get("stopLoss")
+    if raw_stop_loss is None:
+        raw_stop_loss = record.get("stop_loss")
+    safe_sl_pct = sanitize_stop_loss_pct(raw_pct=raw_sl_pct, close=raw_close, stop_loss=raw_stop_loss)
+
     meta: Dict[str, Any] = {
         "name": name or norm,
         "sector": sector or "細價股雷達",
         "stockConnect": bool(stock_connect) if stock_connect is not None else False,
     }
+    if safe_sl_pct is not None:
+        meta["stopLossPct"] = safe_sl_pct
     return norm, meta
 
 
@@ -325,14 +413,26 @@ def _load_existing_extra_universe(output_path: Path) -> Tuple[str, Dict[str, Dic
                         excluded, _ = is_excluded_record(rec)
                         if excluded:
                             continue
-                        existing[norm] = {
-                            "name": str(rec.get("name") or norm).strip(),
-                            "sector": str(rec.get("sector") or "未分類").strip(),
-                            "stockConnect": bool(rec.get("stockConnect", False)),
+                        sc = _parse_optional_bool(rec.get("stockConnect"))
+                        entry: Dict[str, Any] = {
+                            "name": _clean_text(rec.get("name")) or norm,
+                            "sector": _clean_text(rec.get("sector")) or "未分類",
+                            "stockConnect": bool(sc) if sc is not None else False,
                         }
+                        safe_sl_pct = sanitize_stop_loss_pct(
+                            raw_pct=rec.get("stopLossPct") if "stopLossPct" in rec else rec.get("stop_loss_pct"),
+                            close=rec.get("close"),
+                            stop_loss=rec.get("stopLoss") if "stopLoss" in rec else rec.get("stop_loss"),
+                        )
+                        if safe_sl_pct is not None:
+                            entry["stopLossPct"] = safe_sl_pct
+                        existing[norm] = entry
                     elif isinstance(raw_val, str):
+                        excluded, _ = is_excluded_record({"name": raw_val})
+                        if excluded:
+                            continue
                         existing[norm] = {
-                            "name": raw_val.strip() or norm,
+                            "name": _clean_text(raw_val) or norm,
                             "sector": "未分類",
                             "stockConnect": False,
                         }
@@ -387,6 +487,9 @@ def sync_hk_smallcap_extra(
         excluded, _ = is_excluded_record(rec)
         if excluded:
             excluded_count += 1
+            evict_norm, _ = _extract_code_and_meta(rec)
+            if evict_norm and evict_norm in merged and evict_norm not in DEFAULT_PRESERVED_STOCKS:
+                del merged[evict_norm]
             continue
         norm, meta = _extract_code_and_meta(rec)
         if not norm:
@@ -396,6 +499,8 @@ def sync_hk_smallcap_extra(
             # Keep existing entry deduplicated; enrich missing name only
             if merged[norm].get("name") == norm and meta.get("name") and meta["name"] != norm:
                 merged[norm]["name"] = meta["name"]
+            if "stopLossPct" in meta:
+                merged[norm]["stopLossPct"] = meta["stopLossPct"]
             continue
         if len(merged) >= cap:
             continue
@@ -417,7 +522,7 @@ def sync_hk_smallcap_extra(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return {

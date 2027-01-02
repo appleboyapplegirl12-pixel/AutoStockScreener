@@ -27,15 +27,40 @@
   // -------------------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
 
-  function fmtStrike(v, prefix = "$") {
+  function toFiniteNumber(v) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
     const n = Number(v);
-    if (!Number.isFinite(n)) return "--";
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function fmtPrice(v, prefix = "$", decimals = 2) {
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
+    const sign = n < 0 ? "-" : "";
+    return `${sign}${prefix}${Math.abs(n).toFixed(decimals)}`;
+  }
+
+  function fmtFixed(v, decimals = 2, suffix = "") {
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
+    return `${n.toFixed(decimals)}${suffix}`;
+  }
+
+  function fmtInt(v, suffix = "") {
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
+    return `${Math.round(n).toLocaleString("en-US")}${suffix}`;
+  }
+
+  function fmtStrike(v, prefix = "$") {
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
     return Math.abs(n - Math.round(n)) < 1e-6 ? `${prefix}${Math.round(n)}` : `${prefix}${Number(n.toFixed(2))}`;
   }
 
   function fmtMoney(v, decimals = 0) {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return "--";
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
     const abs = Math.abs(n);
     const sign = n < 0 ? "-" : "";
     if (decimals === 0 && abs >= 1_000_000) {
@@ -48,8 +73,8 @@
   }
 
   function fmtSignedMoney(v, decimals = 0) {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return "--";
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
     const sign = n > 0 ? "+" : n < 0 ? "-" : "";
     return `${sign}$${Math.abs(n).toLocaleString("en-US", {
       minimumFractionDigits: decimals,
@@ -58,33 +83,74 @@
   }
 
   function fmtPct(v, decimals = 2) {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return "--";
+    const n = toFiniteNumber(v);
+    if (n === null) return "--";
     return `${n >= 0 ? "+" : ""}${n.toFixed(decimals)}%`;
   }
 
   function fmtHkTurnover(v) {
-    const n = Number(v);
-    if (v == null || !Number.isFinite(n) || n < 0) return "--";
+    const n = toFiniteNumber(v);
+    if (n === null || n < 0) return "--";
     if (n >= 100_000_000) return `HK$${(n / 100_000_000).toFixed(2)}億`;
     if (n >= 10_000) return `HK$${Math.round(n / 10_000).toLocaleString("en-US")}萬`;
     return `HK$${Math.round(n).toLocaleString("en-US")}`;
   }
 
   function calcStopLossDistPct(close, stopLoss) {
-    const c = Number(close);
-    const sl = Number(stopLoss);
-    if (stopLoss == null || !Number.isFinite(c) || c <= 0 || !Number.isFinite(sl)) return null;
+    const c = toFiniteNumber(close);
+    const sl = toFiniteNumber(stopLoss);
+    if (c === null || c <= 0 || sl === null || sl <= 0) return null;
     return ((c - sl) / c) * 100;
   }
 
+  function parseHkCodeNumber(raw) {
+    const compact = String(raw ?? "")
+      .trim()
+      .toUpperCase()
+      .replace(/^HKEX\s*:\s*/, "HKEX:");
+    if (!compact) return null;
+    const match = compact.match(/^(?:HKEX:)?0*([1-9]\d{0,4})(?:\.HK)?$/);
+    if (!match) return null;
+    return match[1];
+  }
+
+  function normalizeHkTicker(raw) {
+    const digits = parseHkCodeNumber(raw);
+    if (!digits) return "";
+    return `${digits.padStart(4, "0")}.HK`;
+  }
+
+  function formatHkex5DigitCode(raw) {
+    const digits = parseHkCodeNumber(raw);
+    if (!digits) return "";
+    return digits.padStart(5, "0");
+  }
+
+  function buildHkexQuoteUrl(raw) {
+    const digits = parseHkCodeNumber(raw);
+    if (!digits) return "";
+    return `https://www.hkex.com.hk/Market-Data/Securities-Prices/Equities/Equities-Quote?sym=${encodeURIComponent(digits)}&sc_lang=zh-HK`;
+  }
+
+  function buildYahooQuoteUrl(rawTicker, optionsPage = true) {
+    const raw = String(rawTicker ?? "").trim().toUpperCase();
+    if (!raw) return "https://finance.yahoo.com/";
+    const hkSym = normalizeHkTicker(raw);
+    if (hkSym) {
+      return `https://finance.yahoo.com/quote/${encodeURIComponent(hkSym)}/`;
+    }
+    const cleanUs = raw.replace(/^[A-Z]+:/, "").replace(/\./g, "-");
+    return optionsPage
+      ? `https://finance.yahoo.com/quote/${encodeURIComponent(cleanUs)}/options/`
+      : `https://finance.yahoo.com/quote/${encodeURIComponent(cleanUs)}/`;
+  }
+
   function buildHkTvSymbol(stock) {
-    const raw = String(stock?.displayCode || stock?.ticker || "")
-      .replace(/\.HK$/i, "")
-      .replace(/^HKEX:/i, "")
-      .trim();
+    const raw = String(stock?.displayCode || stock?.ticker || "").trim();
     if (!raw) return "";
-    return normalizeTradingViewSymbol(`HKEX:${raw}`);
+    const digits = parseHkCodeNumber(raw);
+    if (!digits) return "";
+    return `HKEX:${digits}`;
   }
 
   function esc(str) {
@@ -224,6 +290,19 @@
 
   // Expose pure pricing, TradingView & HK helpers for local unit tests
   window.__WAR_ROOM_TEST__ = {
+    toFiniteNumber,
+    fmtPrice,
+    fmtFixed,
+    fmtInt,
+    fmtStrike,
+    fmtMoney,
+    fmtSignedMoney,
+    fmtPct,
+    parseHkCodeNumber,
+    normalizeHkTicker,
+    formatHkex5DigitCode,
+    buildHkexQuoteUrl,
+    buildYahooQuoteUrl,
     bsPriceAndGreeks,
     probAbove,
     calcExpectedMove,
@@ -232,14 +311,23 @@
     normalizeTradingViewSymbol,
     extractTradingViewSymbol,
     buildTradingViewWebUrl,
+    resolveTradingViewLink,
     copyTextToClipboard,
     openTradingViewWithCopy,
     fmtHkTurnover,
     calcStopLossDistPct,
     buildHkTvSymbol,
+    renderContractRiskBadges,
+    buildSmartSpreadConfig,
+    selectTicker,
+    renderRadarBoard,
     renderHkTab,
+    renderPerformanceTab,
+    setDataForTest: (d) => {
+      DATA = normalizeUsData(d);
+    },
     setHkDataForTest: (d) => {
-      HK_DATA = d;
+      HK_DATA = normalizeHkData(d);
     },
     setHkModeForTest: (mode) => {
       currentHkMode = mode === "bear" ? "bear" : "long";
@@ -261,12 +349,16 @@
   let activeTvCleanup = null;
 
   function normalizeTradingViewSymbol(raw) {
-    const s = String(raw || "").trim().toUpperCase();
+    const s = String(raw ?? "")
+      .trim()
+      .toUpperCase()
+      .replace(/\s*:\s*/g, ":");
     if (!s) return "";
-    const hkMatch = s.match(/^(?:HKEX:)?0*(\d{1,5})\.HK$|^HKEX:0*(\d{1,5})$/);
-    if (hkMatch) {
-      const digits = hkMatch[1] || hkMatch[2];
-      return `HKEX:${digits}`;
+    // Reject all-zero HK codes like 0000.HK / HKEX:0000 / 00000
+    if (/^(?:HKEX:)?0+(?:\.HK)?$/.test(s)) return "";
+    const hkDigits = parseHkCodeNumber(s);
+    if (hkDigits) {
+      return `HKEX:${hkDigits}`;
     }
     return s;
   }
@@ -275,6 +367,10 @@
     const sym = normalizeTradingViewSymbol(rawTicker);
     if (!sym) return "https://www.tradingview.com/chart/";
     return `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`;
+  }
+
+  function isTradingViewChartUrl(url) {
+    return /^https?:\/\/(?:www\.)?tradingview\.com\/chart\/?/i.test(String(url || "").trim());
   }
 
   function extractTradingViewSymbol(webUrl, fallbackTicker = "") {
@@ -287,7 +383,10 @@
               : "https://www.tradingview.com";
           const parsed = new URL(webUrl, base);
           const sym = parsed.searchParams.get("symbol");
-          if (sym && sym.trim()) return normalizeTradingViewSymbol(sym);
+          if (sym && sym.trim()) {
+            const norm = normalizeTradingViewSymbol(sym);
+            if (norm) return norm;
+          }
         }
       } catch (_) {
         // Fall through to query regex fallback
@@ -295,13 +394,25 @@
       const m = String(webUrl).match(/[?&]symbol=([^&#]+)/i);
       if (m && m[1]) {
         try {
-          return normalizeTradingViewSymbol(decodeURIComponent(m[1]));
+          const norm = normalizeTradingViewSymbol(decodeURIComponent(m[1]));
+          if (norm) return norm;
         } catch (_) {
-          return normalizeTradingViewSymbol(m[1]);
+          const norm = normalizeTradingViewSymbol(m[1]);
+          if (norm) return norm;
         }
       }
     }
     return normalizeTradingViewSymbol(fallbackTicker);
+  }
+
+  function resolveTradingViewLink(tvUrl, fallbackTicker = "") {
+    const symbol = extractTradingViewSymbol(tvUrl, fallbackTicker);
+    const rawUrl = String(tvUrl || "").trim();
+    const href =
+      !rawUrl || rawUrl === "#" || isTradingViewChartUrl(rawUrl)
+        ? buildTradingViewWebUrl(symbol)
+        : rawUrl;
+    return { symbol, href };
   }
 
   function isIOSDevice() {
@@ -312,12 +423,14 @@
   }
 
   function fallbackCopyText(text) {
-    if (typeof document === "undefined") return false;
+    if (typeof document === "undefined" || !document.body) return false;
     let ta = null;
+    const prevActive = document.activeElement;
     try {
       ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
+      ta.setAttribute("aria-hidden", "true");
       ta.style.position = "fixed";
       ta.style.top = "0";
       ta.style.left = "0";
@@ -333,20 +446,30 @@
       document.body.appendChild(ta);
 
       const isIOS = isIOSDevice();
+      try {
+        ta.focus({ preventScroll: true });
+      } catch (_) {
+        try {
+          ta.focus();
+        } catch (__) {
+          // Ignore focus failures in restricted contexts
+        }
+      }
 
       if (isIOS) {
         ta.contentEditable = "true";
         ta.readOnly = false;
         const range = document.createRange();
         range.selectNodeContents(ta);
-        const sel = window.getSelection();
+        const sel = window.getSelection ? window.getSelection() : null;
         if (sel) {
           sel.removeAllRanges();
           sel.addRange(range);
         }
-        ta.setSelectionRange(0, text.length);
+        if (typeof ta.setSelectionRange === "function") {
+          ta.setSelectionRange(0, text.length);
+        }
       } else {
-        ta.focus({ preventScroll: true });
         ta.select();
       }
 
@@ -355,6 +478,13 @@
       return false;
     } finally {
       if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      if (prevActive && typeof prevActive.focus === "function" && prevActive !== document.body) {
+        try {
+          prevActive.focus({ preventScroll: true });
+        } catch (_) {
+          // Ignore restore focus errors
+        }
+      }
     }
   }
 
@@ -367,20 +497,31 @@
       typeof window !== "undefined" &&
       window.isSecureContext
     ) {
+      let timerId = null;
       try {
-        await navigator.clipboard.writeText(text);
-        return true;
+        const result = await Promise.race([
+          Promise.resolve(navigator.clipboard.writeText(text)).then(() => true),
+          new Promise((resolve) => {
+            timerId = setTimeout(() => resolve(false), 450);
+          }),
+        ]);
+        if (result) return true;
       } catch (_) {
         // Fall through to iOS / legacy textarea fallback
+      } finally {
+        if (timerId) clearTimeout(timerId);
       }
     }
     return fallbackCopyText(text);
   }
 
   async function openTradingViewWithCopy(symbol, webUrl) {
-    const cleanSym = normalizeTradingViewSymbol(symbol);
+    const resolved = resolveTradingViewLink(webUrl, symbol);
+    const cleanSym = normalizeTradingViewSymbol(symbol) || resolved.symbol;
     const targetWebUrl =
-      webUrl && webUrl !== "#" ? webUrl : buildTradingViewWebUrl(cleanSym);
+      cleanSym && (!webUrl || webUrl === "#" || isTradingViewChartUrl(webUrl))
+        ? buildTradingViewWebUrl(cleanSym)
+        : resolved.href;
     const isIOS = isIOSDevice();
     const fallbackDelayMs = isIOS ? 2200 : 1000;
     const delayLabel = isIOS ? "約 2 秒" : "1 秒";
@@ -389,7 +530,7 @@
     if (copied) {
       showToast(`📋 已複製 ${cleanSym}，正嘗試開啟 TradingView App（${delayLabel}後未開啟自動轉網頁版）`, 3600);
     } else if (cleanSym) {
-      showToast(`📈 正嘗試開啟 TradingView：${cleanSym}（${delayLabel}後未開啟自動轉網頁版）`, 3600);
+      showToast(`⚠️ 剪貼簿受限，未能自動複製 ${cleanSym}；正嘗試開啟 TradingView（${delayLabel}後未開啟自動轉網頁版）`, 4000);
     } else {
       showToast("📈 正嘗試開啟 TradingView...", 3200);
     }
@@ -421,6 +562,27 @@
       if (document.hidden || document.visibilityState === "hidden") markAppOpened();
     };
 
+    const openWebFallback = () => {
+      let win = null;
+      try {
+        // Do NOT pass "noopener,noreferrer" in features: per HTML spec it forces window.open() to return null
+        // even when the new tab opened, which would also navigate the current War Room tab.
+        win = window.open(targetWebUrl, "_blank");
+        if (win) {
+          try {
+            win.opener = null;
+          } catch (_) {
+            // Ignore cross-origin opener restrictions
+          }
+        }
+      } catch (_) {
+        win = null;
+      }
+      if (!win) {
+        window.location.href = targetWebUrl;
+      }
+    };
+
     activeTvCleanup = cleanup;
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", markAppOpened);
@@ -437,14 +599,21 @@
       }
       settled = true;
       cleanup();
-      const win = window.open(targetWebUrl, "_blank", "noopener,noreferrer");
-      if (!win) {
-        window.location.href = targetWebUrl;
-      }
+      openWebFallback();
     }, fallbackDelayMs);
 
     // Attempt to open TradingView native app
-    window.location.href = "tradingview://";
+    try {
+      window.location.href = "tradingview://";
+    } catch (_) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        openWebFallback();
+      }
+    }
+
+    return { symbol: cleanSym, copied, targetWebUrl };
   }
 
   window.openTradingViewWithCopy = function (symbol, fallbackUrl) {
@@ -458,21 +627,61 @@
       const anchor = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if (!anchor) return;
       const href = anchor.getAttribute("href") || "";
-      if (!href || href === "#") return;
-      const isTvLink =
-        anchor.hasAttribute("data-tv-symbol") ||
-        /^https?:\/\/(?:www\.)?tradingview\.com\/chart\/?/i.test(href);
+      const hasTvAttr = anchor.hasAttribute("data-tv-symbol");
+      if ((!href || href === "#") && !hasTvAttr) return;
+      const isTvLink = hasTvAttr || isTradingViewChartUrl(href);
       if (!isTvLink) return;
 
       e.preventDefault();
-      const symbol = extractTradingViewSymbol(href, anchor.dataset.tvSymbol || "");
-      openTradingViewWithCopy(symbol, href);
+      const symbol = extractTradingViewSymbol(href !== "#" ? href : "", anchor.dataset.tvSymbol || "");
+      openTradingViewWithCopy(symbol, href !== "#" ? href : "");
     });
   }
 
   // -------------------------------------------------------------------------
   // Data Loading (US + HK Dual Mode with Cache-Bypass Refresh)
   // -------------------------------------------------------------------------
+  function normalizeUsData(raw) {
+    const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const rawTickers = src.tickers && typeof src.tickers === "object" && !Array.isArray(src.tickers) ? src.tickers : {};
+    const tickers = {};
+    for (const [key, val] of Object.entries(rawTickers)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        tickers[key] = val;
+      }
+    }
+    return {
+      meta:
+        src.meta && typeof src.meta === "object"
+          ? src.meta
+          : { tradeDate: "尚未生成數據", scannedCount: 0, activePrefilteredCount: 0, analyzedTickerCount: 0 },
+      marketRegime: src.marketRegime && typeof src.marketRegime === "object" ? src.marketRegime : null,
+      backtest: src.backtest && typeof src.backtest === "object" ? src.backtest : null,
+      signalHistory: Array.isArray(src.signalHistory) ? src.signalHistory.filter((x) => x && typeof x === "object") : [],
+      radar1: Array.isArray(src.radar1) ? src.radar1.filter((x) => x && typeof x === "object") : [],
+      radar2: Array.isArray(src.radar2) ? src.radar2.filter((x) => x && typeof x === "object") : [],
+      radar3: Array.isArray(src.radar3) ? src.radar3.filter((x) => x && typeof x === "object") : [],
+      putRadar: Array.isArray(src.putRadar) ? src.putRadar.filter((x) => x && typeof x === "object") : [],
+      tickers,
+    };
+  }
+
+  function normalizeHkData(raw) {
+    const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    return {
+      meta:
+        src.meta && typeof src.meta === "object"
+          ? src.meta
+          : { tradeDate: "--", scannedCount: 0, hitCount: 0, bearHitCount: 0 },
+      marketRegime: src.marketRegime && typeof src.marketRegime === "object" ? src.marketRegime : null,
+      backtest: src.backtest && typeof src.backtest === "object" ? src.backtest : null,
+      bearBacktest: src.bearBacktest && typeof src.bearBacktest === "object" ? src.bearBacktest : null,
+      candidates: Array.isArray(src.candidates) ? src.candidates.filter((x) => x && typeof x === "object") : [],
+      bearCandidates: Array.isArray(src.bearCandidates) ? src.bearCandidates.filter((x) => x && typeof x === "object") : [],
+      signalHistory: Array.isArray(src.signalHistory) ? src.signalHistory.filter((x) => x && typeof x === "object") : [],
+    };
+  }
+
   async function loadDashboardData(bustCache = false) {
     if (!bustCache) {
       if (window.__OPTIONS_DASHBOARD_DATA__) DATA = window.__OPTIONS_DASHBOARD_DATA__;
@@ -496,30 +705,8 @@
       if (hkRes.status === "fulfilled" && hkRes.value) HK_DATA = hkRes.value;
     }
 
-    if (!DATA || !DATA.tickers) {
-      DATA = {
-        meta: { tradeDate: "尚未生成數據", scannedCount: 0, activePrefilteredCount: 0, analyzedTickerCount: 0 },
-        marketRegime: null,
-        backtest: null,
-        signalHistory: [],
-        radar1: [],
-        radar2: [],
-        radar3: [],
-        putRadar: [],
-        tickers: {},
-      };
-    }
-    if (!HK_DATA) {
-      HK_DATA = {
-        meta: { tradeDate: "--", scannedCount: 0, hitCount: 0, bearHitCount: 0 },
-        marketRegime: null,
-        backtest: null,
-        bearBacktest: null,
-        candidates: [],
-        bearCandidates: [],
-        signalHistory: [],
-      };
-    }
+    DATA = normalizeUsData(DATA);
+    HK_DATA = normalizeHkData(HK_DATA);
 
     initUI();
   }
@@ -550,22 +737,31 @@
   // UI Initialization & Tab Switching
   // -------------------------------------------------------------------------
   function initUI() {
+    DATA = normalizeUsData(DATA);
+    HK_DATA = normalizeHkData(HK_DATA);
+
     const meta = DATA.meta || {};
-    $("metaDate").textContent = `美股 ${meta.tradeDate || "--"}`;
-    $("metaCount").textContent = `深度期權庫 ${meta.analyzedTickerCount || Object.keys(DATA.tickers).length} 隻`;
+    const tickerCount = toFiniteNumber(meta.analyzedTickerCount) ?? Object.keys(DATA.tickers).length;
+    if ($("metaDate")) $("metaDate").textContent = `美股 ${meta.tradeDate || "--"}`;
+    if ($("metaCount")) $("metaCount").textContent = `深度期權庫 ${Math.round(tickerCount)} 隻`;
 
     const reg = DATA.marketRegime;
     const regEl = $("metaRegime");
     if (regEl) {
-      regEl.textContent = reg
-        ? `${reg.labelZh} (${reg.benchmark} ${reg.close ?? ""})`
-        : "🧭 等待下次掃描更新大市燈號";
+      if (reg && (reg.labelZh || reg.benchmark)) {
+        const regClose = toFiniteNumber(reg.close);
+        const closePart = regClose !== null ? ` ${regClose.toFixed(2)}` : "";
+        const bmPart = reg.benchmark ? ` (${reg.benchmark}${closePart})` : "";
+        regEl.textContent = `${reg.labelZh || "🧭 大市狀態"}${bmPart}`;
+      } else {
+        regEl.textContent = "🧭 等待下次掃描更新大市燈號";
+      }
     }
 
-    $("kpiR1").textContent = (DATA.radar1 || []).length;
-    $("kpiR2").textContent = (DATA.radar2 || []).length;
-    $("kpiR3").textContent = (DATA.radar3 || []).length;
-    $("kpiPut").textContent = (DATA.putRadar || []).length;
+    if ($("kpiR1")) $("kpiR1").textContent = String(DATA.radar1.length);
+    if ($("kpiR2")) $("kpiR2").textContent = String(DATA.radar2.length);
+    if ($("kpiR3")) $("kpiR3").textContent = String(DATA.radar3.length);
+    if ($("kpiPut")) $("kpiPut").textContent = String(DATA.putRadar.length);
 
     if (!uiBound) {
       setupTabs();
@@ -583,7 +779,13 @@
     setupHotChips();
 
     const targetTicker = (currentTicker && DATA.tickers[currentTicker]) ? currentTicker : pickDefaultTicker();
-    if (targetTicker) selectTicker(targetTicker);
+    if (targetTicker) {
+      selectTicker(targetTicker);
+    } else {
+      currentTicker = null;
+      if ($("tickerProfileArea")) $("tickerProfileArea").classList.add("hidden");
+      if ($("tickerNotFoundBanner")) $("tickerNotFoundBanner").classList.add("hidden");
+    }
 
     renderRadarBoard(currentBoard);
     renderHkTab();
@@ -592,12 +794,20 @@
   }
 
   function pickDefaultTicker() {
-    if (DATA.radar1 && DATA.radar1.length) return DATA.radar1[0].ticker;
-    if (DATA.radar2 && DATA.radar2.length) return DATA.radar2[0].ticker;
+    if (Array.isArray(DATA.radar1)) {
+      for (const item of DATA.radar1) {
+        if (item?.ticker && DATA.tickers[item.ticker]) return item.ticker;
+      }
+    }
+    if (Array.isArray(DATA.radar2)) {
+      for (const item of DATA.radar2) {
+        if (item?.ticker && DATA.tickers[item.ticker]) return item.ticker;
+      }
+    }
     for (const sym of HOT_PRIORITY) {
       if (DATA.tickers[sym]) return sym;
     }
-    const keys = Object.keys(DATA.tickers);
+    const keys = Object.keys(DATA.tickers || {});
     return keys.length ? keys[0] : null;
   }
 
@@ -621,22 +831,24 @@
   // Contract Risk Tags & Spread Helper
   // -------------------------------------------------------------------------
   function renderContractRiskBadges(c) {
+    if (!c || typeof c !== "object") return "";
     const badges = [];
-    if (c.crossesEarnings) {
+    if (c.crossesEarnings || c.crosses_earnings) {
       badges.push(`<span class="tag tag-danger">⚠️ 跨財報 IV Crush</span>`);
     }
-    if (c.spreadPct != null) {
-      const sp = Number(c.spreadPct);
+    const sp = toFiniteNumber(c.spreadPct ?? c.spread_pct);
+    if (sp !== null && sp >= 0) {
       const cls = sp <= 8 ? "tag-bull" : sp <= 15 ? "tag-muted" : "tag-warn";
       badges.push(`<span class="tag ${cls}">價差 ${sp.toFixed(1)}%</span>`);
     }
-    if (c.sideBias === "BUY_LEAN") {
+    const sideBias = c.sideBias ?? c.side_bias;
+    if (sideBias === "BUY_LEAN") {
       badges.push(`<span class="tag tag-bull">偏主動買盤</span>`);
-    } else if (c.sideBias === "SELL_LEAN") {
+    } else if (sideBias === "SELL_LEAN") {
       badges.push(`<span class="tag tag-warn">慎防賣方收租</span>`);
     }
-    if (c.ivHvRatio != null) {
-      const r = Number(c.ivHvRatio);
+    const r = toFiniteNumber(c.ivHvRatio ?? c.iv_hv_ratio);
+    if (r !== null && r > 0) {
       const cls = r < 1.1 ? "tag-bull" : r <= 1.4 ? "tag-muted" : "tag-warn";
       badges.push(`<span class="tag ${cls}">IV/HV ${r.toFixed(2)}x</span>`);
     }
@@ -644,20 +856,26 @@
   }
 
   function buildSmartSpreadConfig(prof, c, isCall) {
-    const spot = Number(prof.close || 100);
-    const k1 = Number(c.strike);
-    const p1 = Number(c.lastPrice ?? c.last_price ?? 2.5);
-    const dte = Math.max(1, Math.round(Number(c.dte || 28)));
-    const iv = Number(c.ivPct ?? c.iv_pct ?? 45);
+    const rawSpot = toFiniteNumber(prof?.close);
+    const spot = rawSpot !== null && rawSpot > 0 ? rawSpot : 100;
+    const rawK1 = toFiniteNumber(c?.strike);
+    const k1 = rawK1 !== null && rawK1 > 0 ? rawK1 : spot;
+    const rawP1 = toFiniteNumber(c?.lastPrice ?? c?.last_price);
+    const p1 = rawP1 !== null && rawP1 > 0 ? rawP1 : 2.5;
+    const rawDte = toFiniteNumber(c?.dte);
+    const dte = Math.max(1, Math.round(rawDte !== null && rawDte > 0 ? rawDte : 28));
+    const rawIv = toFiniteNumber(c?.ivPct ?? c?.iv_pct);
+    const iv = Math.max(5, rawIv !== null && rawIv > 0 ? rawIv : 45);
     const width = Math.max(1, Math.round((spot * 0.06) / 0.5) * 0.5);
     const k2 = isCall ? k1 + width : Math.max(0.5, k1 - width);
     const T = dte / 365.0;
+    const bsP2 = toFiniteNumber(bsPriceAndGreeks(isCall, spot, k2, T, 0.042, iv / 100.0).price);
     const estP2 = Math.max(
       0.05,
-      Math.min(p1 * 0.72, bsPriceAndGreeks(isCall, spot, k2, T, 0.042, iv / 100.0).price)
+      Math.min(p1 * 0.72, bsP2 !== null ? bsP2 : p1 * 0.4)
     );
     return {
-      label: `${prof.ticker} ${isCall ? "牛市價差" : "熊市價差"} ${c.expiry} ${fmtStrike(k1)}/${fmtStrike(k2)}`,
+      label: `${prof?.ticker || "--"} ${isCall ? "牛市價差" : "熊市價差"} ${c?.expiry || "--"} ${fmtStrike(k1)}/${fmtStrike(k2)}`,
       strategy: isCall ? "BULL_CALL_SPREAD" : "BEAR_PUT_SPREAD",
       spot,
       strike: k1,
@@ -695,13 +913,13 @@
         dd.classList.add("hidden");
         return;
       }
-      const matches = Object.values(DATA.tickers)
-        .filter((t) => t.ticker.includes(q) || (t.name || "").toUpperCase().includes(q))
+      const matches = Object.values(DATA.tickers || {})
+        .filter((t) => t && t.ticker && (String(t.ticker).toUpperCase().includes(q) || String(t.name || "").toUpperCase().includes(q)))
         .sort((a, b) => {
-          const aExact = a.ticker.startsWith(q) ? 1 : 0;
-          const bExact = b.ticker.startsWith(q) ? 1 : 0;
+          const aExact = String(a.ticker).toUpperCase().startsWith(q) ? 1 : 0;
+          const bExact = String(b.ticker).toUpperCase().startsWith(q) ? 1 : 0;
           if (aExact !== bExact) return bExact - aExact;
-          return (b.burstScore || 0) - (a.burstScore || 0);
+          return (toFiniteNumber(b.burstScore) ?? 0) - (toFiniteNumber(a.burstScore) ?? 0);
         })
         .slice(0, 8);
 
@@ -713,17 +931,18 @@
 
       dd.innerHTML = matches
         .map((t) => {
-          const pctCls = t.pctChange >= 0 ? "text-bull" : "text-bear";
+          const pctNum = toFiniteNumber(t.pctChange);
+          const pctCls = pctNum === null ? "muted" : pctNum >= 0 ? "text-bull" : "text-bear";
           return `
             <div class="dd-item" data-sym="${esc(t.ticker)}">
               <div class="dd-left">
                 <span class="dd-sym mono">${esc(t.ticker)}</span>
-                <span class="dd-name">${esc(t.name)}</span>
+                <span class="dd-name">${esc(t.name || "--")}</span>
               </div>
               <div class="dd-right mono">
-                <span>$${Number(t.close).toFixed(2)}</span>
+                <span>${fmtPrice(t.close)}</span>
                 <span class="${pctCls}">${fmtPct(t.pctChange)}</span>
-                <span class="tag tag-cyan">${t.burstScore}分</span>
+                <span class="tag tag-cyan">${fmtInt(t.burstScore, "分")}</span>
               </div>
             </div>
           `;
@@ -749,9 +968,12 @@
 
   function setupHotChips() {
     const wrap = $("hotChips");
-    const available = HOT_PRIORITY.filter((s) => DATA.tickers[s]);
-    const extra = Object.values(DATA.tickers)
-      .sort((a, b) => (b.burstScore || 0) - (a.burstScore || 0))
+    if (!wrap) return;
+    const tickersMap = DATA.tickers || {};
+    const available = HOT_PRIORITY.filter((s) => tickersMap[s]);
+    const extra = Object.values(tickersMap)
+      .filter((t) => t && t.ticker)
+      .sort((a, b) => (toFiniteNumber(b.burstScore) ?? 0) - (toFiniteNumber(a.burstScore) ?? 0))
       .map((t) => t.ticker)
       .filter((s) => !available.includes(s));
 
@@ -762,7 +984,7 @@
 
     wrap.querySelectorAll(".chip").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $("tickerSearchInput").value = btn.dataset.sym;
+        if ($("tickerSearchInput")) $("tickerSearchInput").value = btn.dataset.sym;
         selectTicker(btn.dataset.sym);
       });
     });
@@ -787,133 +1009,203 @@
   }
 
   function selectTicker(rawSym) {
-    const sym = String(rawSym || "").trim().toUpperCase().replace("-", ".");
-    const prof = DATA.tickers[sym];
+    const trimmed = String(rawSym ?? "").trim().toUpperCase();
+    const hkNorm = normalizeHkTicker(trimmed);
+    const sym = hkNorm || trimmed.replace(/-/g, ".");
+    const prof = (DATA?.tickers && (DATA.tickers[sym] || DATA.tickers[trimmed])) || null;
 
     document.querySelectorAll(".hot-chips .chip").forEach((c) => {
       c.classList.toggle("active", c.dataset.sym === sym);
     });
 
     if (!prof) {
-      $("tickerProfileArea").classList.add("hidden");
-      $("tickerNotFoundBanner").classList.remove("hidden");
-      $("notFoundTitle").textContent = `今日快照尚未收錄「${sym}」`;
+      if ($("tickerProfileArea")) $("tickerProfileArea").classList.add("hidden");
+      if ($("tickerNotFoundBanner")) $("tickerNotFoundBanner").classList.remove("hidden");
+      if ($("notFoundTitle")) $("notFoundTitle").textContent = `今日快照尚未收錄「${sym || "--"}」`;
       const notFoundTv = $("notFoundTvLink");
-      notFoundTv.href = buildTradingViewWebUrl(sym);
-      notFoundTv.dataset.tvSymbol = extractTradingViewSymbol(notFoundTv.href, sym);
-      $("notFoundYfLink").href = `https://finance.yahoo.com/quote/${encodeURIComponent(sym.replace(".", "-"))}/options/`;
-      $("notFoundManualSimBtn").onclick = () => {
-        $("simLoadedLabel").textContent = `手動模擬：${sym}（請自行輸入現價與合約報價）`;
-        switchTab("simulator");
-      };
+      if (notFoundTv) {
+        const tvLink = resolveTradingViewLink("", sym);
+        notFoundTv.href = tvLink.href;
+        notFoundTv.dataset.tvSymbol = tvLink.symbol;
+      }
+      const notFoundYf = $("notFoundYfLink");
+      if (notFoundYf) {
+        notFoundYf.href = buildYahooQuoteUrl(sym, !hkNorm);
+      }
+      const notFoundSim = $("notFoundManualSimBtn");
+      if (notFoundSim) {
+        notFoundSim.onclick = () => {
+          if ($("simLoadedLabel")) $("simLoadedLabel").textContent = `手動模擬：${sym || "--"}（請自行輸入現價與合約報價）`;
+          switchTab("simulator");
+        };
+      }
       return;
     }
 
-    currentTicker = sym;
-    $("tickerNotFoundBanner").classList.add("hidden");
-    $("tickerProfileArea").classList.remove("hidden");
+    currentTicker = prof.ticker || sym;
+    if ($("tickerNotFoundBanner")) $("tickerNotFoundBanner").classList.add("hidden");
+    if ($("tickerProfileArea")) $("tickerProfileArea").classList.remove("hidden");
 
-    $("profTicker").textContent = prof.ticker;
-    $("profName").textContent = prof.name;
-    $("profPrice").textContent = `$${Number(prof.close).toFixed(2)}`;
+    if ($("profTicker")) $("profTicker").textContent = prof.ticker || sym;
+    if ($("profName")) $("profName").textContent = prof.name || "--";
+    if ($("profPrice")) $("profPrice").textContent = fmtPrice(prof.close);
 
     const pctEl = $("profPct");
-    pctEl.textContent = fmtPct(prof.pctChange);
-    pctEl.className = `pct-pill mono ${prof.pctChange >= 0 ? "tag-bull" : "tag-bear"}`;
+    const pctNum = toFiniteNumber(prof.pctChange);
+    if (pctEl) {
+      pctEl.textContent = fmtPct(pctNum);
+      pctEl.className = `pct-pill mono ${pctNum === null ? "tag-muted" : pctNum >= 0 ? "tag-bull" : "tag-bear"}`;
+    }
 
-    $("profVolRatio").textContent = `${Number(prof.volRatio).toFixed(2)}x`;
+    if ($("profVolRatio")) $("profVolRatio").textContent = fmtFixed(prof.volRatio, 2, "x");
     const rsEl = $("profRs63");
     if (rsEl) {
-      if (prof.rs63dPct != null) {
-        rsEl.textContent = fmtPct(prof.rs63dPct, 1);
-        rsEl.className = `mono ${prof.rs63dPct >= 0 ? "text-bull" : "text-bear"}`;
+      const rsNum = toFiniteNumber(prof.rs63dPct);
+      if (rsNum !== null) {
+        rsEl.textContent = fmtPct(rsNum, 1);
+        rsEl.className = `mono ${rsNum >= 0 ? "text-bull" : "text-bear"}`;
       } else {
         rsEl.textContent = "--";
         rsEl.className = "mono muted";
       }
     }
     const profTv = $("profTvBtn");
-    profTv.href = prof.tvUrl || buildTradingViewWebUrl(prof.ticker);
-    profTv.dataset.tvSymbol = extractTradingViewSymbol(profTv.href, prof.ticker);
+    if (profTv) {
+      const tvLink = resolveTradingViewLink(prof.tvUrl, prof.ticker || sym);
+      profTv.href = tvLink.href;
+      profTv.dataset.tvSymbol = tvLink.symbol;
+    }
 
     const trendBadge = $("profTrendBadge");
-    trendBadge.textContent = prof.trend || "區間震盪";
-    trendBadge.className =
-      prof.trend === "長線多頭" ? "tag tag-bull" : prof.trend === "長線空頭" ? "tag tag-bear" : "tag tag-muted";
+    if (trendBadge) {
+      trendBadge.textContent = prof.trend || "區間震盪";
+      trendBadge.className =
+        prof.trend === "長線多頭" ? "tag tag-bull" : prof.trend === "長線空頭" ? "tag tag-bear" : "tag tag-muted";
+    }
 
-    $("profFiveDimBadge").classList.toggle("hidden", !prof.isFiveDim);
+    if ($("profFiveDimBadge")) $("profFiveDimBadge").classList.toggle("hidden", !prof.isFiveDim);
     const extBadge = $("profExtBadge");
     if (extBadge) {
       extBadge.classList.toggle("hidden", !prof.isOverextended);
       if (prof.isOverextended) {
-        extBadge.textContent = `⚠️ 距EMA50 +${Number(prof.ema50ExtPct || 0).toFixed(1)}%`;
+        const extNum = toFiniteNumber(prof.ema50ExtPct);
+        extBadge.textContent = extNum !== null ? `⚠️ 距EMA50 ${fmtPct(extNum, 1)}` : "⚠️ 乖離偏高";
       }
     }
 
     // Sentiment bar
-    const callPct = Number(prof.callFlowPct ?? 50);
+    const callPctRaw = toFiniteNumber(prof.callFlowPct);
+    const callPct = callPctRaw !== null ? Math.max(0, Math.min(100, callPctRaw)) : 50;
     const putPct = Math.max(0, +(100 - callPct).toFixed(1));
-    $("flowCallBar").style.width = `${callPct}%`;
-    $("flowPutBar").style.width = `${putPct}%`;
-    $("profCallFlowPct").textContent = `${callPct.toFixed(1)}%`;
-    $("profPutFlowPct").textContent = `${putPct.toFixed(1)}%`;
-    $("profCallVol").textContent = Number(prof.totalCallVol || 0).toLocaleString("en-US");
-    $("profPutVol").textContent = Number(prof.totalPutVol || 0).toLocaleString("en-US");
-    $("profPcRatio").textContent = prof.putCallVolRatio != null ? prof.putCallVolRatio.toFixed(2) : "--";
+    if ($("flowCallBar")) $("flowCallBar").style.width = `${callPct}%`;
+    if ($("flowPutBar")) $("flowPutBar").style.width = `${putPct}%`;
+    if ($("profCallFlowPct")) $("profCallFlowPct").textContent = callPctRaw !== null ? `${callPct.toFixed(1)}%` : "--";
+    if ($("profPutFlowPct")) $("profPutFlowPct").textContent = callPctRaw !== null ? `${putPct.toFixed(1)}%` : "--";
+    if ($("profCallVol")) $("profCallVol").textContent = fmtInt(prof.totalCallVol ?? 0);
+    if ($("profPutVol")) $("profPutVol").textContent = fmtInt(prof.totalPutVol ?? 0);
+    if ($("profPcRatio")) $("profPcRatio").textContent = fmtFixed(prof.putCallVolRatio, 2);
 
     const sentBadge = $("profSentimentBadge");
-    sentBadge.textContent = prof.sentiment === "偏多" ? "機構資金偏多" : prof.sentiment === "偏空" ? "避險／看跌佔優" : "多空拉鋸中性";
-    sentBadge.className =
-      prof.sentiment === "偏多" ? "tag tag-bull" : prof.sentiment === "偏空" ? "tag tag-bear" : "tag tag-muted";
+    if (sentBadge) {
+      sentBadge.textContent = prof.sentiment === "偏多" ? "機構資金偏多" : prof.sentiment === "偏空" ? "避險／看跌佔優" : "多空拉鋸中性";
+      sentBadge.className =
+        prof.sentiment === "偏多" ? "tag tag-bull" : prof.sentiment === "偏空" ? "tag tag-bear" : "tag tag-muted";
+    }
 
     // Quant Structure & Risk Strip
-    $("profIvHv").textContent =
-      prof.ivHvRatio != null
-        ? `${prof.ivVerdictZh || ""} (${Number(prof.ivHvRatio).toFixed(2)}x｜HV ${prof.hv20Pct}%)`
-        : prof.hv20Pct != null
-          ? `HV20 ${prof.hv20Pct}%`
+    const ivHvNum = toFiniteNumber(prof.ivHvRatio);
+    const hv20Num = toFiniteNumber(prof.hv20Pct);
+    if ($("profIvHv")) {
+      if (ivHvNum !== null) {
+        const hvPart = hv20Num !== null ? `｜HV ${hv20Num.toFixed(1)}%` : "";
+        const verdictPrefix = prof.ivVerdictZh ? `${prof.ivVerdictZh} ` : "";
+        $("profIvHv").textContent = `${verdictPrefix}(${ivHvNum.toFixed(2)}x${hvPart})`;
+      } else if (hv20Num !== null) {
+        $("profIvHv").textContent = `HV20 ${hv20Num.toFixed(1)}%`;
+      } else {
+        $("profIvHv").textContent = "--";
+      }
+    }
+
+    const callWallNum = toFiniteNumber(prof.callWall);
+    const callWallOiNum = toFiniteNumber(prof.callWallOi);
+    if ($("profCallWall")) {
+      $("profCallWall").textContent =
+        callWallNum !== null
+          ? `${fmtStrike(callWallNum)}${callWallOiNum !== null ? ` (${Math.round(callWallOiNum).toLocaleString("en-US")} OI)` : ""}`
           : "--";
-    $("profCallWall").textContent =
-      prof.callWall != null ? `${fmtStrike(prof.callWall)} (${Number(prof.callWallOi || 0).toLocaleString()} OI)` : "--";
-    $("profPutWall").textContent =
-      prof.putWall != null ? `${fmtStrike(prof.putWall)} (${Number(prof.putWallOi || 0).toLocaleString()} OI)` : "--";
-    $("profMaxPain").textContent = prof.maxPain != null ? fmtStrike(prof.maxPain) : "--";
-    $("profStopLoss").textContent =
-      prof.stopLoss != null ? `$${Number(prof.stopLoss).toFixed(2)} (ATR ${prof.atrPct ?? "--"}%)` : "--";
+    }
+
+    const putWallNum = toFiniteNumber(prof.putWall);
+    const putWallOiNum = toFiniteNumber(prof.putWallOi);
+    if ($("profPutWall")) {
+      $("profPutWall").textContent =
+        putWallNum !== null
+          ? `${fmtStrike(putWallNum)}${putWallOiNum !== null ? ` (${Math.round(putWallOiNum).toLocaleString("en-US")} OI)` : ""}`
+          : "--";
+    }
+
+    if ($("profMaxPain")) $("profMaxPain").textContent = fmtStrike(prof.maxPain);
+
+    const stopLossNum = toFiniteNumber(prof.stopLoss);
+    const atrPctNum = toFiniteNumber(prof.atrPct);
+    if ($("profStopLoss")) {
+      $("profStopLoss").textContent =
+        stopLossNum !== null
+          ? `${fmtPrice(stopLossNum)}${atrPctNum !== null ? ` (ATR ${atrPctNum.toFixed(2)}%)` : ""}`
+          : "--";
+    }
 
     const earnEl = $("profEarnings");
-    if (prof.earningsDate) {
-      const d = prof.daysToEarnings;
-      earnEl.textContent = `${prof.earningsDate} (${d != null ? `${d}天` : ""})`;
-      earnEl.className = d != null && d <= 21 ? "text-bear" : "text-gold";
-    } else {
-      earnEl.textContent = "近期無公告";
-      earnEl.className = "muted";
+    const dteEarn = toFiniteNumber(prof.daysToEarnings);
+    if (earnEl) {
+      if (prof.earningsDate) {
+        earnEl.textContent =
+          dteEarn !== null ? `${prof.earningsDate} (${Math.round(dteEarn)}天)` : `${prof.earningsDate}`;
+        earnEl.className = dteEarn !== null && dteEarn >= 0 && dteEarn <= 21 ? "text-bear" : "text-gold";
+      } else {
+        earnEl.textContent = "近期無公告";
+        earnEl.className = "muted";
+      }
     }
 
     const hintEl = $("profStrategyHint");
     if (hintEl) {
       const hints = [];
       if (prof.strategyHint) hints.push(`💡 波幅策略建議：${prof.strategyHint}`);
-      if (prof.daysToEarnings != null && prof.daysToEarnings <= 21) {
-        hints.push(`⚠️ 距離下次財報僅 ${prof.daysToEarnings} 天（${prof.earningsDate}），買方合約須防業績後 IV Crush。`);
+      if (dteEarn !== null && dteEarn >= 0 && dteEarn <= 21) {
+        const earnDateTxt = prof.earningsDate ? `（${prof.earningsDate}）` : "";
+        hints.push(`⚠️ 距離下次財報僅 ${Math.round(dteEarn)} 天${earnDateTxt}，買方合約須防業績後 IV Crush。`);
       }
       if (hints.length) {
         hintEl.textContent = hints.join(" ｜ ");
-        hintEl.className = `strategy-hint ${prof.ivVerdict === "EXPENSIVE" || (prof.daysToEarnings != null && prof.daysToEarnings <= 21) ? "warn" : ""}`;
+        hintEl.className = `strategy-hint ${prof.ivVerdict === "EXPENSIVE" || (dteEarn !== null && dteEarn >= 0 && dteEarn <= 21) ? "warn" : ""}`;
       } else {
         hintEl.className = "strategy-hint hidden";
       }
     }
 
     // Score Ring
-    const score = Number(prof.burstScore || 50);
-    $("profBurstScore").textContent = score;
-    const deg = Math.round((score / 100) * 360);
-    const ringColor = score >= 75 ? "#34d399" : score >= 55 ? "#38bdf8" : "#f59e0b";
-    $("scoreRing").style.background = `conic-gradient(${ringColor} 0deg, ${ringColor} ${deg}deg, rgba(148,163,184,0.16) ${deg}deg)`;
-    $("profScoreVerdict").textContent =
-      score >= 80 ? "🔥 極強資金共振" : score >= 65 ? "⚡ 活躍值得追蹤" : score >= 50 ? "⚖️ 溫和觀察區間" : "❄️ 動能偏弱";
+    const scoreRaw = toFiniteNumber(prof.burstScore);
+    const score = scoreRaw !== null ? Math.max(0, Math.min(100, Math.round(scoreRaw))) : null;
+    if ($("profBurstScore")) $("profBurstScore").textContent = score !== null ? String(score) : "--";
+    const deg = score !== null ? Math.round((score / 100) * 360) : 0;
+    const ringColor = score === null ? "#64748b" : score >= 75 ? "#34d399" : score >= 55 ? "#38bdf8" : "#f59e0b";
+    if ($("scoreRing")) {
+      $("scoreRing").style.background = `conic-gradient(${ringColor} 0deg, ${ringColor} ${deg}deg, rgba(148,163,184,0.16) ${deg}deg)`;
+    }
+    if ($("profScoreVerdict")) {
+      $("profScoreVerdict").textContent =
+        score === null
+          ? "數據待補"
+          : score >= 80
+            ? "🔥 極強資金共振"
+            : score >= 65
+              ? "⚡ 活躍值得追蹤"
+              : score >= 50
+                ? "⚖️ 溫和觀察區間"
+                : "❄️ 動能偏弱";
+    }
 
     renderUnusualBlocks(prof);
     renderSwingSuggestions(prof);
@@ -921,8 +1213,10 @@
   }
 
   function renderUnusualBlocks(prof) {
-    const list = unusualSide === "CALL" ? prof.unusualCalls || [] : prof.unusualPuts || [];
+    const rawList = unusualSide === "CALL" ? prof?.unusualCalls : prof?.unusualPuts;
+    const list = Array.isArray(rawList) ? rawList.filter((c) => c && typeof c === "object") : [];
     const wrap = $("unusualBlocksList");
+    if (!wrap) return;
     if (!list.length) {
       wrap.innerHTML = `<div class="empty-state">暫無符合機構大單標準（OI ≥ 10、Vol/OI ≥ 1.5x 且成交額 ≥ $100K）之 ${unusualSide} 異動合約</div>`;
       return;
@@ -930,20 +1224,26 @@
 
     wrap.innerHTML = list
       .map((c, idx) => {
-        const sideTag = c.side === "CALL" ? "tag-bull" : "tag-bear";
-        const suffix = c.side === "CALL" ? "C" : "P";
+        const side = String(c.side || unusualSide || "CALL").toUpperCase();
+        const isCall = side === "CALL";
+        const sideTag = isCall ? "tag-bull" : "tag-bear";
+        const suffix = isCall ? "C" : "P";
+        const voi = c.volOiRatio ?? c.vol_oi_ratio;
+        const notional = c.estNotional ?? c.est_notional;
+        const lp = c.lastPrice ?? c.last_price;
+        const oi = c.openInterest ?? c.open_interest;
         return `
           <div class="contract-item">
             <div class="contract-top">
-              <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
-              <span class="tag ${sideTag}">Vol/OI ${Number(c.volOiRatio).toFixed(2)}x</span>
+              <span class="contract-title mono">${esc(c.expiry || "--")} ${fmtStrike(c.strike)}${suffix}</span>
+              <span class="tag ${sideTag}">Vol/OI ${fmtFixed(voi, 2, "x")}</span>
             </div>
             ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
-              <div class="cm-kv">估算金額<strong>${fmtMoney(c.estNotional)}</strong></div>
-              <div class="cm-kv">中價報價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
-              <div class="cm-kv">量 / OI<strong>${Number(c.volume).toLocaleString()} / ${Number(c.openInterest).toLocaleString()}</strong></div>
-              <div class="cm-kv">剩餘天數<strong>${c.dte} DTE</strong></div>
+              <div class="cm-kv">估算金額<strong>${fmtMoney(notional)}</strong></div>
+              <div class="cm-kv">中價報價<strong>${fmtPrice(lp)}</strong></div>
+              <div class="cm-kv">量 / OI<strong>${fmtInt(c.volume)} / ${fmtInt(oi)}</strong></div>
+              <div class="cm-kv">剩餘天數<strong>${fmtInt(c.dte, " DTE")}</strong></div>
             </div>
             <div class="contract-actions">
               <button class="btn btn-sm btn-outline" data-spread-idx="${idx}">📐 價差模擬</button>
@@ -957,14 +1257,16 @@
     wrap.querySelectorAll("[data-sim-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = list[Number(btn.dataset.simIdx)];
+        if (!c) return;
+        const isCall = String(c.side || unusualSide || "CALL").toUpperCase() === "CALL";
         loadIntoSimulator({
-          label: `${prof.ticker} 機構大單 ${c.expiry} ${fmtStrike(c.strike)}${c.side === "CALL" ? "C" : "P"}`,
-          strategy: c.side === "CALL" ? "LONG_CALL" : "LONG_PUT",
-          spot: prof.close,
+          label: `${prof?.ticker || "--"} 機構大單 ${c.expiry || "--"} ${fmtStrike(c.strike)}${isCall ? "C" : "P"}`,
+          strategy: isCall ? "LONG_CALL" : "LONG_PUT",
+          spot: prof?.close,
           strike: c.strike,
-          premium: c.lastPrice,
+          premium: c.lastPrice ?? c.last_price,
           dte: c.dte,
-          iv: c.ivPct || 45,
+          iv: (c.ivPct ?? c.iv_pct) || 45,
         });
       });
     });
@@ -972,16 +1274,19 @@
     wrap.querySelectorAll("[data-spread-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = list[Number(btn.dataset.spreadIdx)];
-        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
+        if (!c) return;
+        const isCall = String(c.side || unusualSide || "CALL").toUpperCase() === "CALL";
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, isCall));
       });
     });
   }
 
   function renderSwingSuggestions(prof) {
     const wrap = $("swingSuggestionsList");
+    if (!wrap) return;
     const items = [];
-    if (prof.swingCall) items.push(prof.swingCall);
-    if (prof.swingPut) items.push(prof.swingPut);
+    if (prof?.swingCall && typeof prof.swingCall === "object") items.push({ ...prof.swingCall, _defaultSide: "CALL" });
+    if (prof?.swingPut && typeof prof.swingPut === "object") items.push({ ...prof.swingPut, _defaultSide: "PUT" });
 
     if (!items.length) {
       wrap.innerHTML = `<div class="empty-state">21–45 DTE 區間暫無合適微價內波段合約</div>`;
@@ -990,20 +1295,22 @@
 
     wrap.innerHTML = items
       .map((c, idx) => {
-        const isCall = c.side === "CALL";
+        const isCall = String(c.side || c._defaultSide || "CALL").toUpperCase() === "CALL";
         const suffix = isCall ? "C" : "P";
+        const lpNum = toFiniteNumber(c.lastPrice ?? c.last_price);
+        const ivNum = toFiniteNumber(c.ivPct ?? c.iv_pct);
         return `
           <div class="contract-item">
             <div class="contract-top">
-              <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
+              <span class="contract-title mono">${esc(c.expiry || "--")} ${fmtStrike(c.strike)}${suffix}</span>
               <span class="tag ${isCall ? "tag-bull" : "tag-bear"}">${isCall ? "波段微價內 Call" : "波段微價內 Put"}</span>
             </div>
             ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
-              <div class="cm-kv">中價報價<strong>$${Number(c.lastPrice).toFixed(2)}</strong></div>
-              <div class="cm-kv">單張成本<strong>${fmtMoney(c.lastPrice * 100)}</strong></div>
-              <div class="cm-kv">引伸波幅 IV<strong>${c.ivPct != null ? c.ivPct.toFixed(1) + "%" : "N/A"}</strong></div>
-              <div class="cm-kv">打和價位<strong>$${Number(c.breakeven).toFixed(2)}</strong></div>
+              <div class="cm-kv">中價報價<strong>${fmtPrice(lpNum)}</strong></div>
+              <div class="cm-kv">單張成本<strong>${fmtMoney(lpNum !== null ? lpNum * 100 : null)}</strong></div>
+              <div class="cm-kv">引伸波幅 IV<strong>${ivNum !== null ? `${ivNum.toFixed(1)}%` : "N/A"}</strong></div>
+              <div class="cm-kv">打和價位<strong>${fmtPrice(c.breakeven)}</strong></div>
             </div>
             <div class="contract-actions">
               <button class="btn btn-sm btn-outline" data-swing-spread="${idx}">📐 價差模擬</button>
@@ -1017,14 +1324,16 @@
     wrap.querySelectorAll("[data-swing-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = items[Number(btn.dataset.swingIdx)];
+        if (!c) return;
+        const isCall = String(c.side || c._defaultSide || "CALL").toUpperCase() === "CALL";
         loadIntoSimulator({
-          label: `${prof.ticker} 波段建議 ${c.expiry} ${fmtStrike(c.strike)}${c.side === "CALL" ? "C" : "P"}`,
-          strategy: c.side === "CALL" ? "LONG_CALL" : "LONG_PUT",
-          spot: prof.close,
+          label: `${prof?.ticker || "--"} 波段建議 ${c.expiry || "--"} ${fmtStrike(c.strike)}${isCall ? "C" : "P"}`,
+          strategy: isCall ? "LONG_CALL" : "LONG_PUT",
+          spot: prof?.close,
           strike: c.strike,
-          premium: c.lastPrice,
+          premium: c.lastPrice ?? c.last_price,
           dte: c.dte,
-          iv: c.ivPct || 40,
+          iv: (c.ivPct ?? c.iv_pct) || 40,
         });
       });
     });
@@ -1032,14 +1341,18 @@
     wrap.querySelectorAll("[data-swing-spread]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = items[Number(btn.dataset.swingSpread)];
-        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
+        if (!c) return;
+        const isCall = String(c.side || c._defaultSide || "CALL").toUpperCase() === "CALL";
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, isCall));
       });
     });
   }
 
   function renderSmallOtmPicks(prof) {
-    const list = smallOtmSide === "CALL" ? prof.smallOtmCalls || [] : prof.smallOtmPuts || [];
+    const rawList = smallOtmSide === "CALL" ? prof?.smallOtmCalls : prof?.smallOtmPuts;
+    const list = Array.isArray(rawList) ? rawList.filter((c) => c && typeof c === "object") : [];
     const wrap = $("smallOtmList");
+    if (!wrap) return;
     if (!list.length) {
       wrap.innerHTML = `<div class="empty-state">14–35 天輕微價外（2–8%）暫無單價 ≤ $3.50 之活躍 ${smallOtmSide} 合約</div>`;
       return;
@@ -1047,22 +1360,27 @@
 
     wrap.innerHTML = list
       .map((c, idx) => {
-        const suffix = c.side === "CALL" ? "C" : "P";
+        const isCall = String(c.side || smallOtmSide || "CALL").toUpperCase() === "CALL";
+        const suffix = isCall ? "C" : "P";
         const badge = c.strictBurst
           ? `<span class="tag tag-gold">🔥 嚴格高爆發</span>`
           : `<span class="tag tag-muted">小資可負擔參考</span>`;
+        const lpNum = toFiniteNumber(c.lastPrice ?? c.last_price);
+        const costNum = toFiniteNumber(c.contractCost ?? c.contract_cost) ?? (lpNum !== null ? lpNum * 100 : null);
+        const voi = c.volOiRatio ?? c.vol_oi_ratio;
+        const notional = c.estNotional ?? c.est_notional;
         return `
           <div class="contract-item">
             <div class="contract-top">
-              <span class="contract-title mono">${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</span>
+              <span class="contract-title mono">${esc(c.expiry || "--")} ${fmtStrike(c.strike)}${suffix}</span>
               ${badge}
             </div>
             ${renderContractRiskBadges(c)}
             <div class="contract-metrics mono">
-              <div class="cm-kv">中價 / 張<strong>$${Number(c.lastPrice).toFixed(2)} (${fmtMoney(c.contractCost)})</strong></div>
-              <div class="cm-kv">成交張數<strong>${Number(c.volume).toLocaleString("en-US")} 張</strong></div>
-              <div class="cm-kv">Vol/OI<strong>${Number(c.volOiRatio).toFixed(2)}x</strong></div>
-              <div class="cm-kv">估算成交額<strong>${fmtMoney(c.estNotional)}</strong></div>
+              <div class="cm-kv">中價 / 張<strong>${fmtPrice(lpNum)} (${fmtMoney(costNum)})</strong></div>
+              <div class="cm-kv">成交張數<strong>${fmtInt(c.volume, " 張")}</strong></div>
+              <div class="cm-kv">Vol/OI<strong>${fmtFixed(voi, 2, "x")}</strong></div>
+              <div class="cm-kv">估算成交額<strong>${fmtMoney(notional)}</strong></div>
             </div>
             <div class="contract-actions">
               <button class="btn btn-sm btn-outline" data-otm-spread="${idx}">📐 價差模擬</button>
@@ -1076,14 +1394,16 @@
     wrap.querySelectorAll("[data-otm-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = list[Number(btn.dataset.otmIdx)];
+        if (!c) return;
+        const isCall = String(c.side || smallOtmSide || "CALL").toUpperCase() === "CALL";
         loadIntoSimulator({
-          label: `${prof.ticker} 小資OTM ${c.expiry} ${fmtStrike(c.strike)}${c.side === "CALL" ? "C" : "P"}`,
-          strategy: c.side === "CALL" ? "LONG_CALL" : "LONG_PUT",
-          spot: prof.close,
+          label: `${prof?.ticker || "--"} 小資OTM ${c.expiry || "--"} ${fmtStrike(c.strike)}${isCall ? "C" : "P"}`,
+          strategy: isCall ? "LONG_CALL" : "LONG_PUT",
+          spot: prof?.close,
           strike: c.strike,
-          premium: c.lastPrice,
+          premium: c.lastPrice ?? c.last_price,
           dte: c.dte,
-          iv: c.ivPct || 50,
+          iv: (c.ivPct ?? c.iv_pct) || 50,
         });
       });
     });
@@ -1091,7 +1411,9 @@
     wrap.querySelectorAll("[data-otm-spread]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = list[Number(btn.dataset.otmSpread)];
-        loadIntoSimulator(buildSmartSpreadConfig(prof, c, c.side === "CALL"));
+        if (!c) return;
+        const isCall = String(c.side || smallOtmSide || "CALL").toUpperCase() === "CALL";
+        loadIntoSimulator(buildSmartSpreadConfig(prof, c, isCall));
       });
     });
   }
@@ -1111,37 +1433,44 @@
 
   function renderRadarBoard(board) {
     const grid = $("radarCardsGrid");
+    if (!grid) return;
 
     if (board === "allTickers") {
-      const sorted = Object.values(DATA.tickers)
-        .sort((a, b) => (b.burstScore || 0) - (a.burstScore || 0))
+      const sorted = Object.values(DATA?.tickers || {})
+        .filter((t) => t && typeof t === "object")
+        .sort((a, b) => (toFiniteNumber(b.burstScore) ?? 0) - (toFiniteNumber(a.burstScore) ?? 0))
         .slice(0, 30);
 
       if (!sorted.length) {
-        grid.innerHTML = `<div class="card empty-state">暫無個股剖析數據</div>`;
+        grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">暫無個股剖析數據</div>`;
         return;
       }
 
       grid.innerHTML = sorted
         .map((t, i) => {
-          const pctCls = t.pctChange >= 0 ? "text-bull" : "text-bear";
-          const topCall = (t.unusualCalls && t.unusualCalls[0]) || null;
+          const pctNum = toFiniteNumber(t.pctChange);
+          const pctCls = pctNum === null ? "muted" : pctNum >= 0 ? "text-bull" : "text-bear";
+          const topCall = Array.isArray(t.unusualCalls) && t.unusualCalls[0] && typeof t.unusualCalls[0] === "object"
+            ? t.unusualCalls[0]
+            : null;
           const summary = topCall
-            ? `⚡ Call 大單：<strong>${esc(topCall.expiry)} ${fmtStrike(topCall.strike)}C</strong>｜Vol/OI ${topCall.volOiRatio}x｜${fmtMoney(topCall.estNotional)}`
-            : `📊 資金流：Call ${t.callFlowPct}%（${esc(t.sentiment)}）｜IV/HV ${t.ivHvRatio ?? "--"}x`;
+            ? `⚡ Call 大單：<strong>${esc(topCall.expiry || "--")} ${fmtStrike(topCall.strike)}C</strong>｜Vol/OI ${fmtFixed(topCall.volOiRatio ?? topCall.vol_oi_ratio, 2, "x")}｜${fmtMoney(topCall.estNotional ?? topCall.est_notional)}`
+            : `📊 資金流：Call ${fmtFixed(t.callFlowPct, 1, "%")}${t.sentiment ? `（${esc(t.sentiment)}）` : ""}｜IV/HV ${fmtFixed(t.ivHvRatio, 2, "x")}`;
+          const rsNum = toFiniteNumber(t.rs63dPct);
+          const tvLink = resolveTradingViewLink(t.tvUrl, t.ticker);
           return `
             <div class="radar-card">
               <div class="rc-top">
                 <div>
-                  <div><span class="rc-rank">${i + 1}</span><span class="rc-sym mono">${esc(t.ticker)}</span> <span class="mono ${pctCls}">${fmtPct(t.pctChange)}</span></div>
-                  <div class="rc-name">${esc(t.name)} · $${Number(t.close).toFixed(2)} · 量比 ${Number(t.volRatio).toFixed(2)}x${t.rs63dPct != null ? ` · RS ${fmtPct(t.rs63dPct, 1)}` : ""}</div>
+                  <div class="rc-title-line"><span class="rc-rank">${i + 1}</span><span class="rc-sym mono">${esc(t.ticker || "--")}</span> <span class="mono ${pctCls}">${fmtPct(pctNum)}</span></div>
+                  <div class="rc-name">${esc(t.name || "--")} · ${fmtPrice(t.close)} · 量比 ${fmtFixed(t.volRatio, 2, "x")}${rsNum !== null ? ` · RS ${fmtPct(rsNum, 1)}` : ""}</div>
                 </div>
-                <span class="rc-score mono">${t.burstScore} 分</span>
+                <span class="rc-score mono">${fmtInt(t.burstScore, " 分")}</span>
               </div>
               <div class="rc-contract-box mono">${summary}</div>
               <div class="rc-actions">
-                <button class="btn btn-sm btn-primary" data-inspect="${esc(t.ticker)}">🔍 深入剖析</button>
-                <a href="${esc(t.tvUrl || buildTradingViewWebUrl(t.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(t.tvUrl, t.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
+                <button class="btn btn-sm btn-primary" data-inspect="${esc(t.ticker || "")}">🔍 深入剖析</button>
+                <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
               </div>
             </div>
           `;
@@ -1152,14 +1481,15 @@
       return;
     }
 
-    const items = DATA[board] || [];
+    const rawItems = DATA?.[board];
+    const items = Array.isArray(rawItems) ? rawItems.filter((x) => x && typeof x === "object") : [];
     if (!items.length) {
       const emptyLabel = {
         radar1: "今日暫無符合【五維量價共振（含收市強度≥60%）】突破條件之美股。",
         radar2: "今日暫無符合【機構大額異動】條件之美股。",
         radar3: "今日暫無符合【小資金高爆發 OTM】嚴格門檻之美股。",
         putRadar: "今日暫無符合【Put 大單看跌異動】標準之美股。",
-      }[board];
+      }[board] || "暫無符合條件之標的。";
       grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">${emptyLabel}</div>`;
       return;
     }
@@ -1167,72 +1497,87 @@
     const simConfigs = [];
     grid.innerHTML = items
       .map((item, i) => {
-        const pctCls = item.pctChange >= 0 ? "text-bull" : "text-bear";
+        const pctNum = toFiniteNumber(item.pctChange);
+        const pctCls = pctNum === null ? "muted" : pctNum >= 0 ? "text-bull" : "text-bear";
         let contractHtml = "";
         let simCfg = null;
 
         if (board === "radar1") {
-          const uc = item.unusualCall;
-          const sc = item.swingCall;
-          const stopTxt = item.stopLoss != null ? `🛡️ ATR止損 $${Number(item.stopLoss).toFixed(2)}` : "";
-          const rsTxt = item.rs63dPct != null ? ` ｜ RS ${fmtPct(item.rs63dPct, 1)}` : "";
+          const uc = item.unusualCall && typeof item.unusualCall === "object" ? item.unusualCall : null;
+          const sc = item.swingCall && typeof item.swingCall === "object" ? item.swingCall : null;
+          const stopLossNum = toFiniteNumber(item.stopLoss);
+          const rsNum = toFiniteNumber(item.rs63dPct);
+          const metaParts = [];
+          if (stopLossNum !== null) metaParts.push(`🛡️ ATR止損 ${fmtPrice(stopLossNum)}`);
+          if (rsNum !== null) metaParts.push(`RS ${fmtPct(rsNum, 1)}`);
+          if (item.isOverextended) metaParts.push("⚠️追高警戒");
+          const ucVoi = uc ? (uc.vol_oi_ratio ?? uc.volOiRatio) : null;
+          const ucNotional = uc ? (uc.est_notional ?? uc.estNotional) : null;
+          const ucCrossEarn = uc && (uc.crosses_earnings || uc.crossesEarnings);
+          const scLastP = sc ? (sc.last_price ?? sc.lastPrice) : null;
+          const scIvVerdict = sc ? (sc.iv_verdict_zh || sc.ivVerdictZh) : "";
           contractHtml = `
-            ${stopTxt ? `<div style="margin-bottom:4px;color:#cbd5e1">${stopTxt}${rsTxt}${item.isOverextended ? " ｜ ⚠️追高警戒" : ""}</div>` : ""}
-            <div>${uc ? `⚡ 大單：<b>${esc(uc.expiry)} ${fmtStrike(uc.strike)}C</b>（${Number(uc.vol_oi_ratio).toFixed(2)}x｜${fmtMoney(uc.est_notional)}）${uc.crosses_earnings ? " ⚠️跨財報" : ""}` : "⚡ 暫無顯著 Call 大單"}</div>
-            <div style="margin-top:4px">${sc ? `🎯 波段：<b>${esc(sc.expiry)} ${fmtStrike(sc.strike)}C</b>（$${Number(sc.last_price).toFixed(2)}）${sc.iv_verdict_zh ? ` ${esc(sc.iv_verdict_zh)}` : ""}` : "🎯 暫無 21–45D 微價內 Call"}</div>
+            ${metaParts.length ? `<div style="margin-bottom:4px;color:#cbd5e1">${metaParts.join(" ｜ ")}</div>` : ""}
+            <div>${uc ? `⚡ 大單：<b>${esc(uc.expiry || "--")} ${fmtStrike(uc.strike)}C</b>（${fmtFixed(ucVoi, 2, "x")}｜${fmtMoney(ucNotional)}）${ucCrossEarn ? " ⚠️跨財報" : ""}` : "⚡ 暫無顯著 Call 大單"}</div>
+            <div style="margin-top:4px">${sc ? `🎯 波段：<b>${esc(sc.expiry || "--")} ${fmtStrike(sc.strike)}C</b>（${fmtPrice(scLastP)}）${scIvVerdict ? ` ${esc(scIvVerdict)}` : ""}` : "🎯 暫無 21–45D 微價內 Call"}</div>
           `;
           if (sc || uc) {
             const ref = sc || uc;
             simCfg = {
-              label: `${item.ticker} 五維共振 ${ref.expiry} ${fmtStrike(ref.strike)}C`,
+              label: `${item.ticker || "--"} 五維共振 ${ref.expiry || "--"} ${fmtStrike(ref.strike)}C`,
               strategy: "LONG_CALL",
               spot: item.close,
               strike: ref.strike,
-              premium: ref.last_price,
+              premium: ref.last_price ?? ref.lastPrice,
               dte: ref.dte,
               iv: (ref && (ref.iv_pct ?? ref.ivPct)) || 45,
             };
           }
         } else {
-          const c = item.contract;
+          const c = item.contract && typeof item.contract === "object" ? item.contract : null;
           const isPut = board === "putRadar";
           const suffix = isPut ? "P" : "C";
-          const lastP = c.last_price != null ? c.last_price : c.lastPrice;
-          const voi = c.vol_oi_ratio != null ? c.vol_oi_ratio : c.volOiRatio;
-          const notional = c.est_notional != null ? c.est_notional : c.estNotional;
-          const sp = c.spread_pct != null ? c.spread_pct : c.spreadPct;
-          const crossEarn = c.crosses_earnings || c.crossesEarnings;
-          const vol = c.volume;
-          contractHtml = `
-            <div>📜 合約：<b>${esc(c.expiry)} ${fmtStrike(c.strike)}${suffix}</b>（中價 <b>$${Number(lastP).toFixed(2)}</b>）${crossEarn ? ' <span class="tag tag-danger">⚠️跨財報</span>' : ""}</div>
-            <div style="margin-top:4px">🔥 Vol/OI <b>${Number(voi).toFixed(2)}x</b> ｜ 📦 <b>${Number(vol).toLocaleString("en-US")} 張</b> ｜ 💵 <b>${fmtMoney(notional)}</b>${sp != null ? ` ｜ 價差 ${Number(sp).toFixed(1)}%` : ""}</div>
-          `;
-          simCfg = {
-            label: `${item.ticker} 異動合約 ${c.expiry} ${fmtStrike(c.strike)}${suffix}`,
-            strategy: isPut ? "LONG_PUT" : "LONG_CALL",
-            spot: item.close,
-            strike: c.strike,
-            premium: lastP,
-            dte: c.dte,
-            iv: c.iv_pct || c.ivPct || 45,
-          };
+          if (!c) {
+            contractHtml = `<div class="muted">📜 暫無合約明細</div>`;
+          } else {
+            const lastP = c.last_price ?? c.lastPrice;
+            const voi = c.vol_oi_ratio ?? c.volOiRatio;
+            const notional = c.est_notional ?? c.estNotional;
+            const spNum = toFiniteNumber(c.spread_pct ?? c.spreadPct);
+            const crossEarn = c.crosses_earnings || c.crossesEarnings;
+            const vol = c.volume;
+            contractHtml = `
+              <div>📜 合約：<b>${esc(c.expiry || "--")} ${fmtStrike(c.strike)}${suffix}</b>（中價 <b>${fmtPrice(lastP)}</b>）${crossEarn ? ' <span class="tag tag-danger">⚠️跨財報</span>' : ""}</div>
+              <div style="margin-top:4px">🔥 Vol/OI <b>${fmtFixed(voi, 2, "x")}</b> ｜ 📦 <b>${fmtInt(vol, " 張")}</b> ｜ 💵 <b>${fmtMoney(notional)}</b>${spNum !== null ? ` ｜ 價差 ${spNum.toFixed(1)}%` : ""}</div>
+            `;
+            simCfg = {
+              label: `${item.ticker || "--"} 異動合約 ${c.expiry || "--"} ${fmtStrike(c.strike)}${suffix}`,
+              strategy: isPut ? "LONG_PUT" : "LONG_CALL",
+              spot: item.close,
+              strike: c.strike,
+              premium: lastP,
+              dte: c.dte,
+              iv: (c.iv_pct ?? c.ivPct) || 45,
+            };
+          }
         }
 
+        const tvLink = resolveTradingViewLink(item.tvUrl, item.ticker);
         simConfigs.push(simCfg);
         return `
           <div class="radar-card">
             <div class="rc-top">
               <div>
-                <div><span class="rc-rank">${i + 1}</span><span class="rc-sym mono">${esc(item.ticker)}</span> <span class="mono ${pctCls}">${fmtPct(item.pctChange)}</span></div>
-                <div class="rc-name">${esc(item.name)} · 現價 $${Number(item.close).toFixed(2)}</div>
+                <div class="rc-title-line"><span class="rc-rank">${i + 1}</span><span class="rc-sym mono">${esc(item.ticker || "--")}</span> <span class="mono ${pctCls}">${fmtPct(pctNum)}</span></div>
+                <div class="rc-name">${esc(item.name || "--")} · 現價 ${fmtPrice(item.close)}</div>
               </div>
-              <span class="rc-score mono">${item.burstScore || 78} 分</span>
+              <span class="rc-score mono">${fmtInt(item.burstScore, " 分")}</span>
             </div>
             <div class="rc-contract-box mono">${contractHtml}</div>
             <div class="rc-actions">
-              <button class="btn btn-sm btn-primary" data-inspect="${esc(item.ticker)}">🔍 深入剖析</button>
+              <button class="btn btn-sm btn-primary" data-inspect="${esc(item.ticker || "")}">🔍 深入剖析</button>
               ${simCfg ? `<button class="btn btn-sm btn-sim" data-board-sim="${i}">🧮 模擬損益</button>` : ""}
-              <a href="${esc(item.tvUrl || buildTradingViewWebUrl(item.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(item.tvUrl, item.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
+              <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-outline">📈 TradingView</a>
             </div>
           </div>
         `;
@@ -1278,17 +1623,17 @@
   function renderHkTab() {
     const meta = HK_DATA?.meta || {};
     const reg = HK_DATA?.marketRegime || null;
-    const cands = HK_DATA?.candidates || [];
-    const bearCands = HK_DATA?.bearCandidates || [];
-    const bearBt = HK_DATA?.bearBacktest || null;
+    const cands = Array.isArray(HK_DATA?.candidates) ? HK_DATA.candidates.filter((s) => s && typeof s === "object") : [];
+    const bearCands = Array.isArray(HK_DATA?.bearCandidates) ? HK_DATA.bearCandidates.filter((s) => s && typeof s === "object") : [];
+    const bearBt = HK_DATA?.bearBacktest && typeof HK_DATA.bearBacktest === "object" ? HK_DATA.bearBacktest : null;
 
-    $("hkKpiDate").textContent = meta.tradeDate || "--";
-    $("hkKpiRegime").textContent = reg ? reg.labelZh : "待更新";
-    $("hkKpiScanned").textContent = meta.scannedCount || 0;
-    $("hkKpiHits").textContent = cands.length;
-    if ($("hkKpiBearHits")) $("hkKpiBearHits").textContent = bearCands.length;
-    if ($("hkLongCount")) $("hkLongCount").textContent = cands.length;
-    if ($("hkBearCount")) $("hkBearCount").textContent = bearCands.length;
+    if ($("hkKpiDate")) $("hkKpiDate").textContent = meta.tradeDate || "--";
+    if ($("hkKpiRegime")) $("hkKpiRegime").textContent = reg?.labelZh || "待更新";
+    if ($("hkKpiScanned")) $("hkKpiScanned").textContent = String(toFiniteNumber(meta.scannedCount) ?? 0);
+    if ($("hkKpiHits")) $("hkKpiHits").textContent = String(cands.length);
+    if ($("hkKpiBearHits")) $("hkKpiBearHits").textContent = String(bearCands.length);
+    if ($("hkLongCount")) $("hkLongCount").textContent = String(cands.length);
+    if ($("hkBearCount")) $("hkBearCount").textContent = String(bearCands.length);
 
     const descEl = $("hkMetaDesc");
     if (descEl) {
@@ -1313,7 +1658,7 @@
           const h5 = bearBt.horizon5d || {};
           const h10 = bearBt.horizon10d || {};
           const h20 = bearBt.horizon20d || {};
-          btSummary = `獨立做淡回測（${bearBt.totalSignals} 次訊號）：5日勝率 <b>${h5.winRatePct}%</b> (${fmtPct(h5.avgReturnPct, 2)}) ｜ 10日勝率 <b>${h10.winRatePct}%</b> (${fmtPct(h10.avgReturnPct, 2)}) ｜ 20日勝率 <b>${h20.winRatePct}%</b> (${fmtPct(h20.avgReturnPct, 2)})`;
+          btSummary = `獨立做淡回測（${fmtInt(bearBt.totalSignals)} 次訊號）：5日勝率 <b>${fmtFixed(h5.winRatePct, 1, "%")}</b> (${fmtPct(h5.avgReturnPct, 2)}) ｜ 10日勝率 <b>${fmtFixed(h10.winRatePct, 1, "%")}</b> (${fmtPct(h10.avgReturnPct, 2)}) ｜ 20日勝率 <b>${fmtFixed(h20.winRatePct, 1, "%")}</b> (${fmtPct(h20.avgReturnPct, 2)})`;
         }
         bearBanner.innerHTML = `
           <div class="banner-body">
@@ -1331,6 +1676,7 @@
     }
 
     const grid = $("hkCardsGrid");
+    if (!grid) return;
     if (currentHkMode === "bear") {
       if (!bearCands.length) {
         grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1">
@@ -1343,42 +1689,51 @@
 
       grid.innerHTML = bearCands
         .map((s, i) => {
-          const closeNum = Number(s.close);
-          const slNum = s.stopLoss != null ? Number(s.stopLoss) : null;
-          const stopUpPct =
-            slNum != null && Number.isFinite(closeNum) && closeNum > 0
+          const closeNum = toFiniteNumber(s.close);
+          const slNum = toFiniteNumber(s.stopLoss);
+          const rawBearStopPct = toFiniteNumber(s.stopLossPct);
+          const calcUpPct =
+            slNum !== null && slNum > 0 && closeNum !== null && closeNum > 0
               ? ((slNum - closeNum) / closeNum) * 100
               : null;
-          const stopText =
-            slNum != null
-              ? `HK$${slNum.toFixed(2)}${stopUpPct != null ? ` (+${stopUpPct.toFixed(2)}%)` : ""}`
-              : "--";
+          const stopUpPct =
+            rawBearStopPct !== null && rawBearStopPct > 0 && rawBearStopPct < 100
+              ? rawBearStopPct
+              : calcUpPct !== null && calcUpPct > 0 && calcUpPct < 100
+                ? calcUpPct
+                : null;
+          const stopPctLabel = stopUpPct !== null ? ` (+${stopUpPct.toFixed(2)}%)` : "";
+          const stopText = slNum !== null && slNum > 0 ? `${fmtPrice(slNum, "HK$")}${stopPctLabel}` : "--";
+          const avgTurnoverM = toFiniteNumber(s.avgTurnover20dM);
           const turnoverText =
-            s.avgTurnover20dM != null
-              ? `${fmtHkTurnover(Number(s.avgTurnover20dM) * 1_000_000)} (${Number(s.avgTurnover20dM).toFixed(1)}M)`
+            avgTurnoverM !== null && avgTurnoverM >= 0
+              ? `${fmtHkTurnover(avgTurnoverM * 1_000_000)} (${avgTurnoverM.toFixed(1)}M)`
               : "--";
+          const cpNum = toFiniteNumber(s.closePos);
+          const dispTicker = normalizeHkTicker(s.displayCode || s.ticker) || s.ticker || "--";
+          const tvLink = resolveTradingViewLink(s.tvUrl, buildHkTvSymbol(s) || dispTicker);
 
           return `
             <div class="radar-card">
               <div class="rc-top">
                 <div>
-                  <div>
+                  <div class="rc-title-line">
                     <span class="rc-rank">${i + 1}</span>
-                    <span class="rc-sym mono">${esc(s.ticker)}</span>
+                    <span class="rc-sym mono">${esc(dispTicker)}</span>
                     <span class="mono text-bear">${fmtPct(s.pctChange)}</span>
                     <span class="tag tag-bear">🐻 做淡破位</span>
                     <span class="tag tag-muted">🧪 影子觀察</span>
                   </div>
-                  <div class="rc-name">${esc(s.name)} · 收市 HK$${closeNum.toFixed(2)} · 量比 ${Number(s.volRatio).toFixed(2)}x</div>
+                  <div class="rc-name">${esc(s.name || "--")} · 收市 ${fmtPrice(closeNum, "HK$")} · 量比 ${fmtFixed(s.volRatio, 2, "x")}</div>
                 </div>
-                <span class="rc-score mono">收弱 ${Math.round((s.closePos ?? 0) * 100)}%</span>
+                <span class="rc-score mono">${cpNum !== null ? `收弱 ${Math.round(cpNum * 100)}%` : "收弱 --"}</span>
               </div>
               <div class="rc-contract-box mono">
-                <div style="margin-bottom:4px">🛡️ 做淡止損參考 (+1.5 ATR)：<b>${esc(stopText)}</b> ｜ ATR14：<b>${s.atr14 != null ? `HK$${Number(s.atr14).toFixed(2)}` : "--"}</b></div>
+                <div style="margin-bottom:4px">🛡️ 做淡止損參考 (+1.5 ATR)：<b>${esc(stopText)}</b> ｜ ATR14：<b>${fmtPrice(s.atr14, "HK$")}</b></div>
                 <div>💧 近 20 日均成交額：<b>${esc(turnoverText)}</b></div>
               </div>
               <div class="rc-actions">
-                <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+                <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
               </div>
             </div>
           `;
@@ -1398,15 +1753,18 @@
 
     grid.innerHTML = cands
       .map((s, i) => {
-        const g = s.hkOptionGuide;
+        const g = s.hkOptionGuide && typeof s.hkOptionGuide === "object" ? s.hkOptionGuide : null;
+        const slNum = toFiniteNumber(s.stopLoss);
+        const rawStopPct = toFiniteNumber(s.stopLossPct);
+        const calcLongPct = calcStopLossDistPct(s.close, s.stopLoss);
         const stopPct =
-          s.stopLossPct != null && Number.isFinite(Number(s.stopLossPct))
-            ? Number(s.stopLossPct)
-            : calcStopLossDistPct(s.close, s.stopLoss);
-        const stopText =
-          s.stopLoss != null
-            ? `HK$${Number(s.stopLoss).toFixed(2)}${stopPct != null ? ` (-${stopPct.toFixed(2)}%)` : ""}`
-            : "--";
+          rawStopPct !== null && rawStopPct > 0 && rawStopPct < 100
+            ? rawStopPct
+            : calcLongPct !== null && calcLongPct > 0 && calcLongPct < 100
+              ? calcLongPct
+              : null;
+        const stopPctLabel = stopPct !== null ? ` (-${stopPct.toFixed(2)}%)` : "";
+        const stopText = slNum !== null && slNum > 0 ? `${fmtPrice(slNum, "HK$")}${stopPctLabel}` : "--";
 
         const badges = [];
         if (s.isOverextended) badges.push('<span class="tag tag-warn">⚠️ 追高警戒</span>');
@@ -1415,46 +1773,62 @@
           badges.push('<span class="tag tag-warn">🗓️ 接近月結</span>');
         }
 
+        const avgT20 = toFiniteNumber(s.avgTurnover20d);
+        const tToday = toFiniteNumber(s.turnoverToday);
         const turnoverLine =
-          s.avgTurnover20d != null
-            ? `<div style="margin-bottom:4px">💧 近20日均額：<b>${esc(fmtHkTurnover(s.avgTurnover20d))}</b>${s.liquidityLabelZh ? `（${esc(s.liquidityLabelZh)}）` : ""}${s.turnoverToday != null ? ` ｜ 當日 <b>${esc(fmtHkTurnover(s.turnoverToday))}</b>` : ""}</div>`
+          avgT20 !== null && avgT20 >= 0
+            ? `<div style="margin-bottom:4px">💧 近20日均額：<b>${esc(fmtHkTurnover(avgT20))}</b>${s.liquidityLabelZh ? `（${esc(s.liquidityLabelZh)}）` : ""}${tToday !== null && tToday >= 0 ? ` ｜ 當日 <b>${esc(fmtHkTurnover(tToday))}</b>` : ""}</div>`
             : "";
 
         let optLine = "💡 期權流動性一般，建議以正股操作為主";
-        if (g && g.in_whitelist && g.strike_low != null && g.strike_high != null) {
+        const strikeLow = g ? toFiniteNumber(g.strike_low) : null;
+        const strikeHigh = g ? toFiniteNumber(g.strike_high) : null;
+        if (g && g.in_whitelist && strikeLow !== null && strikeHigh !== null && strikeLow > 0 && strikeHigh > 0) {
           const rng =
-            Math.abs(g.strike_low - g.strike_high) < 1e-6
-              ? fmtStrike(g.strike_low, "HK$")
-              : `${fmtStrike(g.strike_low, "HK$")} – ${fmtStrike(g.strike_high, "HK$")}`;
-          optLine = `🎯 Top 30 白名單 Call 參考：<b>${esc(rng)}</b>｜${esc(g.expiry_label || "")}<br><span class="muted">若單張期權成本過高，可看距收回價 6%–10% 以上、街貨 &lt; 30% 之牛證</span>`;
+            Math.abs(strikeLow - strikeHigh) < 1e-6
+              ? fmtStrike(strikeLow, "HK$")
+              : `${fmtStrike(strikeLow, "HK$")} – ${fmtStrike(strikeHigh, "HK$")}`;
+          const expiryPart = g.expiry_label ? `｜${esc(g.expiry_label)}` : "";
+          optLine = `🎯 Top 30 白名單 Call 參考：<b>${esc(rng)}</b>${expiryPart}<br><span class="muted">若單張期權成本過高，可看距收回價 6%–10% 以上、街貨 &lt; 30% 之牛證</span>`;
         }
         const settlementLine =
           g && g.settlement_warning
             ? `<div style="margin-top:4px;color:#fbbf24">⚠️ ${esc(g.settlement_warning)}</div>`
             : "";
 
+        const rsNum = toFiniteNumber(s.rs63dPct);
+        const cpNum = toFiniteNumber(s.closePos);
+        const scoreBadgeText =
+          rsNum !== null
+            ? `RS ${fmtPct(rsNum, 1)}`
+            : cpNum !== null
+              ? `收強 ${Math.round(cpNum * 100)}%`
+              : "--";
+        const dispTicker = normalizeHkTicker(s.displayCode || s.ticker) || s.ticker || "--";
+        const tvLink = resolveTradingViewLink(s.tvUrl, buildHkTvSymbol(s) || dispTicker);
+
         return `
           <div class="radar-card">
             <div class="rc-top">
               <div>
-                <div>
+                <div class="rc-title-line">
                   <span class="rc-rank">${i + 1}</span>
-                  <span class="rc-sym mono">${esc(s.ticker)}</span>
+                  <span class="rc-sym mono">${esc(dispTicker)}</span>
                   <span class="mono text-bull">${fmtPct(s.pctChange)}</span>
                   ${badges.join(" ")}
                 </div>
-                <div class="rc-name">${esc(s.name)} · 收市 HK$${Number(s.close).toFixed(2)} · 量比 ${Number(s.volRatio).toFixed(2)}x</div>
+                <div class="rc-name">${esc(s.name || "--")} · 收市 ${fmtPrice(s.close, "HK$")} · 量比 ${fmtFixed(s.volRatio, 2, "x")}</div>
               </div>
-              <span class="rc-score mono">${s.rs63dPct != null ? `RS ${fmtPct(s.rs63dPct, 1)}` : `收強 ${Math.round((s.closePos || 1) * 100)}%`}</span>
+              <span class="rc-score mono">${scoreBadgeText}</span>
             </div>
             <div class="rc-contract-box mono">
-              <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${esc(stopText)}</b> ｜ HV20：<b>${s.hv20Pct != null ? `${s.hv20Pct}%` : "--"}</b> ｜ 距EMA50 <b>+${Number(s.ema50ExtPct || 0).toFixed(1)}%</b></div>
+              <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${esc(stopText)}</b> ｜ HV20：<b>${fmtFixed(s.hv20Pct, 1, "%")}</b> ｜ 距EMA50 <b>${fmtPct(s.ema50ExtPct, 1)}</b></div>
               ${turnoverLine}
               <div>${optLine}</div>
               ${settlementLine}
             </div>
             <div class="rc-actions">
-              <a href="${esc(s.tvUrl || buildTradingViewWebUrl(s.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(s.tvUrl, s.ticker))}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
             </div>
           </div>
         `;
@@ -1527,22 +1901,33 @@
   }
 
   function loadIntoSimulator(cfg, jump = true) {
-    simStrategy = cfg.strategy || "LONG_CALL";
-    $("simStrategyGroup").querySelectorAll(".strat-btn").forEach((b) => {
+    const safeCfg = cfg && typeof cfg === "object" ? cfg : {};
+    simStrategy = safeCfg.strategy || "LONG_CALL";
+    $("simStrategyGroup")?.querySelectorAll(".strat-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.strat === simStrategy);
     });
-    $("simSpot").value = Number(cfg.spot || 100).toFixed(2);
-    $("simStrike").value = Number(cfg.strike || 105).toFixed(2);
-    $("simPremium").value = Number(cfg.premium || 2.5).toFixed(2);
-    if (cfg.strike2 != null && $("simStrike2")) $("simStrike2").value = Number(cfg.strike2).toFixed(2);
-    if (cfg.premium2 != null && $("simPremium2")) $("simPremium2").value = Number(cfg.premium2).toFixed(2);
-    $("simQty").value = "1";
-    const dte = Math.max(1, Math.round(Number(cfg.dte || 28)));
-    $("simDte").value = String(dte);
-    $("simEvalDay").max = String(dte);
-    $("simEvalDay").value = String(Math.max(0, Math.min(dte - 1, Math.round(dte * 0.25))));
-    $("simIv").value = String(Math.round(Number(cfg.iv || 45)));
-    $("simLoadedLabel").textContent = cfg.label || "自訂合約模擬";
+    const spotNum = toFiniteNumber(safeCfg.spot);
+    const strikeNum = toFiniteNumber(safeCfg.strike);
+    const premNum = toFiniteNumber(safeCfg.premium);
+    const strike2Num = toFiniteNumber(safeCfg.strike2);
+    const prem2Num = toFiniteNumber(safeCfg.premium2);
+    const dteNum = toFiniteNumber(safeCfg.dte);
+    const ivNum = toFiniteNumber(safeCfg.iv);
+
+    if ($("simSpot")) $("simSpot").value = (spotNum !== null && spotNum > 0 ? spotNum : 100).toFixed(2);
+    if ($("simStrike")) $("simStrike").value = (strikeNum !== null && strikeNum > 0 ? strikeNum : 105).toFixed(2);
+    if ($("simPremium")) $("simPremium").value = (premNum !== null && premNum > 0 ? premNum : 2.5).toFixed(2);
+    if (strike2Num !== null && strike2Num > 0 && $("simStrike2")) $("simStrike2").value = strike2Num.toFixed(2);
+    if (prem2Num !== null && prem2Num > 0 && $("simPremium2")) $("simPremium2").value = prem2Num.toFixed(2);
+    if ($("simQty")) $("simQty").value = "1";
+    const dte = Math.max(1, Math.round(dteNum !== null && dteNum > 0 ? dteNum : 28));
+    if ($("simDte")) $("simDte").value = String(dte);
+    if ($("simEvalDay")) {
+      $("simEvalDay").max = String(dte);
+      $("simEvalDay").value = String(Math.max(0, Math.min(dte - 1, Math.round(dte * 0.25))));
+    }
+    if ($("simIv")) $("simIv").value = String(Math.max(5, Math.round(ivNum !== null && ivNum > 0 ? ivNum : 45)));
+    if ($("simLoadedLabel")) $("simLoadedLabel").textContent = safeCfg.label || "自訂合約模擬";
 
     syncSpreadInputsVisibility();
     updateSimulator();
@@ -1751,6 +2136,7 @@
 
     const showAtClientX = (clientX) => {
       const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
       const relX = ((clientX - rect.left) / rect.width) * W;
       const clampedX = Math.max(pad.left, Math.min(W - pad.right, relX));
       const priceAtX = minS + ((clampedX - pad.left) / plotW) * (maxS - minS);
@@ -1777,9 +2163,11 @@
       tooltip.classList.remove("hidden");
 
       const wrapRect = wrap.getBoundingClientRect();
+      const tipW = tooltip.offsetWidth || 185;
       const px = clientX - wrapRect.left;
-      const leftPos = px > wrapRect.width * 0.62 ? px - 205 : px + 14;
-      tooltip.style.left = `${Math.max(8, leftPos)}px`;
+      const rawLeft = px > wrapRect.width * 0.55 ? px - tipW - 12 : px + 12;
+      const maxLeft = Math.max(8, wrapRect.width - tipW - 8);
+      tooltip.style.left = `${Math.max(8, Math.min(maxLeft, rawLeft))}px`;
       tooltip.style.top = "14px";
     };
 
@@ -1842,16 +2230,19 @@
     const h10 = bt.horizon10d || {};
     const h20 = bt.horizon20d || {};
     const raw10 = bt.baselineRaw10d || {};
+    const h5Avg = toFiniteNumber(h5.avgReturnPct);
+    const h10Avg = toFiniteNumber(h10.avgReturnPct);
+    const h20Avg = toFiniteNumber(h20.avgReturnPct);
     return `
       <div class="bt-card">
         <h3>${title}</h3>
         <div class="muted" style="font-size:12px">
-          檢驗 ${bt.stocksEvaluated} 隻股票 · 共 ${bt.totalSignals} 次五維強陽突破（未過濾上影線基線 10 日勝率 ${raw10.winRatePct ?? "--"}% / 均報 ${fmtPct(raw10.avgReturnPct ?? 0, 2)}）
+          檢驗 ${fmtInt(bt.stocksEvaluated)} 隻股票 · 共 ${fmtInt(bt.totalSignals)} 次五維強陽突破（未過濾上影線基線 10 日勝率 ${fmtFixed(raw10.winRatePct, 1, "%")} / 均報 ${fmtPct(raw10.avgReturnPct, 2)}）
         </div>
         <div class="bt-metrics mono">
-          <div class="bt-box"><span>5 日勝率 / 均報</span><strong class="${(h5.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h5.winRatePct}%</strong><span>${fmtPct(h5.avgReturnPct, 2)} · PF ${h5.profitFactor}</span></div>
-          <div class="bt-box"><span>10 日勝率 / 均報</span><strong class="${(h10.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h10.winRatePct}%</strong><span>${fmtPct(h10.avgReturnPct, 2)} · PF ${h10.profitFactor}</span></div>
-          <div class="bt-box"><span>20 日勝率 / 均報</span><strong class="${(h20.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h20.winRatePct}%</strong><span>${fmtPct(h20.avgReturnPct, 2)} · PF ${h20.profitFactor}</span></div>
+          <div class="bt-box"><span>5 日勝率 / 均報</span><strong class="${h5Avg === null ? "muted" : h5Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h5.winRatePct, 1, "%")}</strong><span>${fmtPct(h5Avg, 2)} · PF ${fmtFixed(h5.profitFactor, 2)}</span></div>
+          <div class="bt-box"><span>10 日勝率 / 均報</span><strong class="${h10Avg === null ? "muted" : h10Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h10.winRatePct, 1, "%")}</strong><span>${fmtPct(h10Avg, 2)} · PF ${fmtFixed(h10.profitFactor, 2)}</span></div>
+          <div class="bt-box"><span>20 日勝率 / 均報</span><strong class="${h20Avg === null ? "muted" : h20Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h20.winRatePct, 1, "%")}</strong><span>${fmtPct(h20Avg, 2)} · PF ${fmtFixed(h20.profitFactor, 2)}</span></div>
         </div>
       </div>
     `;
@@ -1862,16 +2253,19 @@
     const h5 = bt.horizon5d || {};
     const h10 = bt.horizon10d || {};
     const h20 = bt.horizon20d || {};
+    const h5Avg = toFiniteNumber(h5.avgReturnPct);
+    const h10Avg = toFiniteNumber(h10.avgReturnPct);
+    const h20Avg = toFiniteNumber(h20.avgReturnPct);
     return `
       <div class="bt-card">
         <h3>${title}</h3>
         <div class="muted" style="font-size:12px">
-          🧪 影子觀察獨立統計 · 檢驗 ${bt.stocksEvaluated} 隻股票 · 共 ${bt.totalSignals} 次做淡破位（做淡方向收益：跌越深回報越正）
+          🧪 影子觀察獨立統計 · 檢驗 ${fmtInt(bt.stocksEvaluated)} 隻股票 · 共 ${fmtInt(bt.totalSignals)} 次做淡破位（做淡方向收益：跌越深回報越正）
         </div>
         <div class="bt-metrics mono">
-          <div class="bt-box"><span>5 日做淡勝率 / 均報</span><strong class="${(h5.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h5.winRatePct}%</strong><span>${fmtPct(h5.avgReturnPct, 2)} · PF ${h5.profitFactor}</span></div>
-          <div class="bt-box"><span>10 日做淡勝率 / 均報</span><strong class="${(h10.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h10.winRatePct}%</strong><span>${fmtPct(h10.avgReturnPct, 2)} · PF ${h10.profitFactor}</span></div>
-          <div class="bt-box"><span>20 日做淡勝率 / 均報</span><strong class="${(h20.avgReturnPct || 0) >= 0 ? "text-bull" : "text-bear"}">${h20.winRatePct}%</strong><span>${fmtPct(h20.avgReturnPct, 2)} · PF ${h20.profitFactor}</span></div>
+          <div class="bt-box"><span>5 日做淡勝率 / 均報</span><strong class="${h5Avg === null ? "muted" : h5Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h5.winRatePct, 1, "%")}</strong><span>${fmtPct(h5Avg, 2)} · PF ${fmtFixed(h5.profitFactor, 2)}</span></div>
+          <div class="bt-box"><span>10 日做淡勝率 / 均報</span><strong class="${h10Avg === null ? "muted" : h10Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h10.winRatePct, 1, "%")}</strong><span>${fmtPct(h10Avg, 2)} · PF ${fmtFixed(h10.profitFactor, 2)}</span></div>
+          <div class="bt-box"><span>20 日做淡勝率 / 均報</span><strong class="${h20Avg === null ? "muted" : h20Avg >= 0 ? "text-bull" : "text-bear"}">${fmtFixed(h20.winRatePct, 1, "%")}</strong><span>${fmtPct(h20Avg, 2)} · PF ${fmtFixed(h20.profitFactor, 2)}</span></div>
         </div>
       </div>
     `;
@@ -1893,13 +2287,19 @@
     const summaryEl = $("histSummaryLine");
     if (!tbody) return;
 
-    const usHist = (DATA?.signalHistory || []).map((x) => ({ ...x, market: "US", curr: "$" }));
-    const hkHist = (HK_DATA?.signalHistory || []).map((x) => ({ ...x, market: "HK", curr: "HK$" }));
+    const usRaw = Array.isArray(DATA?.signalHistory) ? DATA.signalHistory : [];
+    const hkRaw = Array.isArray(HK_DATA?.signalHistory) ? HK_DATA.signalHistory : [];
+    const usHist = usRaw.filter((x) => x && typeof x === "object").map((x) => ({ ...x, market: "US", curr: "$" }));
+    const hkHist = hkRaw.filter((x) => x && typeof x === "object").map((x) => ({ ...x, market: "HK", curr: "HK$" }));
     let combined = [...usHist, ...hkHist];
     if (currentHistMarket !== "ALL") {
       combined = combined.filter((x) => x.market === currentHistMarket);
     }
-    combined.sort((a, b) => (b.tradeDate || "").localeCompare(a.tradeDate || "") || (b.returnPct || 0) - (a.returnPct || 0));
+    combined.sort(
+      (a, b) =>
+        String(b.tradeDate || "").localeCompare(String(a.tradeDate || "")) ||
+        (toFiniteNumber(b.returnPct) ?? -Infinity) - (toFiniteNumber(a.returnPct) ?? -Infinity)
+    );
 
     if (!combined.length) {
       if (summaryEl) summaryEl.textContent = "等待系統累積交易日訊號後自動開始追蹤實盤表現";
@@ -1907,11 +2307,11 @@
       return;
     }
 
-    const mature = combined.filter((x) => (x.daysHeld || 0) > 0);
+    const mature = combined.filter((x) => (toFiniteNumber(x.daysHeld) ?? 0) > 0 && toFiniteNumber(x.returnPct) !== null);
     if (summaryEl) {
       if (mature.length) {
-        const wins = mature.filter((x) => Number(x.returnPct) > 0).length;
-        const avg = mature.reduce((acc, x) => acc + Number(x.returnPct || 0), 0) / mature.length;
+        const wins = mature.filter((x) => toFiniteNumber(x.returnPct) > 0).length;
+        const avg = mature.reduce((acc, x) => acc + (toFiniteNumber(x.returnPct) ?? 0), 0) / mature.length;
         summaryEl.textContent = `共追蹤 ${combined.length} 筆訊號｜已開市驗證 ${mature.length} 筆：勝率 ${((wins / mature.length) * 100).toFixed(1)}% · 平均回報 ${fmtPct(avg, 2)}`;
       } else {
         summaryEl.textContent = `共收錄 ${combined.length} 筆最新訊號（將於下個交易日起自動追蹤實盤升跌幅）`;
@@ -1921,16 +2321,19 @@
     tbody.innerHTML = combined
       .slice(0, 60)
       .map((r) => {
-        const ret = Number(r.returnPct || 0);
-        const cls = ret > 0 ? "text-bull" : ret < 0 ? "text-bear" : "muted";
+        const ret = toFiniteNumber(r.returnPct);
+        const cls = ret === null ? "muted" : ret > 0 ? "text-bull" : ret < 0 ? "text-bear" : "muted";
+        const dispTicker = r.market === "HK" ? (normalizeHkTicker(r.ticker) || r.ticker || "--") : (r.ticker || "--");
+        const tvLink = resolveTradingViewLink(r.tvUrl, dispTicker);
+        const daysHeldNum = toFiniteNumber(r.daysHeld);
         return `
           <tr>
-            <td>${esc(r.tradeDate)}</td>
-            <td>${esc(r.source)}</td>
-            <td><a href="${esc(r.tvUrl || buildTradingViewWebUrl(r.ticker))}" data-tv-symbol="${esc(extractTradingViewSymbol(r.tvUrl, r.ticker))}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none"><b>${esc(r.ticker)}</b></a> <span class="muted">${esc(r.name)}</span></td>
-            <td>${r.curr}${Number(r.entryClose).toFixed(2)}</td>
-            <td>${r.curr}${Number(r.latestClose).toFixed(2)}</td>
-            <td>${r.daysHeld || 0} 天</td>
+            <td>${esc(r.tradeDate || "--")}</td>
+            <td>${esc(r.source || "--")}</td>
+            <td><a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none"><b>${esc(dispTicker)}</b></a> <span class="muted">${esc(r.name || "")}</span></td>
+            <td>${fmtPrice(r.entryClose, r.curr)}</td>
+            <td>${fmtPrice(r.latestClose, r.curr)}</td>
+            <td>${daysHeldNum !== null ? `${Math.round(daysHeldNum)} 天` : "--"}</td>
             <td class="${cls}"><strong>${fmtPct(ret, 2)}</strong></td>
             <td class="muted">${esc(r.detail || "")}</td>
           </tr>

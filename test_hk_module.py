@@ -6,7 +6,7 @@ compatibility shim so the suite also runs in zero-dependency local Python setups
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
 import math
@@ -814,6 +814,381 @@ class TestHkModuleUpgrades(unittest.TestCase):
             self.assertIn("6618.HK", capped_stocks)
             self.assertIn("0200.HK", capped_stocks)
             self.assertNotIn("0299.HK", capped_stocks)
+
+    def test_hk_top30_whitelist_integrity_and_ticker_normalization(self) -> None:
+        from scripts import sync_hk_smallcap_extra as sync_mod
+
+        # Whitelist has exactly 30 valid 4-digit XXXX.HK entries, all present in HK_MAJOR_STOCKS
+        self.assertEqual(len(screener.HK_TOP30_OPTIONS_WHITELIST), 30)
+        for sym in screener.HK_TOP30_OPTIONS_WHITELIST:
+            self.assertRegex(sym, r"^\d{4}\.HK$")
+            self.assertIn(sym, screener.HK_MAJOR_STOCKS)
+            self.assertEqual(screener._normalize_hk_ticker(sym), sym)
+            self.assertEqual(sync_mod.normalize_hk_ticker_4digit(sym), sym)
+
+        # Secondary-pool default preserved stocks match screener normalization & universe
+        for sym in sync_mod.DEFAULT_PRESERVED_STOCKS:
+            self.assertEqual(screener._normalize_hk_ticker(sym), sym)
+            self.assertEqual(sync_mod.normalize_hk_ticker_4digit(sym), sym)
+            self.assertIn(sym, screener.HK_MAJOR_STOCKS)
+        self.assertIn("1024.HK", screener.HK_TOP30_OPTIONS_WHITELIST)
+
+        # Normalization consistency across variants and edge cases
+        variants = [
+            ("700", "0700.HK"),
+            (700, "0700.HK"),
+            (700.0, "0700.HK"),
+            ("0700", "0700.HK"),
+            ("0000700.hk", "0700.HK"),
+            ("HKEX:700", "0700.HK"),
+            ("HKEX: 0005", "0005.HK"),
+            ("SEHK:0941", "0941.HK"),
+            ("HKG:9988.HKG", "9988.HK"),
+        ]
+        for raw, expected in variants:
+            self.assertEqual(screener._normalize_hk_ticker(raw), expected)
+            self.assertEqual(sync_mod.normalize_hk_ticker_4digit(raw), expected)
+
+        invalid_inputs = [None, "", "   ", "0", "0000.HK", 0, -700, 700.5, True, False, float("nan"), float("inf"), "AAPL", "0700.US"]
+        for raw in invalid_inputs:
+            self.assertIsNone(screener._normalize_hk_ticker(raw))
+            self.assertIsNone(sync_mod.normalize_hk_ticker_4digit(raw))
+
+        # 5-digit codes (warrants/CBBCs): screener preserves, secondary-pool 4-digit normalizer rejects
+        self.assertEqual(screener._normalize_hk_ticker("12345.HK"), "12345.HK")
+        self.assertIsNone(sync_mod.normalize_hk_ticker_4digit("12345.HK"))
+
+        # Unnormalized whitelist tickers still match in build_hk_option_guidance
+        for raw_wl in ("700", "0700", "00700.hk", "HKEX:700", "SEHK:0005", " 2800.HK "):
+            g = screener.build_hk_option_guidance(raw_wl, 100.0, date(2026, 12, 10))
+            self.assertTrue(g.in_whitelist, f"Expected {raw_wl!r} to match whitelist")
+            self.assertIsNotNone(g.strike_low)
+            self.assertIsNotNone(g.expiry_label)
+
+        # TradingView URL handles unnormalized HK tickers without ValueError
+        self.assertEqual(
+            screener.build_tradingview_url("0700.hk", "HK"),
+            "https://www.tradingview.com/chart/?symbol=HKEX:700",
+        )
+        self.assertEqual(
+            screener.build_tradingview_url("HKEX:0005", "HK"),
+            "https://www.tradingview.com/chart/?symbol=HKEX:5",
+        )
+
+    def test_hk_monthly_expiry_dte_and_warning_boundaries(self) -> None:
+        # Weekend, month-end, and leap-year penultimate-business-day checks
+        self.assertEqual(screener._hkex_monthly_expiry_date(2026, 12), date(2026, 12, 30))  # Thu 31 -> Wed 30
+        self.assertEqual(screener._hkex_monthly_expiry_date(2026, 1), date(2026, 1, 29))    # Sat 31 -> Thu 29
+        self.assertEqual(screener._hkex_monthly_expiry_date(2024, 2), date(2024, 2, 28))    # Leap Thu 29 -> Wed 28
+        self.assertEqual(screener._hkex_monthly_expiry_date(2026, 2), date(2026, 2, 26))    # Non-leap Sat 28 -> Thu 26
+        self.assertEqual(screener._hkex_monthly_expiry_date(2026, 5), date(2026, 5, 28))    # Sun 31 -> Thu 28
+        self.assertEqual(screener._hkex_monthly_expiry_date(2026, 8), date(2026, 8, 28))    # Mon 31 -> Fri 28 (skips weekend)
+
+        # Full leap-year scan: always returns valid expiry label & DTE >= 14
+        cur = date(2024, 1, 1)
+        while cur <= date(2024, 12, 31):
+            lbl, dte = screener._suggest_hkex_expiry_month(cur)
+            self.assertIn("合約", lbl)
+            self.assertGreaterEqual(dte, 14)
+            cur += timedelta(days=1)
+
+        # Year rollover Dec -> Jan
+        lbl_roll, dte_roll = screener._suggest_hkex_expiry_month(date(2026, 12, 28))
+        self.assertTrue(lbl_roll.startswith("2027年1月合約"))
+        self.assertEqual(dte_roll, (date(2027, 1, 28) - date(2026, 12, 28)).days)
+
+        # ref_date coercion: datetime, ISO string, and None never raise TypeError
+        g_dt = screener.build_hk_option_guidance("0700.HK", 420.0, datetime(2026, 12, 28, 16, 10))
+        self.assertEqual(g_dt.settlement_warning, "接近月結（剩餘 2 日），留意時間值加速衰減與轉倉")
+        g_str = screener.build_hk_option_guidance("0700.HK", 420.0, "2026-12-28")
+        self.assertEqual(g_str.settlement_warning, "接近月結（剩餘 2 日），留意時間值加速衰減與轉倉")
+        g_none = screener.build_hk_option_guidance("0700.HK", 420.0, None)
+        self.assertTrue(g_none.in_whitelist)
+        self.assertIsNotNone(g_none.expiry_label)
+
+        # NaT-like datetime subclass must NOT raise ValueError
+        class _FakeNaT(datetime):
+            def __eq__(self, other):
+                return False
+
+            def __ne__(self, other):
+                return True
+
+            def date(self):
+                raise ValueError("NaTType does not support date")
+
+        g_nat = screener.build_hk_option_guidance("0700.HK", 420.0, _FakeNaT(2026, 1, 1))
+        self.assertTrue(g_nat.in_whitelist)
+        self.assertIsNotNone(g_nat.expiry_label)
+
+        # Non-midnight tz-aware UTC datetime converts to HKT (2026-12-30T17:00:00Z == 2026-12-31 01:00 HKT -> post-expiry)
+        utc_post_hkt = datetime(2026, 12, 30, 17, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(screener._coerce_hk_ref_date(utc_post_hkt), date(2026, 12, 31))
+        g_utc_post = screener.build_hk_option_guidance("0700.HK", 420.0, utc_post_hkt)
+        self.assertIsNone(g_utc_post.settlement_warning)
+
+        # Non-midnight UTC ISO string also converts to HKT
+        self.assertEqual(screener._coerce_hk_ref_date("2026-12-30T17:00:00Z"), date(2026, 12, 31))
+        # Pure midnight UTC calendar date is preserved without shifting
+        self.assertEqual(screener._coerce_hk_ref_date(datetime(2026, 12, 30, 0, 0, 0, tzinfo=timezone.utc)), date(2026, 12, 30))
+
+        # Exact HK_SETTLEMENT_WARN_DAYS (=5) boundary tests around 2026-12-30 expiry
+        self.assertIsNone(screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 24)).settlement_warning)  # 6d
+        self.assertEqual(
+            screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 25)).settlement_warning,
+            "接近月結（剩餘 5 日），留意時間值加速衰減與轉倉",
+        )
+        self.assertEqual(
+            screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 30)).settlement_warning,
+            "接近月結（剩餘 0 日），留意時間值加速衰減與轉倉",
+        )
+        self.assertIsNone(screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 31)).settlement_warning)  # -1d
+
+        # Mocked negative / NaN / zero DTE handling
+        with patch.object(screener, "_suggest_hkex_expiry_month", return_value=("2026年12月合約（即月，約 -2 DTE）", -2)):
+            g_neg = screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 10))
+        self.assertIsNone(g_neg.settlement_warning)
+        self.assertIsNone(g_neg.dte)
+
+        with patch.object(screener, "_suggest_hkex_expiry_month", return_value=("2026年12月合約（即月，約 0 DTE）", 0)):
+            g_zero = screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 10))
+        self.assertEqual(g_zero.settlement_warning, "接近月結（剩餘 0 日），留意時間值加速衰減與轉倉")
+        self.assertEqual(g_zero.dte, 0)
+
+        with patch.object(screener, "_suggest_hkex_expiry_month", return_value=("2026年12月合約", float("nan"))):
+            g_nan_dte = screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 10))
+        self.assertIsNone(g_nan_dte.dte)
+        self.assertIsNone(g_nan_dte.settlement_warning)
+
+        # IEEE-754 floating-point strike boundary (0.30 / 0.10 == 2.9999999999999996) must stay strictly OTM
+        g_fp = screener.build_hk_option_guidance("0700.HK", 0.30, date(2026, 12, 10))
+        self.assertGreater(g_fp.strike_low, 0.30)
+        self.assertEqual(g_fp.strike_low, 0.40)
+
+        # Invalid close prices (0, negative, NaN, inf, None) never crash and omit strikes
+        for bad_px in (0.0, -10.0, float("nan"), float("inf"), None):
+            g_bad = screener.build_hk_option_guidance("0700.HK", bad_px, date(2026, 12, 10))
+            self.assertTrue(g_bad.in_whitelist)
+            self.assertIsNone(g_bad.strike_low)
+            self.assertIsNone(g_bad.strike_high)
+            self.assertIsNotNone(g_bad.expiry_label)
+
+    def test_stop_loss_pct_boundaries_and_snapshot_report_safety(self) -> None:
+        # Direct helper boundary matrix (LONG)
+        self.assertAlmostEqual(screener._compute_hk_stop_loss_pct(100.0, 95.0), 5.0, places=2)
+        self.assertAlmostEqual(screener._compute_hk_stop_loss_pct(10.0, 5.0), 50.0, places=2)
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, None))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(None, 95.0))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, float("nan")))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(float("nan"), 95.0))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, float("inf")))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(float("-inf"), 95.0))
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 0.0))       # zero stop
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(0.0, 95.0))        # zero close
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 100.0))     # 0% distance
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 99.999))    # rounds to 0.0%
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, -5.0))      # negative stop
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(-100.0, -105.0))   # negative close
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 105.0))     # inverted long stop
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 49.0))      # extreme 51% > 50%
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(100.0, 0.01))      # extreme 99.99%
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(True, 0.5))        # bool guard
+
+        # SHORT direction boundary matrix
+        self.assertAlmostEqual(screener._compute_hk_stop_loss_pct(20.0, 21.8, direction="SHORT"), 9.0, places=2)
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(20.0, 19.0, direction="SHORT"))  # inverted short
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(20.0, 20.0, direction="SHORT"))  # 0%
+        self.assertIsNone(screener._compute_hk_stop_loss_pct(20.0, 35.0, direction="SHORT"))  # extreme 75%
+
+        # Snapshot export + Telegram + Plain report safety for all invalid stop_loss inputs
+        bad_stops = [
+            ("0700.HK", "0700", None),
+            ("9988.HK", "9988", float("nan")),
+            ("3690.HK", "3690", 0.0),
+            ("1810.HK", "1810", -5.0),
+            ("1211.HK", "1211", 105.0),  # inverted (> close 100)
+            ("0388.HK", "0388", 0.01),   # extreme (99.99%)
+            ("0941.HK", "0941", 100.0),  # equal to close (0%)
+        ]
+        cands = [
+            screener.StockCandidate(
+                ticker=t,
+                display_code=dc,
+                name=f"測試{dc}",
+                close=100.0,
+                pct_change=3.0,
+                vol_ratio=2.0,
+                tv_url=screener.build_tradingview_url(t, "HK"),
+                trade_date="2026-12-23",
+                stop_loss=sl,
+                hk_option_guide=screener.build_hk_option_guidance(t, 100.0, date(2026, 12, 10)),
+            )
+            for t, dc, sl in bad_stops
+        ]
+
+        def _reject_nonstandard_json_constant(token: str):
+            raise AssertionError(f"Non-standard JSON token emitted: {token}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            payload = screener.export_hk_dashboard_snapshot(
+                trade_date="2026-12-23",
+                scanned_count=225,
+                candidates=cands,
+                market_regime={"regime": "BULL", "labelZh": "🟢 牛市順風"},
+                backtest_summary={"ok": False},
+                data_map={},
+                output_dir=tmpdir,
+            )
+            with open(os.path.join(tmpdir, "hk_breakouts_data.json"), encoding="utf-8") as f:
+                raw_json = f.read()
+            parsed = json.loads(raw_json, parse_constant=_reject_nonstandard_json_constant)
+            self.assertEqual(len(parsed["candidates"]), len(bad_stops))
+            for item in payload["candidates"]:
+                self.assertIsNone(item["stopLoss"])
+                self.assertIsNone(item["stopLossPct"])
+
+        tg = "\n".join(screener.build_telegram_messages("HK", cands, 225, "2026-12-23"))
+        plain = screener.format_plain_report("HK", cands, 225, "2026-12-23")
+        for out in (tg, plain):
+            self.assertNotIn("nan", out.lower())
+            self.assertNotIn("--", out)
+            self.assertNotIn("-100.00%", out)
+            self.assertNotIn("止損參考", out)
+            self.assertNotIn("ATR止損", out)
+
+        # Non-finite vol_ratio, rs_63d_pct, ema50_ext_pct in snapshot signalHistory & Telegram/plain reports
+        nan_metrics_cand = screener.StockCandidate(
+            ticker="0700.HK",
+            display_code="0700",
+            name="騰訊控股",
+            close=420.0,
+            pct_change=2.5,
+            vol_ratio=float("nan"),
+            tv_url=screener.build_tradingview_url("0700.HK", "HK"),
+            trade_date="2026-12-23",
+            stop_loss=400.0,
+            rs_63d_pct=float("inf"),
+            ema50_ext_pct=float("nan"),
+            is_overextended=True,
+            hk_option_guide=screener.build_hk_option_guidance("0700.HK", 420.0, date(2026, 12, 10)),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            payload_nan = screener.export_hk_dashboard_snapshot(
+                trade_date="2026-12-23",
+                scanned_count=225,
+                candidates=[nan_metrics_cand],
+                market_regime={"regime": "BULL", "labelZh": "🟢 牛市順風"},
+                backtest_summary={"ok": False},
+                data_map={},
+                output_dir=tmpdir,
+            )
+            hist_entries = [h for h in payload_nan["signalHistory"] if h.get("ticker") == "0700.HK"]
+            self.assertTrue(hist_entries)
+            self.assertNotIn("nan", hist_entries[0]["detail"].lower())
+            self.assertNotIn("inf", hist_entries[0]["detail"].lower())
+        tg_nan = "\n".join(screener.build_telegram_messages("HK", [nan_metrics_cand], 225, "2026-12-23"))
+        plain_nan = screener.format_plain_report("HK", [nan_metrics_cand], 225, "2026-12-23")
+        for out in (tg_nan, plain_nan):
+            self.assertNotIn("nan", out.lower())
+            self.assertNotIn("inf", out.lower())
+            self.assertNotIn("追高警戒", out)
+
+    def test_secondary_pool_schema_handoff_and_sync_edge_cases(self) -> None:
+        from scripts import sync_hk_smallcap_extra as sync_mod
+
+        # sanitize_stop_loss_pct boundary checks
+        self.assertEqual(sync_mod.sanitize_stop_loss_pct(6.5), 6.5)
+        self.assertEqual(sync_mod.sanitize_stop_loss_pct("7.25%"), 7.25)
+        self.assertEqual(sync_mod.sanitize_stop_loss_pct(50.0), 50.0)
+        self.assertEqual(sync_mod.sanitize_stop_loss_pct(None, close=100.0, stop_loss=92.0), 8.0)
+        for bad in (None, "", "NaN", float("nan"), float("inf"), float("-inf"), 0, 0.0, -4.5, 50.01, 100.0, 150.0, True):
+            self.assertIsNone(sync_mod.sanitize_stop_loss_pct(bad))
+        self.assertIsNone(sync_mod.sanitize_stop_loss_pct(None, close=100.0, stop_loss=105.0))  # inverted
+        self.assertIsNone(sync_mod.sanitize_stop_loss_pct(None, close=100.0, stop_loss=100.0))  # 0%
+        self.assertIsNone(sync_mod.sanitize_stop_loss_pct(None, close=100.0, stop_loss=0.0))    # zero
+        self.assertIsNone(sync_mod.sanitize_stop_loss_pct(None, close=100.0, stop_loss=40.0))   # 60% extreme
+
+        # NaN flags must NOT falsely suspend or set stockConnect=True
+        self.assertFalse(sync_mod._is_truthy_flag(float("nan")))
+        self.assertIsNone(sync_mod._parse_optional_bool(float("nan")))
+        self.assertIsNone(sync_mod._parse_optional_bool(float("inf")))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "hk_extra_universe.json")
+            # Step 1: initial sync with valid stock, NaN metadata/flags, and mixed stopLossPct values
+            in1 = os.path.join(tmpdir, "radar1.json")
+            with open(in1, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "candidates": [
+                            {"ticker": "14", "name": "希慎興業", "sector": "地產", "stockConnect": True, "stopLossPct": 6.25},
+                            {"ticker": "23", "name": "東亞銀行", "sector": "銀行", "stopLossPct": -5.0},
+                            {"ticker": "0041.HK", "name": "NaN", "sector": "null", "stopLossPct": 120.0},
+                            {"ticker": "0100.HK", "name": "倒掛測試", "close": 10.0, "stopLoss": 11.0},
+                        ]
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            res1 = sync_mod.sync_hk_smallcap_extra(input_path=in1, output_path=out_path, max_items=50)
+            self.assertEqual(res1["addedCount"], 4)
+            with open(out_path, encoding="utf-8") as f:
+                data1 = json.load(f)
+            self.assertEqual(data1["stocks"]["0014.HK"]["stopLossPct"], 6.25)
+            self.assertNotIn("stopLossPct", data1["stocks"]["0023.HK"])
+            self.assertEqual(data1["stocks"]["0041.HK"]["name"], "0041.HK")
+            self.assertEqual(data1["stocks"]["0041.HK"]["sector"], "細價股雷達")
+            self.assertNotIn("stopLossPct", data1["stocks"]["0041.HK"])
+            self.assertNotIn("stopLossPct", data1["stocks"]["0100.HK"])
+
+            # Step 2: subsequent sync flags previously saved 0023.HK as suspended -> must evict it
+            in2 = os.path.join(tmpdir, "radar2.json")
+            with open(in2, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "candidates": [
+                            {"ticker": "0023.HK", "name": "東亞銀行", "isSuspended": True},
+                        ]
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            res2 = sync_mod.sync_hk_smallcap_extra(input_path=in2, output_path=out_path, max_items=50)
+            self.assertEqual(res2["excludedCount"], 1)
+            with open(out_path, encoding="utf-8") as f:
+                data2 = json.load(f)
+            self.assertNotIn("0023.HK", data2["stocks"])
+            self.assertIn("0014.HK", data2["stocks"])
+
+            # Step 3: Handoff to screener.get_hk_universe & build_hk_option_guidance
+            with patch.object(screener, "_http_get_with_retry", return_value=None):
+                uni = screener.get_hk_universe(extra_universe_path=out_path)
+            self.assertEqual(uni["0014.HK"], ("希慎興業", "HKEX"))
+            self.assertNotIn("0023.HK", uni)
+            self.assertTrue(screener.build_hk_option_guidance("1024.HK", 55.0, date(2026, 12, 10)).in_whitelist)
+            self.assertFalse(screener.build_hk_option_guidance("0014.HK", 14.0, date(2026, 12, 10)).in_whitelist)
+
+            # Step 4: Screener loader also rejects manually-injected risky / NaN entries in secondary pool JSON
+            dirty_extra = os.path.join(tmpdir, "dirty_extra.json")
+            with open(dirty_extra, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "_comment": "dirty test",
+                        "stocks": {
+                            "0050.HK": {"name": "正常股", "isSuspended": False},
+                            "0051.HK": {"name": "停牌風險", "isSuspended": True},
+                            "0052.HK": {"name": "宣布供股公司"},
+                            "0053.HK": {"name": "NaN"},
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            loaded = screener._load_local_hk_extra_universe(dirty_extra)
+            self.assertEqual(loaded.get("0050.HK"), "正常股")
+            self.assertNotIn("0051.HK", loaded)
+            self.assertNotIn("0052.HK", loaded)
+            self.assertEqual(loaded.get("0053.HK"), "")
 
 
 if __name__ == "__main__":

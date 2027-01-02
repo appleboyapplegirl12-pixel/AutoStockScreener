@@ -13,9 +13,47 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+
+
+_US_EASTERN_FALLBACK = timezone(timedelta(hours=-5))
+
+
+def _get_us_eastern_tz():
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo("America/New_York")
+        except Exception:
+            pass
+    return _US_EASTERN_FALLBACK
+
+
+def us_market_today() -> date:
+    """Return the current calendar date in US Eastern (America/New_York) timezone."""
+    return datetime.now(_get_us_eastern_tz()).date()
+
+
+def _to_finite_float(val: Any) -> Optional[float]:
+    """Safely convert val to a finite float, rejecting None, bool, NaN, inf, and non-numerics."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _to_positive_finite_float(val: Any) -> float:
+    """Return positive finite float or 0.0 when missing/invalid/non-positive."""
+    num = _to_finite_float(val)
+    return num if (num is not None and num > 0.0) else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -25,21 +63,35 @@ def evaluate_option_quote(
     bid: Optional[float],
     ask: Optional[float],
     last_price: Optional[float],
+    max_mid_spread_pct: float = 35.0,
+    max_acceptable_spread_pct: float = 50.0,
 ) -> Dict[str, Any]:
-    """Evaluate option mid-price, bid-ask spread %, liquidity tier, and buy/sell lean."""
-    b = float(bid) if (bid is not None and math.isfinite(bid) and bid > 0) else 0.0
-    a = float(ask) if (ask is not None and math.isfinite(ask) and ask > 0) else 0.0
-    lp = float(last_price) if (last_price is not None and math.isfinite(last_price) and last_price > 0) else 0.0
+    """Evaluate option mid-price, bid-ask spread %, liquidity tier, and buy/sell lean.
 
+    Defensive guards:
+    - Missing / 0 / NaN / inf / negative / non-numeric quotes are sanitized cleanly.
+    - Crossed quotes (bid > ask > 0) are explicitly flagged (liquidity='CROSSED', isCrossed=True,
+      isIlliquid=True) and never produce a fabricated mid-price or ask-based fallback.
+    - One-sided quotes (e.g. bid=0, ask>0, lastPrice=0) never fabricate a price from ask alone.
+    - Wide two-sided spreads (> max_mid_spread_pct) fall back to lastPrice when available;
+      spreads above max_acceptable_spread_pct are marked isIlliquid=True for caller filtering.
+    """
+    b = _to_positive_finite_float(bid)
+    a = _to_positive_finite_float(ask)
+    lp = _to_positive_finite_float(last_price)
+
+    is_crossed = b > 0.0 and a > 0.0 and b > a
     has_two_sided = b > 0.0 and a >= b and a > 0.0
+
+    mid: Optional[float] = None
+    spread_pct: Optional[float] = None
     if has_two_sided:
         mid = round((b + a) / 2.0, 4)
         spread_pct = round(((a - b) / mid) * 100.0, 1) if mid > 0 else None
-    else:
-        mid = round(lp if lp > 0 else a, 4)
-        spread_pct = None
 
-    if spread_pct is None:
+    if is_crossed:
+        liquidity = "CROSSED"
+    elif spread_pct is None:
         liquidity = "UNKNOWN"
     elif spread_pct <= 8.0:
         liquidity = "TIGHT"
@@ -60,17 +112,41 @@ def evaluate_option_quote(
             side_bias = "SELL_LEAN"
             side_bias_zh = "貼近買價（慎防賣方收租）"
 
-    # Effective mark price: prefer mid when two-sided quote is reasonable, else lastPrice
-    effective_price = mid if (has_two_sided and (spread_pct is not None and spread_pct <= 35.0)) else (lp if lp > 0 else mid)
+    # Effective mark price:
+    # - Valid two-sided quote within max_mid_spread_pct -> mid
+    # - Wide two-sided quote (> max_mid_spread_pct) -> lastPrice if positive, else mid
+    # - Crossed or one-sided / missing book -> lastPrice if positive, else 0.0 (never bare ask)
+    if has_two_sided and mid is not None and spread_pct is not None and spread_pct <= max_mid_spread_pct:
+        effective_price = mid
+        price_source = "MID"
+    elif lp > 0.0:
+        effective_price = lp
+        price_source = "LAST"
+    elif has_two_sided and mid is not None:
+        effective_price = mid
+        price_source = "MID"
+    else:
+        effective_price = 0.0
+        price_source = "NONE"
+
+    is_illiquid = (
+        is_crossed
+        or effective_price <= 0.0
+        or (spread_pct is not None and spread_pct > max_acceptable_spread_pct)
+    )
+
     return {
         "bid": round(b, 2) if b > 0 else None,
         "ask": round(a, 2) if a > 0 else None,
-        "midPrice": round(mid, 2) if mid > 0 else None,
+        "midPrice": round(mid, 2) if (mid is not None and mid > 0) else None,
         "effectivePrice": round(effective_price, 2) if effective_price > 0 else 0.0,
         "spreadPct": spread_pct,
         "liquidity": liquidity,
         "sideBias": side_bias,
         "sideBiasZh": side_bias_zh,
+        "isCrossed": is_crossed,
+        "isIlliquid": is_illiquid,
+        "priceSource": price_source,
     }
 
 
@@ -82,14 +158,9 @@ def compute_iv_hv_assessment(
     hv20_pct: Optional[float],
 ) -> Dict[str, Any]:
     """Compare option Implied Volatility against 20-day realized Historical Volatility."""
-    if (
-        iv_pct is None
-        or hv20_pct is None
-        or not math.isfinite(iv_pct)
-        or not math.isfinite(hv20_pct)
-        or iv_pct <= 0
-        or hv20_pct <= 1.0
-    ):
+    iv_val = _to_finite_float(iv_pct)
+    hv_val = _to_finite_float(hv20_pct)
+    if iv_val is None or hv_val is None or iv_val <= 0.0 or hv_val <= 1.0:
         return {
             "ivHvRatio": None,
             "ivVerdict": "UNKNOWN",
@@ -97,7 +168,24 @@ def compute_iv_hv_assessment(
             "strategyHint": "建議對照正股波動度評估權利金成本",
         }
 
-    ratio = round(iv_pct / hv20_pct, 2)
+    raw_ratio = iv_val / hv_val
+    if not math.isfinite(raw_ratio) or raw_ratio <= 0.0:
+        return {
+            "ivHvRatio": None,
+            "ivVerdict": "UNKNOWN",
+            "ivVerdictZh": "波幅數據不足",
+            "strategyHint": "建議對照正股波動度評估權利金成本",
+        }
+
+    ratio = round(raw_ratio, 2)
+    if ratio <= 0.0:
+        return {
+            "ivHvRatio": None,
+            "ivVerdict": "UNKNOWN",
+            "ivVerdictZh": "波幅數據不足",
+            "strategyHint": "建議對照正股波動度評估權利金成本",
+        }
+
     if ratio < 1.10:
         return {
             "ivHvRatio": ratio,
@@ -123,34 +211,86 @@ def compute_iv_hv_assessment(
 # ---------------------------------------------------------------------------
 # 3. Earnings IV Crush Check
 # ---------------------------------------------------------------------------
-def _parse_iso_date(val: Any) -> Optional[date]:
-    if val is None:
+def _datetime_to_market_date(dt: datetime) -> Optional[date]:
+    """Convert a datetime/Timestamp safely to a calendar date (handling NaT & timezones).
+
+    - Rejects NaT-like objects where .date() fails or does not return a plain date.
+    - For timezone-aware timestamps with a non-midnight time component (e.g. UTC evening release),
+      converts to US Eastern (America/New_York) before extracting the calendar date.
+    - Preserves midnight UTC date-only timestamps (00:00:00+00:00) without shifting them back a day.
+    """
+    try:
+        # Guard pandas.NaT (which subclasses datetime and evaluates NaT != NaT)
+        if dt != dt:
+            return None
+        if dt.tzinfo is not None:
+            is_midnight = (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0)
+            utc_offset = dt.utcoffset()
+            if not (is_midnight and utc_offset == timedelta(0)):
+                dt = dt.astimezone(_get_us_eastern_tz())
+        res = dt.date()
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if type(res) is not date:
+        return None
+    return res
+
+
+def parse_iso_date(val: Any) -> Optional[date]:
+    """Parse date, datetime/Timestamp, or ISO-8601 date/datetime string safely into a date."""
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, datetime):
-        return val.date()
+        return _datetime_to_market_date(val)
     if isinstance(val, date):
-        return val
-    s = str(val).strip()
-    if not s:
+        return val if type(val) is date else None
+    if isinstance(val, (int, float)):
         return None
+
+    s = str(val).strip()
+    if not s or s.lower() in ("nat", "nan", "none", "null", "n/a"):
+        return None
+
+    # Handle ISO-8601 strings (date-only or datetime with optional Z / timezone offset)
+    if "T" in s or "t" in s or " " in s or s.endswith(("Z", "z")):
+        iso_candidate = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+            return _datetime_to_market_date(dt)
+        except ValueError:
+            pass
+        # Also allow YYYY/MM/DD HH:MM:SS prefix
+        date_part = s.split("T", 1)[0].split(" ", 1)[0]
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(date_part, fmt).date()
+            except ValueError:
+                continue
+        return None
+
     for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
         try:
-            return datetime.strptime(s[:10], fmt).date()
+            return datetime.strptime(s, fmt).date()
         except ValueError:
             continue
     return None
 
 
+def _parse_iso_date(val: Any) -> Optional[date]:
+    return parse_iso_date(val)
+
+
 def check_earnings_crush_risk(
     expiry_str: Optional[str],
     earnings_date_str: Optional[str],
-    ref_date: date,
+    ref_date: Any,
 ) -> Dict[str, Any]:
     """Flag contracts whose expiry crosses an upcoming earnings announcement (IV Crush risk)."""
-    earn_dt = _parse_iso_date(earnings_date_str)
-    exp_dt = _parse_iso_date(expiry_str)
+    ref_dt = parse_iso_date(ref_date)
+    earn_dt = parse_iso_date(earnings_date_str)
+    exp_dt = parse_iso_date(expiry_str)
 
-    if earn_dt is None:
+    if ref_dt is None or earn_dt is None:
         return {
             "earningsDate": None,
             "daysToEarnings": None,
@@ -158,7 +298,7 @@ def check_earnings_crush_risk(
             "earningsWarning": None,
         }
 
-    days_to_earn = (earn_dt - ref_date).days
+    days_to_earn = (earn_dt - ref_dt).days
     if days_to_earn < 0:
         return {
             "earningsDate": None,
@@ -167,7 +307,7 @@ def check_earnings_crush_risk(
             "earningsWarning": None,
         }
 
-    crosses = exp_dt is not None and (0 <= days_to_earn) and (earn_dt <= exp_dt)
+    crosses = exp_dt is not None and (exp_dt >= ref_dt) and (earn_dt <= exp_dt)
     warn = (
         f"⚠️ 跨財報日（{earn_dt.isoformat()}，尚餘 {days_to_earn} 天），慎防業績後 IV Crush！"
         if crosses
@@ -190,7 +330,8 @@ def compute_options_walls_and_max_pain(
     spot_price: float,
 ) -> Dict[str, Any]:
     """Compute Call Wall (resistance), Put Wall (support), and Max Pain from aggregated OI."""
-    if spot_price <= 0:
+    spot = _to_finite_float(spot_price)
+    if spot is None or spot <= 0.0:
         return {
             "callWall": None,
             "callWallOi": 0,
@@ -200,22 +341,32 @@ def compute_options_walls_and_max_pain(
         }
 
     # Restrict to realistic strikes around spot [0.70x, 1.35x] to ignore stale LEAPS/split noise
-    lo, hi = spot_price * 0.70, spot_price * 1.35
-    c_oi = {float(k): float(v) for k, v in call_oi_by_strike.items() if lo <= float(k) <= hi and float(v) > 0}
-    p_oi = {float(k): float(v) for k, v in put_oi_by_strike.items() if lo <= float(k) <= hi and float(v) > 0}
+    lo, hi = spot * 0.70, spot * 1.35
+    c_oi: Dict[float, float] = {}
+    for k, v in (call_oi_by_strike or {}).items():
+        kf = _to_finite_float(k)
+        vf = _to_finite_float(v)
+        if kf is not None and vf is not None and lo <= kf <= hi and vf > 0.0:
+            c_oi[kf] = c_oi.get(kf, 0.0) + vf
+    p_oi: Dict[float, float] = {}
+    for k, v in (put_oi_by_strike or {}).items():
+        kf = _to_finite_float(k)
+        vf = _to_finite_float(v)
+        if kf is not None and vf is not None and lo <= kf <= hi and vf > 0.0:
+            p_oi[kf] = p_oi.get(kf, 0.0) + vf
 
     # Call Wall: highest Call OI at or above 98% of spot (overhead resistance)
-    call_candidates = {k: v for k, v in c_oi.items() if k >= spot_price * 0.98} or c_oi
+    call_candidates = {k: v for k, v in c_oi.items() if k >= spot * 0.98} or c_oi
     call_wall, call_wall_oi = (
-        max(call_candidates.items(), key=lambda kv: (kv[1], -abs(kv[0] - spot_price)))
+        max(call_candidates.items(), key=lambda kv: (kv[1], -abs(kv[0] - spot)))
         if call_candidates
         else (None, 0.0)
     )
 
     # Put Wall: highest Put OI at or below 102% of spot (downside support)
-    put_candidates = {k: v for k, v in p_oi.items() if k <= spot_price * 1.02} or p_oi
+    put_candidates = {k: v for k, v in p_oi.items() if k <= spot * 1.02} or p_oi
     put_wall, put_wall_oi = (
-        max(put_candidates.items(), key=lambda kv: (kv[1], -abs(kv[0] - spot_price)))
+        max(put_candidates.items(), key=lambda kv: (kv[1], -abs(kv[0] - spot)))
         if put_candidates
         else (None, 0.0)
     )
@@ -250,20 +401,29 @@ def compute_options_walls_and_max_pain(
 # 5. Technical Metrics: HV20/HV60, ATR14, Close Strength, EMA50 Extension
 # ---------------------------------------------------------------------------
 def _realized_vol_pct(closes: Sequence[float], window: int) -> Optional[float]:
-    if len(closes) < window + 1:
+    if window < 2 or len(closes) < window + 1:
         return None
     slice_c = closes[-(window + 1) :]
     log_rets: List[float] = []
     for i in range(1, len(slice_c)):
-        prev, cur = float(slice_c[i - 1]), float(slice_c[i])
-        if prev <= 0 or cur <= 0:
+        prev = _to_finite_float(slice_c[i - 1])
+        cur = _to_finite_float(slice_c[i])
+        if prev is None or cur is None or prev <= 0.0 or cur <= 0.0:
             return None
-        log_rets.append(math.log(cur / prev))
+        lr = math.log(cur / prev)
+        if not math.isfinite(lr):
+            return None
+        log_rets.append(lr)
     if len(log_rets) < 2:
         return None
     mean_r = sum(log_rets) / len(log_rets)
     var = sum((r - mean_r) ** 2 for r in log_rets) / (len(log_rets) - 1)
-    return round(math.sqrt(var * 252.0) * 100.0, 1)
+    if not math.isfinite(var) or var < 0.0:
+        return None
+    vol_pct = math.sqrt(var * 252.0) * 100.0
+    if not math.isfinite(vol_pct):
+        return None
+    return round(vol_pct, 1)
 
 
 def compute_hv_and_atr(
@@ -291,22 +451,26 @@ def compute_hv_and_atr(
     atr_pct: Optional[float] = None
     stop_loss: Optional[float] = None
 
-    if n >= atr_window + 1:
+    if atr_window >= 1 and n >= atr_window + 1:
         trs: List[float] = []
         start = n - atr_window
         for i in range(start, n):
-            h = float(highs[i])
-            l = float(lows[i])
-            prev_c = float(closes[i - 1])
+            h = _to_finite_float(highs[i])
+            l = _to_finite_float(lows[i])
+            prev_c = _to_finite_float(closes[i - 1])
+            if h is None or l is None or prev_c is None or h < 0.0 or l < 0.0 or prev_c <= 0.0:
+                continue
             tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
-            if math.isfinite(tr) and tr >= 0:
+            if math.isfinite(tr) and tr >= 0.0:
                 trs.append(tr)
         if trs:
-            atr14 = round(sum(trs) / len(trs), 2)
-            last_c = float(closes[-1])
-            if last_c > 0:
-                atr_pct = round((atr14 / last_c) * 100.0, 2)
-                stop_loss = round(max(0.01, last_c - 1.5 * atr14), 2)
+            atr_val = sum(trs) / len(trs)
+            if math.isfinite(atr_val) and atr_val >= 0.0:
+                atr14 = round(atr_val, 2)
+                last_c = _to_finite_float(closes[-1])
+                if last_c is not None and last_c > 0.0:
+                    atr_pct = round((atr14 / last_c) * 100.0, 2)
+                    stop_loss = round(max(0.01, last_c - 1.5 * atr14), 2)
 
     return {
         "hv20Pct": hv20,
@@ -327,13 +491,27 @@ def evaluate_candle_and_extension(
     max_ext_pct: float = 15.0,
 ) -> Dict[str, Any]:
     """Evaluate breakout candle close strength (anti-upper-wick fakeout) and EMA50 extension."""
-    day_range = max(0.0, float(high_t) - float(low_t))
-    if day_range > 1e-8:
-        close_pos = max(0.0, min(1.0, (float(close_t) - float(low_t)) / day_range))
-    else:
-        close_pos = 1.0 if close_t >= open_t else 0.0
+    o_val = _to_finite_float(open_t)
+    h_val = _to_finite_float(high_t)
+    l_val = _to_finite_float(low_t)
+    c_val = _to_finite_float(close_t)
+    e_val = _to_finite_float(ema50_t)
 
-    ema50_ext_pct = ((float(close_t) / float(ema50_t)) - 1.0) * 100.0 if ema50_t > 0 else 0.0
+    if c_val is None or h_val is None or l_val is None:
+        close_pos = 0.0
+    else:
+        day_range = max(0.0, h_val - l_val)
+        if day_range > 1e-8:
+            close_pos = max(0.0, min(1.0, (c_val - l_val) / day_range))
+        else:
+            close_pos = 1.0 if (o_val is not None and c_val >= o_val) else 0.0
+
+    if c_val is not None and e_val is not None and e_val > 0.0:
+        raw_ext = ((c_val / e_val) - 1.0) * 100.0
+        ema50_ext_pct = raw_ext if math.isfinite(raw_ext) else 0.0
+    else:
+        ema50_ext_pct = 0.0
+
     is_strong_close = close_pos >= min_close_pos
     is_overextended = ema50_ext_pct > max_ext_pct
     return {
