@@ -1190,6 +1190,447 @@ class TestHkModuleUpgrades(unittest.TestCase):
             self.assertNotIn("0052.HK", loaded)
             self.assertEqual(loaded.get("0053.HK"), "")
 
+    def test_sync_hk_smallcap_latest_json_corrupt_guard_and_min_turnover(self) -> None:
+        from scripts import sync_hk_smallcap_extra as sync_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "hk_extra_universe.json")
+            latest_in = os.path.join(tmpdir, "latest.json")
+            with open(latest_in, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "updated_at": "2026-12-28 21:14 HKT",
+                        "scan_date": "2026-12-28",
+                        "stocks": [
+                            {
+                                "ticker": "02535",
+                                "name": "泓基集团",
+                                "turnover_m": 4.5,
+                                "top5_pct": 74.11,
+                                "top10_pct": 85.74,
+                                "top5_delta_5d": 1.85,
+                                "corp_action_status": "NORMAL",
+                                "corp_action_summary": "正常（近24個月無合股/供股紀錄）",
+                                "sdi_status": "NONE",
+                                "sdi_summary": "近30日無異動",
+                                "priority_score": 40,
+                            },
+                            {
+                                "ticker": "SEHK:01888",
+                                "name": "乾涸測試",
+                                "turnover_m": 3.2,
+                                "top5_pct": 78.5,
+                                "corp_action_status": "DRIED_UP_LAUNCH",
+                                "corp_action_summary": "⭐ 供乾起飛（供股完成於 2026/11/10，距今 48 日＋籌碼歸邊）",
+                                "sdi_status": "INSIDER_BUYING",
+                                "sdi_summary": "董事近30日增持 2 次",
+                                "tags": ["⭐ 供乾起飛", "💰 內部增持"],
+                            },
+                            {
+                                "ticker": "HKG:08451.HKG",
+                                "name": "低流動性假量股",
+                                "turnover_m": 0.45,
+                                "corp_action_status": "NORMAL",
+                            },
+                            {
+                                "ticker": "08452",
+                                "name": "缺成交額不誤殺",
+                                "corp_action_status": "NORMAL",
+                            },
+                            {
+                                "ticker": "08453",
+                                "name": "老千股測試",
+                                "turnover_m": 6.0,
+                                "corp_action_status": "EXCLUDE_SERIAL_DILUTER",
+                            },
+                        ],
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            res = sync_mod.sync_hk_smallcap_extra(input_path=latest_in, output_path=out_path, max_items=50, min_turnover_m=2.0)
+            self.assertFalse(res["skipped"])
+            self.assertEqual(res["sourceScanDate"], "2026-12-28")
+            self.assertEqual(res["addedCount"], 3)
+            self.assertEqual(res["excludedCount"], 1)
+            self.assertEqual(res["filteredLowTurnoverCount"], 1)
+
+            with open(out_path, encoding="utf-8") as f:
+                saved_before_corrupt = f.read()
+            parsed = json.loads(saved_before_corrupt)
+            self.assertEqual(parsed["_syncMeta"]["sourceScanDate"], "2026-12-28")
+            stocks = parsed["stocks"]
+            self.assertIn("2535.HK", stocks)
+            self.assertEqual(stocks["2535.HK"]["ccassTop5Pct"], 74.11)
+            self.assertEqual(stocks["2535.HK"]["corpActionStatus"], "NORMAL")
+            self.assertEqual(stocks["2535.HK"]["sdiStatus"], "NONE")
+            self.assertIn("1888.HK", stocks)
+            self.assertEqual(stocks["1888.HK"]["corpActionStatus"], "DRIED_UP_LAUNCH")
+            self.assertEqual(stocks["1888.HK"]["sdiStatus"], "INSIDER_BUYING")
+            self.assertIn("8452.HK", stocks)       # missing turnover NOT falsely excluded
+            self.assertNotIn("8451.HK", stocks)    # below 2.0M turnover filtered
+            self.assertNotIn("8453.HK", stocks)    # EXCLUDE_SERIAL_DILUTER excluded
+
+            # Corrupt JSON input must NOT overwrite existing valid hk_extra_universe.json
+            corrupt_in = os.path.join(tmpdir, "corrupt_latest.json")
+            with open(corrupt_in, "w", encoding="utf-8") as f:
+                f.write("{broken json...")
+            res_corrupt = sync_mod.sync_hk_smallcap_extra(input_path=corrupt_in, output_path=out_path, max_items=50)
+            self.assertTrue(res_corrupt["skipped"])
+            self.assertEqual(res_corrupt["reason"], "corrupt_input")
+            with open(out_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), saved_before_corrupt)
+
+            # Empty input file must also preserve existing file
+            empty_in = os.path.join(tmpdir, "empty.json")
+            with open(empty_in, "w", encoding="utf-8") as f:
+                f.write("")
+            res_empty = sync_mod.sync_hk_smallcap_extra(input_path=empty_in, output_path=out_path, max_items=50)
+            self.assertTrue(res_empty["skipped"])
+            with open(out_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), saved_before_corrupt)
+
+    def test_hk_extra_universe_staleness_detection_and_snapshot_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            extra_path = os.path.join(tmpdir, "hk_extra_universe.json")
+            with open(extra_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "_syncMeta": {"sourceFile": "latest.json", "sourceScanDate": "2026-12-28"},
+                        "stocks": {"0992.HK": {"name": "聯想集團"}},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            # Exactly 3 trading days lag (Dec 29, 30, 31) -> NOT stale
+            fresh = screener.evaluate_hk_extra_universe_freshness(
+                extra_universe_path=extra_path,
+                latest_trade_date="2026-12-31",
+                max_stale_trading_days=3,
+            )
+            self.assertTrue(fresh["available"])
+            self.assertFalse(fresh["isStale"])
+            self.assertEqual(fresh["tradingDaysLag"], 3)
+            self.assertEqual(fresh["status"], "OK")
+
+            # 4 trading days lag (Dec 29, 30, 31, Jan 4; Jan 1 holiday skipped) -> STALE
+            stale_ny = screener.evaluate_hk_extra_universe_freshness(
+                extra_universe_path=extra_path,
+                latest_trade_date="2027-01-04",
+                max_stale_trading_days=3,
+            )
+            self.assertTrue(stale_ny["isStale"])
+            self.assertEqual(stale_ny["tradingDaysLag"], 4)
+            self.assertEqual(stale_ny["status"], "STALE")
+            self.assertIn("滯後 4 個交易日", stale_ny["warningZh"])
+
+            # Dec 24 -> Dec 31 (Dec 25/26 holidays, trading days: Dec 28, 29, 30, 31 = 4) -> STALE
+            old_extra = os.path.join(tmpdir, "hk_extra_old.json")
+            with open(old_extra, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "_syncMeta": {"sourceScanDate": "2026-12-24"},
+                        "stocks": {"0992.HK": {"name": "聯想集團"}},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            stale_old = screener.evaluate_hk_extra_universe_freshness(
+                extra_universe_path=old_extra,
+                latest_trade_date="2026-12-31",
+                max_stale_trading_days=3,
+            )
+            self.assertTrue(stale_old["isStale"])
+            self.assertEqual(stale_old["tradingDaysLag"], 4)
+
+            # Missing extra file -> non-blocking stale status
+            missing = screener.evaluate_hk_extra_universe_freshness(
+                extra_universe_path=os.path.join(tmpdir, "missing.json"),
+                latest_trade_date="2026-12-31",
+            )
+            self.assertFalse(missing["available"])
+            self.assertTrue(missing["isStale"])
+            self.assertEqual(missing["status"], "MISSING")
+
+            # Snapshot export embeds extraUniverseStatus without blocking candidates
+            cand = screener.StockCandidate(
+                ticker="0700.HK",
+                display_code="0700",
+                name="騰訊控股",
+                close=420.0,
+                pct_change=3.1,
+                vol_ratio=2.0,
+                tv_url=screener.build_tradingview_url("0700.HK", "HK"),
+                trade_date="2026-12-31",
+                stop_loss=400.0,
+            )
+            snap = screener.export_hk_dashboard_snapshot(
+                trade_date="2026-12-31",
+                scanned_count=225,
+                candidates=[cand],
+                market_regime={"regime": "BULL", "labelZh": "🟢 牛市順風"},
+                backtest_summary={"ok": False},
+                data_map={},
+                output_dir=tmpdir,
+                extra_universe_path=old_extra,
+            )
+            self.assertTrue(snap["meta"]["extraUniverseStale"])
+            self.assertEqual(snap["meta"]["extraUniverseDate"], "2026-12-24")
+            self.assertTrue(snap["extraUniverseStatus"]["isStale"])
+            self.assertEqual(len(snap["candidates"]), 1)
+
+    def test_ccass_corp_action_sdi_weighting_and_missing_value_fallback(self) -> None:
+        base = screener.compute_hk_five_dim_base_score(vol_ratio=2.0, close_pos=0.90, rs_63d_pct=10.0)
+        self.assertGreaterEqual(base, 60)
+        self.assertLessEqual(base, 100)
+
+        # 1. Missing / None / NaN / malformed metadata falls back to None with 0 delta (never fabricates)
+        for empty_meta in (
+            None,
+            {},
+            {
+                "ccassTop5Pct": float("nan"),
+                "ccassTop10Pct": "null",
+                "ccassTop5Delta5d": float("inf"),
+                "corpActionStatus": "",
+                "sdiStatus": None,
+            },
+        ):
+            ev_none = screener.evaluate_hk_chip_and_corp_signals(empty_meta, base_score=base)
+            self.assertIsNone(ev_none["ccassTop5Pct"])
+            self.assertIsNone(ev_none["ccassTop10Pct"])
+            self.assertIsNone(ev_none["ccassTop5Delta5d"])
+            self.assertIsNone(ev_none["corpActionStatus"])
+            self.assertIsNone(ev_none["sdiStatus"])
+            self.assertEqual(ev_none["chipCorpScoreDelta"], 0)
+            self.assertEqual(ev_none["compositeScore"], base)
+            self.assertEqual(ev_none["chipCorpTags"], [])
+
+        # 2. Bullish chip lock + dried-up launch + SDI insider buying -> positive delta & tags
+        ev_bull = screener.evaluate_hk_chip_and_corp_signals(
+            {
+                "ccassTop5Pct": 76.2,
+                "ccassTop10Pct": 88.4,
+                "ccassTop5Delta5d": 2.35,
+                "corpActionStatus": "DRIED_UP_LAUNCH",
+                "corpActionSummary": "⭐ 供乾起飛（距今 45 日）",
+                "sdiStatus": "INSIDER_BUYING",
+                "sdiSummary": "董事近30日增持 3 次",
+            },
+            base_score=70,
+        )
+        self.assertEqual(ev_bull["chipCorpScoreDelta"], 25)
+        self.assertEqual(ev_bull["compositeScore"], 95)
+        labels_bull = [t["label"] for t in ev_bull["chipCorpTags"]]
+        self.assertTrue(any("籌碼鎖定／乾涸期" in lbl for lbl in labels_bull))
+        self.assertTrue(any("SDI 內部人增持" in lbl for lbl in labels_bull))
+
+        # 3. Dilution risk + SDI selling -> negative penalty & danger tags
+        ev_risk = screener.evaluate_hk_chip_and_corp_signals(
+            {
+                "ccassTop5Pct": 35.0,
+                "ccassTop5Delta5d": -3.1,
+                "corpActionStatus": "FREQUENT_DILUTION",
+                "sdiStatus": "INSIDER_SELLING",
+            },
+            base_score=70,
+        )
+        self.assertEqual(ev_risk["chipCorpScoreDelta"], -27)
+        self.assertEqual(ev_risk["compositeScore"], 43)
+        labels_risk = [t["label"] for t in ev_risk["chipCorpTags"]]
+        self.assertTrue(any("財技攤薄風險" in lbl for lbl in labels_risk))
+        self.assertTrue(any("SDI 內部人減持" in lbl for lbl in labels_risk))
+
+    def test_hk_smallcap_liquidity_filter_and_missing_data_protection(self) -> None:
+        # Illiquid smallcap (< HK$2M) rejected
+        ok_low_avg, reason_low_avg = screener.passes_hk_smallcap_liquidity_filter(
+            avg_turnover_20d=650_000.0,
+            turnover_today=3_500_000.0,
+            is_smallcap=True,
+            min_turnover_hkd=2_000_000.0,
+        )
+        self.assertFalse(ok_low_avg)
+        self.assertEqual(reason_low_avg, "below_smallcap_min_turnover_20d")
+
+        # Today's breakout bar below floor rejected (tail-end / auction fake volume guard)
+        ok_low_today, reason_low_today = screener.passes_hk_smallcap_liquidity_filter(
+            avg_turnover_20d=3_500_000.0,
+            turnover_today=800_000.0,
+            is_smallcap=True,
+            min_turnover_hkd=2_000_000.0,
+        )
+        self.assertFalse(ok_low_today)
+        self.assertEqual(reason_low_today, "below_smallcap_min_turnover_today")
+
+        # Sufficient liquidity passes
+        ok_good, _ = screener.passes_hk_smallcap_liquidity_filter(
+            avg_turnover_20d=4_200_000.0,
+            turnover_today=5_100_000.0,
+            is_smallcap=True,
+            min_turnover_hkd=2_000_000.0,
+        )
+        self.assertTrue(ok_good)
+
+        # Missing turnover data must NOT falsely kill
+        ok_missing, reason_missing = screener.passes_hk_smallcap_liquidity_filter(
+            avg_turnover_20d=None,
+            turnover_today=None,
+            is_smallcap=True,
+            min_turnover_hkd=2_000_000.0,
+        )
+        self.assertTrue(ok_missing)
+        self.assertEqual(reason_missing, "missing_turnover_data_allowed")
+
+        # Non-smallcap blue chip is unaffected by smallcap filter
+        ok_major, _ = screener.passes_hk_smallcap_liquidity_filter(
+            avg_turnover_20d=500_000.0,
+            turnover_today=500_000.0,
+            is_smallcap=False,
+            min_turnover_hkd=2_000_000.0,
+        )
+        self.assertTrue(ok_major)
+
+        # Snapshot export applies smallcap_min_turnover_hkd cleanly while preserving missing-data smallcaps
+        with tempfile.TemporaryDirectory() as tmpdir:
+            c_low_sc = screener.StockCandidate(
+                ticker="8451.HK",
+                display_code="8451",
+                name="假量細價股",
+                close=0.5,
+                pct_change=8.0,
+                vol_ratio=4.5,
+                tv_url=screener.build_tradingview_url("8451.HK", "HK"),
+                trade_date="2026-12-31",
+                avg_turnover_20d=400_000.0,
+                turnover_today=900_000.0,
+                from_extra_pool=True,
+            )
+            c_ok_sc = screener.StockCandidate(
+                ticker="2535.HK",
+                display_code="2535",
+                name="泓基集团",
+                close=0.59,
+                pct_change=9.2,
+                vol_ratio=3.4,
+                tv_url=screener.build_tradingview_url("2535.HK", "HK"),
+                trade_date="2026-12-31",
+                avg_turnover_20d=3_200_000.0,
+                turnover_today=4_500_000.0,
+                from_extra_pool=True,
+            )
+            c_missing_sc = screener.StockCandidate(
+                ticker="8452.HK",
+                display_code="8452",
+                name="缺額細價股",
+                close=0.8,
+                pct_change=5.0,
+                vol_ratio=2.1,
+                tv_url=screener.build_tradingview_url("8452.HK", "HK"),
+                trade_date="2026-12-31",
+                avg_turnover_20d=None,
+                turnover_today=None,
+                from_extra_pool=True,
+            )
+            snap = screener.export_hk_dashboard_snapshot(
+                trade_date="2026-12-31",
+                scanned_count=225,
+                candidates=[c_low_sc, c_ok_sc, c_missing_sc],
+                market_regime={"regime": "BULL", "labelZh": "🟢 牛市順風"},
+                backtest_summary={"ok": False},
+                data_map={},
+                output_dir=tmpdir,
+                smallcap_min_turnover_hkd=2_000_000.0,
+            )
+            tickers_out = [c["ticker"] for c in snap["candidates"]]
+            self.assertNotIn("8451.HK", tickers_out)
+            self.assertIn("2535.HK", tickers_out)
+            self.assertIn("8452.HK", tickers_out)
+            self.assertEqual(snap["meta"]["smallcapMinTurnoverHkd"], 2_000_000.0)
+
+    def test_hkex_urls_prefix_alignment_and_frontend_contract(self) -> None:
+        # 1. Backend prefix/suffix alignment (SEHK: / HKG: / HKEX: / .HK / .HKG)
+        cases = [
+            ("SEHK:0700", "0700.HK", "HKEX:700", "00700", "700"),
+            ("SEHK: 0005", "0005.HK", "HKEX:5", "00005", "5"),
+            ("HKG:9988.HKG", "9988.HK", "HKEX:9988", "09988", "9988"),
+            ("0700.HKG", "0700.HK", "HKEX:700", "00700", "700"),
+            ("HKEX:2535", "2535.HK", "HKEX:2535", "02535", "2535"),
+        ]
+        for raw, exp_yf, exp_tv, exp_code5, exp_sym in cases:
+            self.assertEqual(screener._normalize_hk_ticker(raw), exp_yf)
+            self.assertEqual(
+                screener.build_tradingview_url(raw, "HK"),
+                f"https://www.tradingview.com/chart/?symbol={exp_tv}",
+            )
+            self.assertEqual(
+                screener.build_hkex_news_url(raw),
+                f"https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode={exp_code5}",
+            )
+            self.assertEqual(
+                screener.build_hkex_quote_url(raw),
+                f"https://www.hkex.com.hk/Market-Data/Securities-Prices/Equities/Equities-Quote?sym={exp_sym}&sc_lang=zh-HK",
+            )
+
+        self.assertEqual(screener.EXCHANGE_TO_TV.get("SEHK"), "HKEX")
+        self.assertEqual(screener.EXCHANGE_TO_TV.get("HKG"), "HKEX")
+        self.assertEqual(screener.EXCHANGE_TO_TV.get("HKEX"), "HKEX")
+
+        for bad in ("SEHK:0000", "HKG:0000.HKG", "INVALID", ""):
+            self.assertIsNone(screener._normalize_hk_ticker(bad))
+            self.assertEqual(screener.build_hkex_news_url(bad), "")
+            self.assertEqual(screener.build_hkex_quote_url(bad), "")
+
+        # 2. docs/index.html favicon + cache-busting + staleness banner slot
+        repo_root = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(repo_root, "docs", "index.html"), encoding="utf-8") as f:
+            html_text = f.read()
+        self.assertIn('rel="icon"', html_text)
+        self.assertIn("data:image/svg+xml,", html_text)
+        self.assertIn("styles.css?v=7", html_text)
+        self.assertIn("app.js?v=10", html_text)
+        self.assertIn('id="hkExtraStaleBanner"', html_text)
+
+        # 3. JavaScriptCore parity verification for docs/app.js (when jsc is installed on macOS)
+        jsc_path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+        if os.path.isfile(jsc_path):
+            import subprocess
+
+            js_probe = r"""
+            var window = { location: { protocol: "file:", origin: "null" }, addEventListener: function() {} };
+            var document = { getElementById: function() { return null; }, addEventListener: function() {}, querySelectorAll: function() { return []; } };
+            var navigator = { userAgent: "" };
+            load("docs/app.js");
+            var t = window.__WAR_ROOM_TEST__;
+            function assertEq(a, b, msg) {
+              if (a !== b) throw new Error(msg + ": got " + JSON.stringify(a) + ", want " + JSON.stringify(b));
+            }
+            assertEq(t.normalizeHkTicker("SEHK:0700"), "0700.HK", "SEHK prefix");
+            assertEq(t.normalizeHkTicker("HKG:9988.HKG"), "9988.HK", "HKG prefix + suffix");
+            assertEq(t.normalizeHkTicker("0005.HKG"), "0005.HK", ".HKG suffix");
+            assertEq(t.normalizeTradingViewSymbol("SEHK:0700"), "HKEX:700", "TV SEHK");
+            assertEq(t.normalizeTradingViewSymbol("HKG:9988.HKG"), "HKEX:9988", "TV HKG");
+            assertEq(t.normalizeTradingViewSymbol("SEHK:0000"), "", "reject zero SEHK");
+            assertEq(t.buildHkexNewsUrl("SEHK:700"), "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode=00700", "HKEXnews URL");
+            assertEq(t.buildHkexQuoteUrl("HKG:0005.HKG"), "https://www.hkex.com.hk/Market-Data/Securities-Prices/Equities/Equities-Quote?sym=5&sc_lang=zh-HK", "HKEX quote URL");
+            var sFresh = t.evaluateHkExtraStaleness({ meta: { tradeDate: "2026-12-31" } }, { _syncMeta: { sourceScanDate: "2026-12-28" } }, 3);
+            assertEq(sFresh.isStale, false, "3 trading days not stale");
+            var sStale = t.evaluateHkExtraStaleness({ meta: { tradeDate: "2026-12-31" } }, { _syncMeta: { sourceScanDate: "2026-12-24" } }, 3);
+            assertEq(sStale.isStale, true, "4 trading days stale");
+            assertEq(sStale.tradingDaysLag, 4, "4 trading days lag");
+            print("JSC_OK");
+            """
+            proc = subprocess.run(
+                [jsc_path, "-e", js_probe],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"jsc test failed: {proc.stderr}\n{proc.stdout}")
+            self.assertIn("JSC_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

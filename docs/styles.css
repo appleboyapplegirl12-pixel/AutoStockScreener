@@ -1647,3 +1647,21 @@ html {
   opacity: 1;
   transform: translateY(0);
 }
+
+/* HK CCASS / Corporate Action / SDI & Extra Pool Staleness */
+.hk-chip-strip {
+  margin-bottom: 5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  color: #cbd5e1;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.hk-stale-pill {
+  flex-shrink: 0;
+  font-weight: 700;
+}

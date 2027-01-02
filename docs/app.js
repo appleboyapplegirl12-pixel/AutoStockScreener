@@ -11,6 +11,7 @@
   // -------------------------------------------------------------------------
   let DATA = null;
   let HK_DATA = null;
+  let HK_EXTRA_UNIVERSE = null;
   let uiBound = false;
   let currentTicker = null;
   let unusualSide = "CALL";
@@ -107,9 +108,9 @@
     const compact = String(raw ?? "")
       .trim()
       .toUpperCase()
-      .replace(/^HKEX\s*:\s*/, "HKEX:");
+      .replace(/^(HKEX|SEHK|HKG)\s*:\s*/, "$1:");
     if (!compact) return null;
-    const match = compact.match(/^(?:HKEX:)?0*([1-9]\d{0,4})(?:\.HK)?$/);
+    const match = compact.match(/^(?:(?:HKEX|SEHK|HKG):)?0*([1-9]\d{0,4})(?:\.HKG?)?$/);
     if (!match) return null;
     return match[1];
   }
@@ -130,6 +131,137 @@
     const digits = parseHkCodeNumber(raw);
     if (!digits) return "";
     return `https://www.hkex.com.hk/Market-Data/Securities-Prices/Equities/Equities-Quote?sym=${encodeURIComponent(digits)}&sc_lang=zh-HK`;
+  }
+
+  function buildHkexNewsUrl(raw) {
+    const code5 = formatHkex5DigitCode(raw);
+    if (!code5) return "";
+    return `https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode=${encodeURIComponent(code5)}`;
+  }
+
+  function isSafeHttpUrl(url) {
+    return /^https?:\/\/[^\s]+$/i.test(String(url || "").trim());
+  }
+
+  const HK_FIXED_HOLIDAYS_MD = new Set(["01-01", "12-25", "12-26"]);
+
+  function extractIsoDateStr(raw) {
+    const s = String(raw ?? "").trim();
+    const m = s.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return `${m[1]}-${m[2]}-${m[3]}`;
+  }
+
+  function countHkTradingDaysBetween(startIso, endIso) {
+    const sIso = extractIsoDateStr(startIso);
+    const eIso = extractIsoDateStr(endIso);
+    if (!sIso || !eIso) return null;
+    const [sy, sm, sd] = sIso.split("-").map(Number);
+    const [ey, em, ed] = eIso.split("-").map(Number);
+    const startUtc = Date.UTC(sy, sm - 1, sd);
+    const endUtc = Date.UTC(ey, em - 1, ed);
+    if (endUtc <= startUtc) return 0;
+    let count = 0;
+    for (let ts = startUtc + 86400000; ts <= endUtc; ts += 86400000) {
+      const cur = new Date(ts);
+      const dow = cur.getUTCDay();
+      if (dow === 0 || dow === 6) continue;
+      const md = `${String(cur.getUTCMonth() + 1).padStart(2, "0")}-${String(cur.getUTCDate()).padStart(2, "0")}`;
+      if (HK_FIXED_HOLIDAYS_MD.has(md)) continue;
+      count += 1;
+    }
+    return count;
+  }
+
+  function evaluateHkExtraStaleness(hkData, extraUniverse, maxStaleTradingDays = 3) {
+    const limit = Math.max(1, Number(maxStaleTradingDays) || 3);
+    const latestTradeDate = extractIsoDateStr(hkData?.meta?.tradeDate);
+    const snapStatus =
+      hkData && hkData.extraUniverseStatus && typeof hkData.extraUniverseStatus === "object"
+        ? hkData.extraUniverseStatus
+        : null;
+
+    let liveDate = null;
+    let liveHasObj = Boolean(extraUniverse && typeof extraUniverse === "object" && !Array.isArray(extraUniverse));
+    if (liveHasObj) {
+      const sm = extraUniverse._syncMeta && typeof extraUniverse._syncMeta === "object" ? extraUniverse._syncMeta : {};
+      liveDate =
+        extractIsoDateStr(sm.sourceScanDate) ||
+        extractIsoDateStr(extraUniverse.scan_date) ||
+        extractIsoDateStr(sm.sourceUpdatedAt) ||
+        extractIsoDateStr(extraUniverse.updated_at) ||
+        extractIsoDateStr(sm.syncedAtHKT);
+    }
+
+    if (liveHasObj && liveDate && latestTradeDate) {
+      const lag = countHkTradingDaysBetween(liveDate, latestTradeDate);
+      const isStale = lag !== null && lag > limit;
+      return {
+        available: true,
+        status: isStale ? "STALE" : "OK",
+        isStale,
+        sourceScanDate: liveDate,
+        latestTradeDate,
+        tradingDaysLag: lag,
+        maxStaleTradingDays: limit,
+        warningZh: isStale
+          ? `港股細價副池 hk_extra_universe.json 最後更新為 ${liveDate}，距離最新港股交易日 ${latestTradeDate} 已滯後 ${lag} 個交易日（超過 ${limit} 日上限），請同步上游 HKSmallCapRadar latest.json（不影響主池正常渲染）。`
+          : null,
+      };
+    }
+
+    if (snapStatus) {
+      const snapLag = toFiniteNumber(snapStatus.tradingDaysLag);
+      const snapDate = extractIsoDateStr(snapStatus.sourceScanDate);
+      const isStale =
+        Boolean(snapStatus.isStale) ||
+        (snapLag !== null && snapLag > limit) ||
+        (!snapDate && snapStatus.available === false);
+      const warningZh =
+        snapStatus.warningZh ||
+        (isStale
+          ? `港股細價副池 hk_extra_universe.json ${snapDate ? `最後更新為 ${snapDate}` : "缺少更新日期"}，距離最新港股交易日 ${latestTradeDate || "--"} 已超過 ${limit} 個交易日未更新（不影響主池正常渲染）。`
+          : null);
+      return {
+        available: snapStatus.available !== false,
+        status: snapStatus.status || (isStale ? "STALE" : "OK"),
+        isStale,
+        sourceScanDate: snapDate,
+        latestTradeDate: extractIsoDateStr(snapStatus.latestTradeDate) || latestTradeDate,
+        tradingDaysLag: snapLag,
+        maxStaleTradingDays: limit,
+        warningZh,
+      };
+    }
+
+    if (liveHasObj && !liveDate) {
+      return {
+        available: true,
+        status: "STALE",
+        isStale: true,
+        sourceScanDate: null,
+        latestTradeDate,
+        tradingDaysLag: null,
+        maxStaleTradingDays: limit,
+        warningZh: `港股細價副池 hk_extra_universe.json 缺少同步日期紀錄（可能超過 ${limit} 個交易日未更新），請重新執行副池同步腳本（不影響主池正常渲染）。`,
+      };
+    }
+
+    return {
+      available: true,
+      status: "OK",
+      isStale: false,
+      sourceScanDate: liveDate,
+      latestTradeDate,
+      tradingDaysLag: null,
+      maxStaleTradingDays: limit,
+      warningZh: null,
+    };
   }
 
   function buildYahooQuoteUrl(rawTicker, optionsPage = true) {
@@ -302,7 +434,10 @@
     normalizeHkTicker,
     formatHkex5DigitCode,
     buildHkexQuoteUrl,
+    buildHkexNewsUrl,
     buildYahooQuoteUrl,
+    countHkTradingDaysBetween,
+    evaluateHkExtraStaleness,
     bsPriceAndGreeks,
     probAbove,
     calcExpectedMove,
@@ -329,6 +464,9 @@
     setHkDataForTest: (d) => {
       HK_DATA = normalizeHkData(d);
     },
+    setHkExtraUniverseForTest: (d) => {
+      HK_EXTRA_UNIVERSE = d && typeof d === "object" ? d : null;
+    },
     setHkModeForTest: (mode) => {
       currentHkMode = mode === "bear" ? "bear" : "long";
     },
@@ -354,8 +492,8 @@
       .toUpperCase()
       .replace(/\s*:\s*/g, ":");
     if (!s) return "";
-    // Reject all-zero HK codes like 0000.HK / HKEX:0000 / 00000
-    if (/^(?:HKEX:)?0+(?:\.HK)?$/.test(s)) return "";
+    // Reject all-zero HK codes like 0000.HK / HKEX:0000 / SEHK:0000 / HKG:0000.HKG
+    if (/^(?:(?:HKEX|SEHK|HKG):)?0+(?:\.HKG?)?$/.test(s)) return "";
     const hkDigits = parseHkCodeNumber(s);
     if (hkDigits) {
       return `HKEX:${hkDigits}`;
@@ -673,6 +811,10 @@
         src.meta && typeof src.meta === "object"
           ? src.meta
           : { tradeDate: "--", scannedCount: 0, hitCount: 0, bearHitCount: 0 },
+      extraUniverseStatus:
+        src.extraUniverseStatus && typeof src.extraUniverseStatus === "object"
+          ? src.extraUniverseStatus
+          : null,
       marketRegime: src.marketRegime && typeof src.marketRegime === "object" ? src.marketRegime : null,
       backtest: src.backtest && typeof src.backtest === "object" ? src.backtest : null,
       bearBacktest: src.bearBacktest && typeof src.bearBacktest === "object" ? src.bearBacktest : null,
@@ -697,12 +839,14 @@
           Pragma: "no-cache",
         },
       };
-      const [usRes, hkRes] = await Promise.allSettled([
+      const [usRes, hkRes, extraRes] = await Promise.allSettled([
         fetch(`data/us_options_data.json?${bust}`, opts).then((r) => (r.ok ? r.json() : null)),
         fetch(`data/hk_breakouts_data.json?${bust}`, opts).then((r) => (r.ok ? r.json() : null)),
+        fetch(`data/hk_extra_universe.json?${bust}`, opts).then((r) => (r.ok ? r.json() : null)),
       ]);
       if (usRes.status === "fulfilled" && usRes.value) DATA = usRes.value;
       if (hkRes.status === "fulfilled" && hkRes.value) HK_DATA = hkRes.value;
+      if (extraRes.status === "fulfilled" && extraRes.value) HK_EXTRA_UNIVERSE = extraRes.value;
     }
 
     DATA = normalizeUsData(DATA);
@@ -1650,6 +1794,30 @@
       });
     }
 
+    const staleBanner = $("hkExtraStaleBanner");
+    if (staleBanner) {
+      const staleInfo = evaluateHkExtraStaleness(HK_DATA, HK_EXTRA_UNIVERSE, 3);
+      if (staleInfo && staleInfo.isStale) {
+        const lagBadge =
+          staleInfo.tradingDaysLag !== null && staleInfo.tradingDaysLag !== undefined
+            ? `滯後 ${staleInfo.tradingDaysLag} 個交易日`
+            : "日期未更新";
+        staleBanner.innerHTML = `
+          <div class="banner-body">
+            <div>
+              <strong>🟡 港股細價副池過期提醒（黃燈 · 不阻斷主池渲染）</strong>
+              <p class="muted" style="margin-top:4px">${esc(staleInfo.warningZh || "港股副池 hk_extra_universe.json 超過 3 個交易日未更新。")}</p>
+            </div>
+            <span class="tag tag-warn hk-stale-pill">⚠️ ${esc(lagBadge)}</span>
+          </div>
+        `;
+        staleBanner.classList.remove("hidden");
+      } else {
+        staleBanner.innerHTML = "";
+        staleBanner.classList.add("hidden");
+      }
+    }
+
     const bearBanner = $("hkBearShadowBanner");
     if (bearBanner) {
       if (currentHkMode === "bear") {
@@ -1712,6 +1880,8 @@
           const cpNum = toFiniteNumber(s.closePos);
           const dispTicker = normalizeHkTicker(s.displayCode || s.ticker) || s.ticker || "--";
           const tvLink = resolveTradingViewLink(s.tvUrl, buildHkTvSymbol(s) || dispTicker);
+          const hkexNewsUrl = isSafeHttpUrl(s.hkexNewsUrl) ? s.hkexNewsUrl : buildHkexNewsUrl(dispTicker);
+          const hkexQuoteUrl = isSafeHttpUrl(s.hkexQuoteUrl) ? s.hkexQuoteUrl : buildHkexQuoteUrl(dispTicker);
 
           return `
             <div class="radar-card">
@@ -1734,6 +1904,8 @@
               </div>
               <div class="rc-actions">
                 <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+                ${hkexNewsUrl ? `<a href="${esc(hkexNewsUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline">🏛️ HKEX 披露易</a>` : ""}
+                ${hkexQuoteUrl ? `<a href="${esc(hkexQuoteUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline">🇭🇰 HKEX 報價</a>` : ""}
               </div>
             </div>
           `;
@@ -1772,6 +1944,14 @@
         if (g && g.settlement_warning) {
           badges.push('<span class="tag tag-warn">🗓️ 接近月結</span>');
         }
+        const chipTags = Array.isArray(s.chipCorpTags) ? s.chipCorpTags.filter((t) => t && typeof t === "object" && t.label) : [];
+        chipTags.forEach((t) => {
+          const toneMap = { bull: "tag-bull", cyan: "tag-cyan", warn: "tag-warn", danger: "tag-danger" };
+          const cls = toneMap[String(t.tone || "").toLowerCase()] || "tag-muted";
+          const dVal = toFiniteNumber(t.delta);
+          const dSuffix = dVal !== null && dVal !== 0 ? ` (${dVal > 0 ? "+" : ""}${Math.round(dVal)})` : "";
+          badges.push(`<span class="tag ${cls}">${esc(t.label)}${esc(dSuffix)}</span>`);
+        });
 
         const avgT20 = toFiniteNumber(s.avgTurnover20d);
         const tToday = toFiniteNumber(s.turnoverToday);
@@ -1779,6 +1959,27 @@
           avgT20 !== null && avgT20 >= 0
             ? `<div style="margin-bottom:4px">💧 近20日均額：<b>${esc(fmtHkTurnover(avgT20))}</b>${s.liquidityLabelZh ? `（${esc(s.liquidityLabelZh)}）` : ""}${tToday !== null && tToday >= 0 ? ` ｜ 當日 <b>${esc(fmtHkTurnover(tToday))}</b>` : ""}</div>`
             : "";
+
+        const chipDetails = [];
+        const ccassTop5 = toFiniteNumber(s.ccassTop5Pct);
+        const ccassDelta = toFiniteNumber(s.ccassTop5Delta5d);
+        if (ccassTop5 !== null) {
+          const dTxt = ccassDelta !== null ? ` (5日 ${ccassDelta >= 0 ? "+" : ""}${ccassDelta.toFixed(2)}%)` : "";
+          chipDetails.push(`CCASS Top5 <b>${ccassTop5.toFixed(1)}%</b>${esc(dTxt)}`);
+        }
+        if (s.corpActionSummary) {
+          chipDetails.push(`財技：<b>${esc(s.corpActionSummary)}</b>`);
+        } else if (s.corpActionStatus) {
+          chipDetails.push(`財技狀態：<b>${esc(s.corpActionStatus)}</b>`);
+        }
+        if (s.sdiSummary && s.sdiStatus && s.sdiStatus !== "NONE") {
+          chipDetails.push(`SDI：<b>${esc(s.sdiSummary)}</b>`);
+        } else if (s.sdiStatus && s.sdiStatus !== "NONE") {
+          chipDetails.push(`SDI：<b>${esc(s.sdiStatus)}</b>`);
+        }
+        const chipLine = chipDetails.length
+          ? `<div class="hk-chip-strip">🏦 ${chipDetails.join(" ｜ ")}</div>`
+          : "";
 
         let optLine = "💡 期權流動性一般，建議以正股操作為主";
         const strikeLow = g ? toFiniteNumber(g.strike_low) : null;
@@ -1798,14 +1999,20 @@
 
         const rsNum = toFiniteNumber(s.rs63dPct);
         const cpNum = toFiniteNumber(s.closePos);
+        const compScore = toFiniteNumber(s.compositeScore);
+        const scoreDelta = toFiniteNumber(s.chipCorpScoreDelta);
         const scoreBadgeText =
-          rsNum !== null
-            ? `RS ${fmtPct(rsNum, 1)}`
-            : cpNum !== null
-              ? `收強 ${Math.round(cpNum * 100)}%`
-              : "--";
+          compScore !== null
+            ? `評分 ${Math.round(compScore)}${scoreDelta !== null && scoreDelta !== 0 ? ` (${scoreDelta > 0 ? "+" : ""}${Math.round(scoreDelta)})` : ""}`
+            : rsNum !== null
+              ? `RS ${fmtPct(rsNum, 1)}`
+              : cpNum !== null
+                ? `收強 ${Math.round(cpNum * 100)}%`
+                : "--";
         const dispTicker = normalizeHkTicker(s.displayCode || s.ticker) || s.ticker || "--";
         const tvLink = resolveTradingViewLink(s.tvUrl, buildHkTvSymbol(s) || dispTicker);
+        const hkexNewsUrl = isSafeHttpUrl(s.hkexNewsUrl) ? s.hkexNewsUrl : buildHkexNewsUrl(dispTicker);
+        const hkexQuoteUrl = isSafeHttpUrl(s.hkexQuoteUrl) ? s.hkexQuoteUrl : buildHkexQuoteUrl(dispTicker);
 
         return `
           <div class="radar-card">
@@ -1817,18 +2024,21 @@
                   <span class="mono text-bull">${fmtPct(s.pctChange)}</span>
                   ${badges.join(" ")}
                 </div>
-                <div class="rc-name">${esc(s.name || "--")} · 收市 ${fmtPrice(s.close, "HK$")} · 量比 ${fmtFixed(s.volRatio, 2, "x")}</div>
+                <div class="rc-name">${esc(s.name || "--")} · 收市 ${fmtPrice(s.close, "HK$")} · 量比 ${fmtFixed(s.volRatio, 2, "x")}${rsNum !== null ? ` · RS ${fmtPct(rsNum, 1)}` : ""}</div>
               </div>
               <span class="rc-score mono">${scoreBadgeText}</span>
             </div>
             <div class="rc-contract-box mono">
               <div style="margin-bottom:4px">🛡️ ATR 止損參考：<b>${esc(stopText)}</b> ｜ HV20：<b>${fmtFixed(s.hv20Pct, 1, "%")}</b> ｜ 距EMA50 <b>${fmtPct(s.ema50ExtPct, 1)}</b></div>
               ${turnoverLine}
+              ${chipLine}
               <div>${optLine}</div>
               ${settlementLine}
             </div>
             <div class="rc-actions">
               <a href="${esc(tvLink.href)}" data-tv-symbol="${esc(tvLink.symbol)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">📈 TradingView 圖表</a>
+              ${hkexNewsUrl ? `<a href="${esc(hkexNewsUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline">🏛️ HKEX 披露易</a>` : ""}
+              ${hkexQuoteUrl ? `<a href="${esc(hkexQuoteUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline">🇭🇰 HKEX 報價</a>` : ""}
             </div>
           </div>
         `;

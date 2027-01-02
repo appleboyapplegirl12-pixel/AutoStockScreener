@@ -8,11 +8,12 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="QuantWarRoom" />
   <title>港美股量化選股與期權戰情室｜Options & Breakout War Room</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%23060a13'/%3E%3Crect x='4' y='4' width='56' height='56' rx='13' fill='url(%23g)' opacity='0.18' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M36 12L18 35h13l-3 17 18-23H33l3-17z' fill='%2338bdf8'/%3E%3C/svg%3E" />
   <meta name="description" content="全自動港美股五維量價共振選股、美股期權異動大單、IV/HV貴平、財報IV Crush防雷、Call/Put Wall、垂直價差損益模擬與2年歷史回測戰情室。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -273,6 +274,7 @@
           <button class="filter-pill" data-hk-mode="bear">🐻 做淡破位 · 影子觀察模式 (<span id="hkBearCount">0</span>)</button>
         </div>
       </div>
+      <div id="hkExtraStaleBanner" class="card banner-warn hidden" style="margin-bottom:16px"></div>
       <div id="hkBearShadowBanner" class="card banner-warn hidden" style="margin-bottom:16px"></div>
       <div id="hkCardsGrid" class="radar-grid"></div>
     </section>
@@ -485,6 +487,6 @@
   <!-- 優先載入本地／靜態快照 JS（支援雙擊 file:// 與 GitHub Pages HTTPS 雙環境） -->
   <script src="data/us_options_data.js"></script>
   <script src="data/hk_breakouts_data.js"></script>
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

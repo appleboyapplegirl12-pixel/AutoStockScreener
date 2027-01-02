@@ -1,5 +1,17 @@
 {
   "_comment": "可選本地補充港股清單（與 HK_MAJOR_STOCKS 及 Wikipedia 恒指成份股合併去重）",
+  "_syncMeta": {
+    "sourceFile": "latest.json",
+    "syncedAtHKT": "2027-01-02 23:29 HKT",
+    "maxItems": 50,
+    "minTurnoverM": 2.0,
+    "totalCount": 5,
+    "addedFromRadar": 0,
+    "excludedRiskCount": 0,
+    "filteredLowTurnoverCount": 0,
+    "sourceScanDate": "2026-12-28",
+    "sourceUpdatedAt": "2026-12-28 21:14 HKT"
+  },
   "stocks": {
     "0992.HK": {
       "name": "聯想集團",
@@ -15,6 +27,34 @@
       "name": "京東健康",
       "sector": "醫療健康",
       "stockConnect": true
+    },
+    "2535.HK": {
+      "name": "泓基集团",
+      "sector": "細價股雷達",
+      "stockConnect": false,
+      "ccassTop5Pct": 74.11,
+      "ccassTop10Pct": 85.74,
+      "ccassTop5Delta5d": 0.04,
+      "corpActionStatus": "NORMAL",
+      "corpActionSummary": "正常（近24個月無合股/供股紀錄）",
+      "sdiSummary": "近30日無異動",
+      "turnoverM": 4.5,
+      "radarPriorityScore": 40.0,
+      "sdiStatus": "NONE"
+    },
+    "8450.HK": {
+      "name": "钜京控股",
+      "sector": "細價股雷達",
+      "stockConnect": false,
+      "ccassTop5Pct": 40.5,
+      "ccassTop10Pct": 42.89,
+      "ccassTop5Delta5d": 0.02,
+      "corpActionStatus": "NORMAL",
+      "corpActionSummary": "正常（近24個月無合股/供股紀錄）",
+      "sdiSummary": "近30日無異動",
+      "turnoverM": 2.23,
+      "radarPriorityScore": 40.0,
+      "sdiStatus": "NONE"
     }
   }
 }

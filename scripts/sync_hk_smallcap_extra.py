@@ -26,14 +26,42 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_PATH = REPO_ROOT / "docs" / "data" / "hk_extra_universe.json"
 
 DEFAULT_INPUT_CANDIDATES: Tuple[Path, ...] = (
+    REPO_ROOT.parent / "HKSmallCapRadar" / "docs" / "data" / "latest.json",
     REPO_ROOT.parent / "HKSmallCapRadar" / "docs" / "data" / "hk_smallcap_data.json",
     REPO_ROOT.parent / "HKSmallCapRadar" / "docs" / "data" / "hk_smallcap_candidates.json",
+    REPO_ROOT.parent / "HKSmallCapRadar" / "data" / "latest.json",
     REPO_ROOT.parent / "HKSmallCapRadar" / "data" / "hk_smallcap_data.json",
     REPO_ROOT.parent / "HKSmallCapRadar" / "output" / "hk_smallcap_data.json",
     REPO_ROOT.parent / "HKSmallCapRadar" / "docs" / "data" / "hk_smallcap_data.csv",
     REPO_ROOT.parent / "HKSmallCapRadar" / "data" / "hk_smallcap_data.csv",
     REPO_ROOT / "docs" / "data" / "hk_smallcap_data.json",
 )
+
+DEFAULT_MIN_TURNOVER_M = 2.0  # 保守預設 HK$200萬（缺數據時不誤殺）
+
+VALID_CORP_ACTION_STATUSES = {
+    "NORMAL",
+    "DRIED_UP_LAUNCH",
+    "HIGH_RISK_ONGOING",
+    "FREQUENT_DILUTION",
+    "EXCLUDE_SERIAL_DILUTER",
+}
+
+VALID_SDI_STATUSES = {
+    "NONE",
+    "INSIDER_BUYING",
+    "INSIDER_SELLING",
+}
+
+CSV_CODE_HEADER_KEYS = {
+    "ticker",
+    "symbol",
+    "code",
+    "stock_code",
+    "stockcode",
+    "hk_code",
+    "displaycode",
+}
 
 DEFAULT_PRESERVED_STOCKS: Dict[str, Dict[str, Any]] = {
     "0992.HK": {
@@ -152,6 +180,184 @@ def _parse_finite_float(val: Any) -> Optional[float]:
     return None
 
 
+def _parse_bounded_float(
+    val: Any,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    ndigits: int = 2,
+) -> Optional[float]:
+    num = _parse_finite_float(val)
+    if num is None:
+        return None
+    if min_val is not None and num < min_val:
+        return None
+    if max_val is not None and num > max_val:
+        return None
+    return round(num, ndigits)
+
+
+def _normalize_iso_date_str(val: Any) -> Optional[str]:
+    text = _clean_text(val)
+    if not text:
+        return None
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if not m:
+        return None
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return dt.strftime("%Y-%m-%d")
+
+
+def _normalize_corp_action_status(val: Any) -> Optional[str]:
+    text = _clean_text(val).upper()
+    if not text:
+        return None
+    if text in VALID_CORP_ACTION_STATUSES:
+        return text
+    if "DRIED" in text or "DRY" in text:
+        return "DRIED_UP_LAUNCH"
+    if "SERIAL" in text or "DILUTER" in text:
+        return "EXCLUDE_SERIAL_DILUTER"
+    if "FREQUENT" in text or "DILUT" in text:
+        return "FREQUENT_DILUTION"
+    if "ONGOING" in text or "HIGH_RISK" in text:
+        return "HIGH_RISK_ONGOING"
+    if text in {"CLEAN", "OK", "NONE"}:
+        return "NORMAL"
+    return None
+
+
+def _normalize_sdi_status(val: Any) -> Optional[str]:
+    if isinstance(val, str) and val.strip().upper() == "NONE":
+        return "NONE"
+    text = _clean_text(val).upper()
+    if not text:
+        return None
+    if text in VALID_SDI_STATUSES:
+        return text
+    if "BUY" in text or "INCREASE" in text or "增持" in text:
+        return "INSIDER_BUYING"
+    if "SELL" in text or "REDUCE" in text or "減持" in text:
+        return "INSIDER_SELLING"
+    if text in {"NEUTRAL", "NO_CHANGE"}:
+        return "NONE"
+    return None
+
+
+def _extract_turnover_m(record: Dict[str, Any]) -> Optional[float]:
+    for key in ("turnover_m", "turnoverM", "avgTurnover20dM", "avg_turnover_20d_m"):
+        if key in record:
+            val = _parse_bounded_float(record.get(key), min_val=0.0, ndigits=2)
+            if val is not None:
+                return val
+    for key in ("turnover", "avgTurnover20d", "avg_turnover_20d", "turnoverToday", "turnover_today"):
+        if key in record:
+            raw_hkd = _parse_finite_float(record.get(key))
+            if raw_hkd is not None and raw_hkd >= 0.0:
+                return round(raw_hkd / 1_000_000.0, 2)
+    return None
+
+
+def _extract_clean_tags(raw: Any) -> List[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    for item in raw:
+        cleaned = _clean_text(item)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _extract_optional_radar_fields(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract optional CCASS / corporate-action / SDI / turnover fields with None fallback (no fabrication)."""
+    out: Dict[str, Any] = {}
+
+    top5 = None
+    for k in ("ccassTop5Pct", "ccass_top5_pct", "top5_pct", "top5Pct"):
+        if k in record:
+            top5 = _parse_bounded_float(record.get(k), min_val=0.0, max_val=100.0, ndigits=2)
+            if top5 is not None:
+                break
+    if top5 is not None:
+        out["ccassTop5Pct"] = top5
+
+    top10 = None
+    for k in ("ccassTop10Pct", "ccass_top10_pct", "top10_pct", "top10Pct"):
+        if k in record:
+            top10 = _parse_bounded_float(record.get(k), min_val=0.0, max_val=100.0, ndigits=2)
+            if top10 is not None:
+                break
+    if top10 is not None:
+        out["ccassTop10Pct"] = top10
+
+    delta5d = None
+    for k in ("ccassTop5Delta5d", "ccass_top5_delta_5d", "top5_delta_5d", "top5Delta5d"):
+        if k in record:
+            delta5d = _parse_bounded_float(record.get(k), min_val=-100.0, max_val=100.0, ndigits=2)
+            if delta5d is not None:
+                break
+    if delta5d is not None:
+        out["ccassTop5Delta5d"] = delta5d
+
+    corp_status = None
+    for k in ("corpActionStatus", "corp_action_status"):
+        if k in record:
+            corp_status = _normalize_corp_action_status(record.get(k))
+            if corp_status is not None:
+                break
+    if corp_status is not None:
+        out["corpActionStatus"] = corp_status
+
+    corp_summary = ""
+    for k in ("corpActionSummary", "corp_action_summary"):
+        if k in record:
+            corp_summary = _clean_text(record.get(k))
+            if corp_summary:
+                break
+    if corp_summary:
+        out["corpActionSummary"] = corp_summary
+
+    sdi_status = None
+    for k in ("sdiStatus", "sdi_status"):
+        if k in record:
+            sdi_status = _normalize_sdi_status(record.get(k))
+            if sdi_status is not None:
+                break
+    if sdi_status is not None:
+        out["sdiStatus"] = sdi_status
+
+    sdi_summary = ""
+    for k in ("sdiSummary", "sdi_summary"):
+        if k in record:
+            sdi_summary = _clean_text(record.get(k))
+            if sdi_summary:
+                break
+    if sdi_summary:
+        out["sdiSummary"] = sdi_summary
+
+    turnover_m = _extract_turnover_m(record)
+    if turnover_m is not None:
+        out["turnoverM"] = turnover_m
+
+    prio = None
+    for k in ("radarPriorityScore", "priority_score", "priorityScore"):
+        if k in record:
+            prio = _parse_bounded_float(record.get(k), min_val=0.0, max_val=100.0, ndigits=1)
+            if prio is not None:
+                break
+    if prio is not None:
+        out["radarPriorityScore"] = prio
+
+    tags = _extract_clean_tags(record.get("radarTags") if "radarTags" in record else record.get("tags"))
+    if tags:
+        out["radarTags"] = tags
+
+    return out
+
+
 def sanitize_stop_loss_pct(
     raw_pct: Any = None,
     close: Any = None,
@@ -246,6 +452,12 @@ def is_excluded_record(record: Dict[str, Any]) -> Tuple[bool, str]:
         if key in record and _is_truthy_flag(record.get(key)):
             return True, f"flag:{key}"
 
+    corp_status = _normalize_corp_action_status(
+        record.get("corp_action_status") if "corp_action_status" in record else record.get("corpActionStatus")
+    )
+    if corp_status == "EXCLUDE_SERIAL_DILUTER":
+        return True, "corp_action:EXCLUDE_SERIAL_DILUTER"
+
     chunks: List[str] = []
     for key in TEXT_INSPECT_KEYS:
         if key in record and record.get(key) is not None:
@@ -317,26 +529,84 @@ def _extract_records_from_json(raw: Any) -> List[Dict[str, Any]]:
     return records
 
 
-def load_smallcap_records(input_path: Path) -> List[Dict[str, Any]]:
-    """Load candidate records from either a JSON or CSV HKSmallCapRadar export."""
+def _extract_source_meta_from_json(raw: Any) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {}
+    if not isinstance(raw, dict):
+        return meta
+    for k in ("scan_date", "scanDate", "trade_date", "tradeDate", "date"):
+        d = _normalize_iso_date_str(raw.get(k))
+        if d:
+            meta["sourceScanDate"] = d
+            break
+    for k in ("updated_at", "updatedAt", "generatedAtHKT", "syncedAtHKT"):
+        txt = _clean_text(raw.get(k))
+        if txt:
+            meta["sourceUpdatedAt"] = txt
+            if "sourceScanDate" not in meta:
+                d = _normalize_iso_date_str(txt)
+                if d:
+                    meta["sourceScanDate"] = d
+            break
+    nested_meta = raw.get("_syncMeta") or raw.get("meta")
+    if isinstance(nested_meta, dict):
+        if "sourceScanDate" not in meta:
+            for k in ("sourceScanDate", "scan_date", "tradeDate", "trade_date", "syncedAtHKT"):
+                d = _normalize_iso_date_str(nested_meta.get(k))
+                if d:
+                    meta["sourceScanDate"] = d
+                    break
+        if "sourceUpdatedAt" not in meta:
+            for k in ("sourceUpdatedAt", "updated_at", "generatedAtHKT", "syncedAtHKT"):
+                txt = _clean_text(nested_meta.get(k))
+                if txt:
+                    meta["sourceUpdatedAt"] = txt
+                    break
+    return meta
+
+
+def _parse_csv_records_strict(input_path: Path) -> List[Dict[str, Any]]:
+    with input_path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames or []
+        norm_headers = {str(h).strip().lower() for h in fieldnames if h is not None}
+        if not (norm_headers & CSV_CODE_HEADER_KEYS):
+            raise ValueError(f"CSV 缺少股票代碼欄位 ({fieldnames})")
+        return [dict(row) for row in reader if row and any(str(v or "").strip() for v in row.values())]
+
+
+def load_smallcap_payload(input_path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Load candidate records and source metadata from a JSON or CSV HKSmallCapRadar export.
+
+    Raises ValueError on empty, corrupt JSON, or structurally invalid input so callers can
+    safely preserve the existing secondary-pool file without overwriting it.
+    """
     suffix = input_path.suffix.lower()
     if suffix == ".csv":
-        with input_path.open("r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            return [dict(row) for row in reader if row]
+        return _parse_csv_records_strict(input_path), {}
 
-    with input_path.open("r", encoding="utf-8-sig") as f:
-        text = f.read().strip()
+    text = input_path.read_text(encoding="utf-8-sig").strip()
     if not text:
-        return []
+        raise ValueError(f"輸入檔為空：{input_path}")
+
     try:
         parsed = json.loads(text)
-        return _extract_records_from_json(parsed)
-    except json.JSONDecodeError:
-        # Fallback: try parsing as CSV if extension wasn't .csv
-        with input_path.open("r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            return [dict(row) for row in reader if row]
+    except json.JSONDecodeError as exc:
+        if suffix == ".json":
+            raise ValueError(f"JSON 格式損毀：{exc}") from exc
+        return _parse_csv_records_strict(input_path), {}
+
+    if not isinstance(parsed, (dict, list)):
+        raise ValueError(f"JSON 頂層結構無效：{type(parsed).__name__}")
+
+    records = _extract_records_from_json(parsed)
+    source_meta = _extract_source_meta_from_json(parsed)
+    return records, source_meta
+
+
+def load_smallcap_records(input_path: Path) -> List[Dict[str, Any]]:
+    """Load candidate records from either a JSON or CSV HKSmallCapRadar export."""
+    records, _ = load_smallcap_payload(input_path)
+    return records
 
 
 def _extract_code_and_meta(record: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -388,6 +658,7 @@ def _extract_code_and_meta(record: Dict[str, Any]) -> Tuple[Optional[str], Dict[
     }
     if safe_sl_pct is not None:
         meta["stopLossPct"] = safe_sl_pct
+    meta.update(_extract_optional_radar_fields(record))
     return norm, meta
 
 
@@ -426,6 +697,7 @@ def _load_existing_extra_universe(output_path: Path) -> Tuple[str, Dict[str, Dic
                         )
                         if safe_sl_pct is not None:
                             entry["stopLossPct"] = safe_sl_pct
+                        entry.update(_extract_optional_radar_fields(rec))
                         existing[norm] = entry
                     elif isinstance(raw_val, str):
                         excluded, _ = is_excluded_record({"name": raw_val})
@@ -445,6 +717,7 @@ def sync_hk_smallcap_extra(
     input_path: Optional[str] = None,
     output_path: Optional[str] = None,
     max_items: int = 50,
+    min_turnover_m: Optional[float] = DEFAULT_MIN_TURNOVER_M,
 ) -> Dict[str, Any]:
     """Synchronize HKSmallCapRadar candidates into docs/data/hk_extra_universe.json."""
     resolved_input = _resolve_input_path(input_path)
@@ -459,11 +732,35 @@ def sync_hk_smallcap_extra(
             "totalCount": 0,
             "addedCount": 0,
             "excludedCount": 0,
+            "filteredLowTurnoverCount": 0,
         }
 
-    records = load_smallcap_records(resolved_input)
+    try:
+        records, source_meta = load_smallcap_payload(resolved_input)
+    except Exception as exc:
+        print(
+            f"[sync_hk_smallcap_extra] 輸入檔 {resolved_input} 損毀或格式無效，保留既有 {out_path} 不覆寫：{exc}",
+            file=sys.stderr,
+        )
+        return {
+            "skipped": True,
+            "reason": "corrupt_input",
+            "error": str(exc),
+            "inputPath": str(resolved_input),
+            "outputPath": str(out_path),
+            "totalCount": 0,
+            "addedCount": 0,
+            "excludedCount": 0,
+            "filteredLowTurnoverCount": 0,
+        }
+
     comment, existing_stocks = _load_existing_extra_universe(out_path)
     cap = max(len(DEFAULT_PRESERVED_STOCKS), int(max_items))
+    turnover_floor_m = (
+        float(min_turnover_m)
+        if (min_turnover_m is not None and math.isfinite(float(min_turnover_m)) and float(min_turnover_m) > 0)
+        else None
+    )
 
     # 1. Always preserve core default stocks first (0992.HK, 1024.HK, 6618.HK)
     merged: Dict[str, Dict[str, Any]] = {
@@ -482,6 +779,7 @@ def sync_hk_smallcap_extra(
     added_count = 0
     excluded_count = 0
     invalid_count = 0
+    low_turnover_count = 0
 
     for rec in records:
         excluded, _ = is_excluded_record(rec)
@@ -495,43 +793,89 @@ def sync_hk_smallcap_extra(
         if not norm:
             invalid_count += 1
             continue
+
+        # 細價股流動性門檻（缺值時不誤殺，僅過濾明確低於門檻之低流動性假量股）
+        rec_turnover_m = meta.get("turnoverM")
+        if (
+            turnover_floor_m is not None
+            and norm not in DEFAULT_PRESERVED_STOCKS
+            and isinstance(rec_turnover_m, (int, float))
+            and not isinstance(rec_turnover_m, bool)
+            and math.isfinite(rec_turnover_m)
+            and rec_turnover_m < turnover_floor_m
+        ):
+            low_turnover_count += 1
+            continue
+
         if norm in merged:
-            # Keep existing entry deduplicated; enrich missing name only
+            # Keep existing entry deduplicated; enrich missing name & refresh radar metadata
             if merged[norm].get("name") == norm and meta.get("name") and meta["name"] != norm:
                 merged[norm]["name"] = meta["name"]
             if "stopLossPct" in meta:
                 merged[norm]["stopLossPct"] = meta["stopLossPct"]
+            for opt_key in (
+                "ccassTop5Pct",
+                "ccassTop10Pct",
+                "ccassTop5Delta5d",
+                "corpActionStatus",
+                "corpActionSummary",
+                "sdiStatus",
+                "sdiSummary",
+                "turnoverM",
+                "radarPriorityScore",
+                "radarTags",
+            ):
+                if opt_key in meta:
+                    merged[norm][opt_key] = meta[opt_key]
             continue
         if len(merged) >= cap:
             continue
         merged[norm] = meta
         added_count += 1
 
+    sync_meta: Dict[str, Any] = {
+        "sourceFile": resolved_input.name,
+        "syncedAtHKT": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
+        "maxItems": cap,
+        "minTurnoverM": turnover_floor_m,
+        "totalCount": len(merged),
+        "addedFromRadar": added_count,
+        "excludedRiskCount": excluded_count,
+        "filteredLowTurnoverCount": low_turnover_count,
+    }
+    if source_meta.get("sourceScanDate"):
+        sync_meta["sourceScanDate"] = source_meta["sourceScanDate"]
+    if source_meta.get("sourceUpdatedAt"):
+        sync_meta["sourceUpdatedAt"] = source_meta["sourceUpdatedAt"]
+
     payload = {
         "_comment": comment,
-        "_syncMeta": {
-            "sourceFile": resolved_input.name,
-            "syncedAtHKT": datetime.now(HKT).strftime("%Y-%m-%d %H:%M HKT"),
-            "maxItems": cap,
-            "totalCount": len(merged),
-            "addedFromRadar": added_count,
-            "excludedRiskCount": excluded_count,
-        },
+        "_syncMeta": sync_meta,
         "stocks": merged,
     }
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_text(serialized, encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
     return {
         "skipped": False,
         "inputPath": str(resolved_input),
         "outputPath": str(out_path),
+        "sourceScanDate": sync_meta.get("sourceScanDate"),
         "totalCount": len(merged),
         "addedCount": added_count,
         "excludedCount": excluded_count,
+        "filteredLowTurnoverCount": low_turnover_count,
         "invalidCount": invalid_count,
     }
 
@@ -544,7 +888,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         "--input",
         type=str,
         default=None,
-        help="HKSmallCapRadar 輸出檔路徑（JSON 或 CSV）；留空則自動搜尋常見相對路徑",
+        help="HKSmallCapRadar 輸出檔路徑（JSON 或 CSV）；留空則自動搜尋常見相對路徑（優先 latest.json）",
     )
     parser.add_argument(
         "--output",
@@ -558,6 +902,12 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         default=50,
         help="副池股票總上限（預設 50 隻，恆定保留 0992.HK、1024.HK、6618.HK）",
     )
+    parser.add_argument(
+        "--min-turnover-m",
+        type=float,
+        default=DEFAULT_MIN_TURNOVER_M,
+        help="港股細價股最小成交額門檻（百萬港元，預設 2.0；設 0 停用；缺值不誤殺）",
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -568,18 +918,23 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             input_path=args.input,
             output_path=args.output,
             max_items=args.max_items,
+            min_turnover_m=args.min_turnover_m,
         )
     except Exception as exc:
         print(f"[sync_hk_smallcap_extra] 同步過程發生非致命錯誤，已安全略過：{exc}", file=sys.stderr)
         return 0
 
     if res.get("skipped"):
-        print("[sync_hk_smallcap_extra] 未找到 HKSmallCapRadar 輸出檔，已安全略過同步（exit 0）。")
+        reason = res.get("reason") or "unknown"
+        if reason == "corrupt_input":
+            print("[sync_hk_smallcap_extra] 來源檔案損毀或無法解析，已保留既有副池檔案（exit 0）。")
+        else:
+            print("[sync_hk_smallcap_extra] 未找到 HKSmallCapRadar 輸出檔，已安全略過同步（exit 0）。")
         return 0
 
     print(
         f"[sync_hk_smallcap_extra] 已同步 {res['inputPath']} -> {res['outputPath']} "
-        f"（總數 {res['totalCount']} 隻｜新增 {res['addedCount']} 隻｜過濾風險/停牌 {res['excludedCount']} 隻）"
+        f"（總數 {res['totalCount']} 隻｜新增 {res['addedCount']} 隻｜過濾風險/停牌 {res['excludedCount']} 隻｜過濾低流動性 {res['filteredLowTurnoverCount']} 隻）"
     )
     return 0
 

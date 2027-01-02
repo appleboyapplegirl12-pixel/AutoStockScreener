@@ -16,7 +16,7 @@ import argparse
 import calendar
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone, timedelta
 import html
 import json
@@ -28,7 +28,8 @@ import re
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 import numpy as np
@@ -443,6 +444,7 @@ EXCHANGE_TO_TV: Dict[str, str] = {
     "PCX": "NYSEARCA",
     "BTS": "CBOE",
     "HKG": "HKEX",
+    "SEHK": "HKEX",
     "HKEX": "HKEX",
 }
 
@@ -499,10 +501,31 @@ DEFAULT_HK_EXTRA_UNIVERSE_PATH = os.path.join(
 )
 HK_LIQUIDITY_HIGH_HKD = 50_000_000.0
 HK_LIQUIDITY_MEDIUM_HKD = 10_000_000.0
+HK_SMALLCAP_DEFAULT_MIN_TURNOVER_HKD = 2_000_000.0
+HK_EXTRA_MAX_STALE_TRADING_DAYS = 3
+HK_FIXED_HOLIDAYS_MD: Set[Tuple[int, int]] = {(1, 1), (12, 25), (12, 26)}
 HK_SETTLEMENT_WARN_DAYS = 5
 HK_MAX_STOP_LOSS_PCT = 50.0
 HK_BEAR_MIN_VOL_RATIO = 1.3
 HK_BEAR_MIN_AVG_TURNOVER_HKD = 20_000_000.0
+
+_HK_VALID_CORP_ACTION_STATUSES = {
+    "NORMAL",
+    "DRIED_UP_LAUNCH",
+    "HIGH_RISK_ONGOING",
+    "FREQUENT_DILUTION",
+    "EXCLUDE_SERIAL_DILUTER",
+}
+_HK_DILUTION_RISK_STATUSES = {
+    "HIGH_RISK_ONGOING",
+    "FREQUENT_DILUTION",
+    "EXCLUDE_SERIAL_DILUTER",
+}
+_HK_VALID_SDI_STATUSES = {
+    "NONE",
+    "INSIDER_BUYING",
+    "INSIDER_SELLING",
+}
 
 _HK_EXTRA_SUSPENSION_KEYS: Tuple[str, ...] = (
     "suspended",
@@ -582,6 +605,18 @@ class StockCandidate:
     liquidity_tier: Optional[str] = None
     liquidity_label_zh: Optional[str] = None
     passes_liquidity: bool = True
+    from_extra_pool: bool = False
+    base_score: Optional[int] = None
+    chip_corp_score_delta: int = 0
+    composite_score: Optional[int] = None
+    ccass_top5_pct: Optional[float] = None
+    ccass_top10_pct: Optional[float] = None
+    ccass_top5_delta_5d: Optional[float] = None
+    corp_action_status: Optional[str] = None
+    corp_action_summary: Optional[str] = None
+    sdi_status: Optional[str] = None
+    sdi_summary: Optional[str] = None
+    chip_corp_tags: List[Dict[str, object]] = field(default_factory=list)
 
 
 @dataclass
@@ -734,7 +769,7 @@ def _is_hk_extra_risk_entry(entry: object) -> bool:
 
 
 def _normalize_hk_ticker(raw: object) -> Optional[str]:
-    """將各類港股代碼格式（如 700、0700.HK、HKEX:00700）標準化為 Yahoo Finance 格式（0700.HK）。"""
+    """將各類港股代碼格式（如 700、0700.HK、HKEX:00700、SEHK:0700、HKG:9988.HKG）標準化為 Yahoo Finance 格式（0700.HK）。"""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, int):
@@ -747,7 +782,7 @@ def _normalize_hk_ticker(raw: object) -> Optional[str]:
         text = str(raw).strip().upper()
     if not text:
         return None
-    match = re.fullmatch(r"(?:(?:HKEX|SEHK|HKG):\s*)?0*(\d{1,5})(?:\.HKG?)?", text)
+    match = re.fullmatch(r"(?:(?:HKEX|SEHK|HKG)\s*:\s*)?0*(\d{1,5})(?:\.HKG?)?", text)
     if not match:
         return None
     num = int(match.group(1))
@@ -756,15 +791,203 @@ def _normalize_hk_ticker(raw: object) -> Optional[str]:
     return f"{num:04d}.HK"
 
 
-def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> Dict[str, str]:
-    """
-    讀取可選的港股本地補充清單 JSON（預設 docs/data/hk_extra_universe.json）。
-    支援格式：
-    - {"0011.HK": "恒生銀行", "700": "騰訊"}
-    - {"stocks": ...} / {"tickers": ...} / {"items": ...} / {"universe": ...} / {"candidates": ...}
-    - ["0011.HK", "9992"]
-    - [{"ticker": "0011.HK", "name": "恒生銀行"}, {"code": "9992", "name": "泡泡瑪特"}]
-    """
+def _parse_hk_code_digits(raw: object) -> Optional[str]:
+    """解析港股代號為去前導零之純數字字串（如 SEHK:00700 -> '700'），供 TradingView / HKEX 連結共用。"""
+    norm = _normalize_hk_ticker(raw)
+    if not norm:
+        return None
+    digits = norm[:-3].lstrip("0")
+    return digits or None
+
+
+def build_hkex_quote_url(ticker: object) -> str:
+    """建立安全編碼之港交所即時報價頁面 URL。"""
+    digits = _parse_hk_code_digits(ticker)
+    if not digits:
+        return ""
+    return f"https://www.hkex.com.hk/Market-Data/Securities-Prices/Equities/Equities-Quote?sym={quote(digits, safe='')}&sc_lang=zh-HK"
+
+
+def build_hkex_news_url(ticker: object) -> str:
+    """建立安全編碼之 HKEXnews 披露易公司公告查詢 URL（5 位數代號）。"""
+    digits = _parse_hk_code_digits(ticker)
+    if not digits:
+        return ""
+    code5 = digits.zfill(5)
+    return f"https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode={quote(code5, safe='')}"
+
+
+def _parse_optional_bounded_float(
+    val: object,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    ndigits: int = 2,
+) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    num: Optional[float] = None
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        s = val.strip().rstrip("%").strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+        except ValueError:
+            return None
+    if num is None or not math.isfinite(num):
+        return None
+    if min_val is not None and num < min_val:
+        return None
+    if max_val is not None and num > max_val:
+        return None
+    return round(num, ndigits)
+
+
+def _normalize_hk_corp_action_status(val: object) -> Optional[str]:
+    text = _clean_hk_text(val).upper()
+    if not text:
+        return None
+    if text in _HK_VALID_CORP_ACTION_STATUSES:
+        return text
+    if "DRIED" in text or "DRY" in text:
+        return "DRIED_UP_LAUNCH"
+    if "SERIAL" in text or "DILUTER" in text:
+        return "EXCLUDE_SERIAL_DILUTER"
+    if "FREQUENT" in text or "DILUT" in text:
+        return "FREQUENT_DILUTION"
+    if "ONGOING" in text or "HIGH_RISK" in text:
+        return "HIGH_RISK_ONGOING"
+    if text in {"CLEAN", "OK"}:
+        return "NORMAL"
+    return None
+
+
+def _normalize_hk_sdi_status(val: object) -> Optional[str]:
+    if isinstance(val, str) and val.strip().upper() == "NONE":
+        return "NONE"
+    text = _clean_hk_text(val).upper()
+    if not text:
+        return None
+    if text in _HK_VALID_SDI_STATUSES:
+        return text
+    if "BUY" in text or "INCREASE" in text or "增持" in text:
+        return "INSIDER_BUYING"
+    if "SELL" in text or "REDUCE" in text or "減持" in text:
+        return "INSIDER_SELLING"
+    if text in {"NEUTRAL", "NO_CHANGE"}:
+        return "NONE"
+    return None
+
+
+def _extract_hk_extra_stock_metadata(raw_val: object) -> Dict[str, object]:
+    """安全提取副池單股的 CCASS / 披露易財技 / SDI 欄位，缺值一律 fallback 為 None，絕不造假。"""
+    if not isinstance(raw_val, dict):
+        return {
+            "name": _clean_hk_text(raw_val),
+            "ccassTop5Pct": None,
+            "ccassTop10Pct": None,
+            "ccassTop5Delta5d": None,
+            "corpActionStatus": None,
+            "corpActionSummary": None,
+            "sdiStatus": None,
+            "sdiSummary": None,
+            "turnoverM": None,
+            "radarPriorityScore": None,
+            "radarTags": [],
+        }
+
+    top5 = None
+    for k in ("ccassTop5Pct", "ccass_top5_pct", "top5_pct", "top5Pct"):
+        if k in raw_val:
+            top5 = _parse_optional_bounded_float(raw_val.get(k), 0.0, 100.0, 2)
+            if top5 is not None:
+                break
+
+    top10 = None
+    for k in ("ccassTop10Pct", "ccass_top10_pct", "top10_pct", "top10Pct"):
+        if k in raw_val:
+            top10 = _parse_optional_bounded_float(raw_val.get(k), 0.0, 100.0, 2)
+            if top10 is not None:
+                break
+
+    delta5d = None
+    for k in ("ccassTop5Delta5d", "ccass_top5_delta_5d", "top5_delta_5d", "top5Delta5d"):
+        if k in raw_val:
+            delta5d = _parse_optional_bounded_float(raw_val.get(k), -100.0, 100.0, 2)
+            if delta5d is not None:
+                break
+
+    corp_status = None
+    for k in ("corpActionStatus", "corp_action_status"):
+        if k in raw_val:
+            corp_status = _normalize_hk_corp_action_status(raw_val.get(k))
+            if corp_status is not None:
+                break
+
+    corp_summary = None
+    for k in ("corpActionSummary", "corp_action_summary"):
+        if k in raw_val:
+            cleaned = _clean_hk_text(raw_val.get(k))
+            if cleaned:
+                corp_summary = cleaned
+                break
+
+    sdi_status = None
+    for k in ("sdiStatus", "sdi_status"):
+        if k in raw_val:
+            sdi_status = _normalize_hk_sdi_status(raw_val.get(k))
+            if sdi_status is not None:
+                break
+
+    sdi_summary = None
+    for k in ("sdiSummary", "sdi_summary"):
+        if k in raw_val:
+            cleaned = _clean_hk_text(raw_val.get(k))
+            if cleaned:
+                sdi_summary = cleaned
+                break
+
+    turnover_m = None
+    for k in ("turnoverM", "turnover_m", "avgTurnover20dM"):
+        if k in raw_val:
+            turnover_m = _parse_optional_bounded_float(raw_val.get(k), 0.0, None, 2)
+            if turnover_m is not None:
+                break
+
+    prio = None
+    for k in ("radarPriorityScore", "priority_score", "priorityScore"):
+        if k in raw_val:
+            prio = _parse_optional_bounded_float(raw_val.get(k), 0.0, 100.0, 1)
+            if prio is not None:
+                break
+
+    raw_tags = raw_val.get("radarTags") if "radarTags" in raw_val else raw_val.get("tags")
+    clean_tags: List[str] = []
+    if isinstance(raw_tags, (list, tuple)):
+        for t in raw_tags:
+            ct = _clean_hk_text(t)
+            if ct and ct not in clean_tags:
+                clean_tags.append(ct)
+
+    return {
+        "name": _clean_hk_text(raw_val.get("name")) or _clean_hk_text(raw_val.get("company")),
+        "ccassTop5Pct": top5,
+        "ccassTop10Pct": top10,
+        "ccassTop5Delta5d": delta5d,
+        "corpActionStatus": corp_status,
+        "corpActionSummary": corp_summary,
+        "sdiStatus": sdi_status,
+        "sdiSummary": sdi_summary,
+        "turnoverM": turnover_m,
+        "radarPriorityScore": prio,
+        "radarTags": clean_tags,
+    }
+
+
+def _load_local_hk_extra_metadata(extra_universe_path: Optional[str] = None) -> Dict[str, Dict[str, object]]:
+    """讀取港股本地副池完整中繼資料（含 CCASS / 披露易財技 / SDI），缺值安全 fallback 為 None。"""
     resolved_path = (
         extra_universe_path
         if extra_universe_path is not None
@@ -791,7 +1014,7 @@ def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> 
                     raw_data = raw_data[nested_key]
                     break
 
-    extras: Dict[str, str] = {}
+    meta_map: Dict[str, Dict[str, object]] = {}
     if isinstance(raw_data, dict):
         for raw_key, raw_val in raw_data.items():
             if isinstance(raw_key, str) and raw_key.startswith("_"):
@@ -801,18 +1024,17 @@ def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> 
                 continue
             if _is_hk_extra_risk_entry(raw_val):
                 continue
-            if isinstance(raw_val, dict):
-                name = _clean_hk_text(raw_val.get("name")) or _clean_hk_text(raw_val.get("company"))
-            else:
-                name = _clean_hk_text(raw_val)
-            if norm not in extras or (not extras[norm] and name):
-                extras[norm] = name
+            extracted = _extract_hk_extra_stock_metadata(raw_val)
+            if norm not in meta_map:
+                meta_map[norm] = extracted
+            elif not meta_map[norm].get("name") and extracted.get("name"):
+                meta_map[norm]["name"] = extracted["name"]
     elif isinstance(raw_data, list):
         for item in raw_data:
             if isinstance(item, str):
                 norm = _normalize_hk_ticker(item)
-                if norm and norm not in extras:
-                    extras[norm] = ""
+                if norm and norm not in meta_map:
+                    meta_map[norm] = _extract_hk_extra_stock_metadata("")
             elif isinstance(item, dict):
                 if _is_hk_extra_risk_entry(item):
                     continue
@@ -827,11 +1049,305 @@ def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> 
                 norm = _normalize_hk_ticker(raw_code)
                 if not norm:
                     continue
-                name = _clean_hk_text(item.get("name")) or _clean_hk_text(item.get("company"))
-                if norm not in extras or (not extras[norm] and name):
-                    extras[norm] = name
+                extracted = _extract_hk_extra_stock_metadata(item)
+                if norm not in meta_map:
+                    meta_map[norm] = extracted
+                elif not meta_map[norm].get("name") and extracted.get("name"):
+                    meta_map[norm]["name"] = extracted["name"]
 
-    return extras
+    return meta_map
+
+
+def _load_local_hk_extra_universe(extra_universe_path: Optional[str] = None) -> Dict[str, str]:
+    """
+    讀取可選的港股本地補充清單 JSON（預設 docs/data/hk_extra_universe.json），回傳 {ticker: name}。
+    """
+    meta_map = _load_local_hk_extra_metadata(extra_universe_path)
+    return {sym: str(info.get("name") or "") for sym, info in meta_map.items()}
+
+
+def _count_hk_trading_days_between(
+    start_date: date,
+    end_date: date,
+    trading_dates: Optional[Iterable[date]] = None,
+) -> int:
+    """計算嚴格大於 start_date 且 <= end_date 的港股交易日數。"""
+    if end_date <= start_date:
+        return 0
+    if trading_dates:
+        valid_dates = sorted({d for d in trading_dates if isinstance(d, date)})
+        if valid_dates and valid_dates[0] <= start_date and valid_dates[-1] >= end_date:
+            return sum(1 for d in valid_dates if start_date < d <= end_date)
+    count = 0
+    cur = start_date + timedelta(days=1)
+    while cur <= end_date:
+        if cur.weekday() < 5 and (cur.month, cur.day) not in HK_FIXED_HOLIDAYS_MD:
+            count += 1
+        cur += timedelta(days=1)
+    return count
+
+
+def evaluate_hk_extra_universe_freshness(
+    extra_universe_path: Optional[str] = None,
+    latest_trade_date: Optional[object] = None,
+    trading_dates: Optional[Iterable[date]] = None,
+    max_stale_trading_days: int = HK_EXTRA_MAX_STALE_TRADING_DAYS,
+) -> Dict[str, object]:
+    """檢查港股副池 hk_extra_universe.json 是否距離最新港股交易日超過 3 個交易日未更新。"""
+    resolved_path = (
+        extra_universe_path
+        if extra_universe_path is not None
+        else (os.environ.get("HK_EXTRA_UNIVERSE_PATH", "").strip() or DEFAULT_HK_EXTRA_UNIVERSE_PATH)
+    )
+    latest_dt = parse_iso_date(str(latest_trade_date)) if latest_trade_date is not None else None
+    if latest_dt is None and isinstance(latest_trade_date, date):
+        latest_dt = latest_trade_date.date() if isinstance(latest_trade_date, datetime) else latest_trade_date
+    latest_iso = latest_dt.strftime("%Y-%m-%d") if latest_dt else None
+    max_days = max(1, int(max_stale_trading_days))
+
+    if not resolved_path or not os.path.isfile(resolved_path):
+        return {
+            "available": False,
+            "status": "MISSING",
+            "isStale": True,
+            "sourceFile": None,
+            "sourceScanDate": None,
+            "sourceUpdatedAt": None,
+            "syncedAtHKT": None,
+            "dateSource": None,
+            "latestTradeDate": latest_iso,
+            "tradingDaysLag": None,
+            "maxStaleTradingDays": max_days,
+            "stockCount": 0,
+            "warningZh": "找不到港股副池檔 hk_extra_universe.json（不影響主池掃描與渲染）。",
+        }
+
+    try:
+        with open(resolved_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("top-level JSON must be object")
+    except Exception:
+        return {
+            "available": False,
+            "status": "INVALID",
+            "isStale": True,
+            "sourceFile": None,
+            "sourceScanDate": None,
+            "sourceUpdatedAt": None,
+            "syncedAtHKT": None,
+            "dateSource": None,
+            "latestTradeDate": latest_iso,
+            "tradingDaysLag": None,
+            "maxStaleTradingDays": max_days,
+            "stockCount": 0,
+            "warningZh": "港股副池檔 hk_extra_universe.json 格式異常，已跳過載入（不影響主池掃描）。",
+        }
+
+    sync_meta = raw.get("_syncMeta") if isinstance(raw.get("_syncMeta"), dict) else {}
+    stocks_obj = raw.get("stocks") if isinstance(raw.get("stocks"), (dict, list)) else {}
+    stock_count = len(stocks_obj) if isinstance(stocks_obj, (dict, list)) else 0
+
+    source_file = _clean_hk_text(sync_meta.get("sourceFile")) or None
+    source_updated_at = _clean_hk_text(sync_meta.get("sourceUpdatedAt") or raw.get("updated_at")) or None
+    synced_at_hkt = _clean_hk_text(sync_meta.get("syncedAtHKT")) or None
+
+    extra_dt: Optional[date] = None
+    date_source: Optional[str] = None
+    for candidate_val, label in (
+        (sync_meta.get("sourceScanDate"), "sourceScanDate"),
+        (raw.get("scan_date"), "scan_date"),
+        (source_updated_at, "sourceUpdatedAt"),
+        (synced_at_hkt, "syncedAtHKT"),
+    ):
+        if candidate_val:
+            parsed = parse_iso_date(str(candidate_val))
+            if parsed is not None:
+                extra_dt = parsed
+                date_source = label
+                break
+
+    if extra_dt is None:
+        try:
+            mtime_dt = datetime.fromtimestamp(os.path.getmtime(resolved_path), tz=HKT).date()
+            extra_dt = mtime_dt
+            date_source = "file_mtime"
+        except OSError:
+            extra_dt = None
+
+    extra_iso = extra_dt.strftime("%Y-%m-%d") if extra_dt else None
+    lag: Optional[int] = None
+    if extra_dt is not None and latest_dt is not None:
+        lag = _count_hk_trading_days_between(extra_dt, latest_dt, trading_dates=trading_dates)
+
+    is_stale = (lag is not None and lag > max_days) or (extra_dt is None)
+    status = "STALE" if is_stale else "OK"
+    warning_zh: Optional[str] = None
+    if is_stale:
+        if lag is not None and extra_iso and latest_iso:
+            warning_zh = (
+                f"港股細價副池 hk_extra_universe.json 最後更新日期為 {extra_iso}，"
+                f"距離最新港股交易日 {latest_iso} 已滯後 {lag} 個交易日（超過 {max_days} 日上限），"
+                f"請同步上游 HKSmallCapRadar latest.json（不影響主池正常渲染）。"
+            )
+        else:
+            warning_zh = (
+                f"港股細價副池 hk_extra_universe.json 缺少有效同步日期，請重新同步上游 HKSmallCapRadar latest.json。"
+            )
+
+    return {
+        "available": True,
+        "status": status,
+        "isStale": is_stale,
+        "sourceFile": source_file,
+        "sourceScanDate": extra_iso,
+        "sourceUpdatedAt": source_updated_at,
+        "syncedAtHKT": synced_at_hkt,
+        "dateSource": date_source,
+        "latestTradeDate": latest_iso,
+        "tradingDaysLag": lag,
+        "maxStaleTradingDays": max_days,
+        "stockCount": stock_count,
+        "warningZh": warning_zh,
+    }
+
+
+def compute_hk_five_dim_base_score(
+    vol_ratio: object,
+    close_pos: object = 0.8,
+    rs_63d_pct: object = None,
+    is_overextended: bool = False,
+) -> int:
+    """依五維量價共振原生指標計算 0–100 基礎評分，保留原有五維共振兼容。"""
+    score = 60.0
+    if isinstance(vol_ratio, (int, float)) and not isinstance(vol_ratio, bool) and math.isfinite(vol_ratio):
+        vr = max(1.0, float(vol_ratio))
+        score += min(15.0, max(0.0, (vr - 1.5) * 7.5 + 5.0))
+    if isinstance(close_pos, (int, float)) and not isinstance(close_pos, bool) and math.isfinite(close_pos):
+        cp = max(0.0, min(1.0, float(close_pos)))
+        score += max(0.0, (cp - 0.60) * 25.0)
+    if isinstance(rs_63d_pct, (int, float)) and not isinstance(rs_63d_pct, bool) and math.isfinite(rs_63d_pct):
+        rs = float(rs_63d_pct)
+        score += max(-5.0, min(15.0, rs * 0.5))
+    if is_overextended:
+        score -= 5.0
+    return int(max(0, min(100, round(score))))
+
+
+def evaluate_hk_chip_and_corp_signals(
+    extra_meta: Optional[Dict[str, object]],
+    base_score: Optional[int] = None,
+) -> Dict[str, object]:
+    """
+    解讀副池 CCASS 集中度、披露易財技狀態（乾涸期 vs 頻密攤薄）與 SDI 內部人增持欄位，
+    產生透明加減分與標籤；缺值時安全 fallback 為 None / 0，絕不造假。
+    """
+    src = extra_meta if isinstance(extra_meta, dict) else {}
+    top5 = _parse_optional_bounded_float(src.get("ccassTop5Pct"), 0.0, 100.0, 2)
+    top10 = _parse_optional_bounded_float(src.get("ccassTop10Pct"), 0.0, 100.0, 2)
+    delta5d = _parse_optional_bounded_float(src.get("ccassTop5Delta5d"), -100.0, 100.0, 2)
+    corp_status = _normalize_hk_corp_action_status(src.get("corpActionStatus"))
+    corp_summary = _clean_hk_text(src.get("corpActionSummary")) or None
+    sdi_status = _normalize_hk_sdi_status(src.get("sdiStatus"))
+    sdi_summary = _clean_hk_text(src.get("sdiSummary")) or None
+
+    delta = 0
+    tags: List[Dict[str, object]] = []
+
+    if top5 is not None:
+        if top5 >= 70.0:
+            delta += 6
+            tags.append({"key": "ccass_locked", "label": f"🔒 籌碼鎖定 (Top5 {top5:.1f}%)", "tone": "bull", "delta": 6})
+        elif top5 >= 55.0:
+            delta += 3
+            tags.append({"key": "ccass_concentrated", "label": f"📦 籌碼偏集中 (Top5 {top5:.1f}%)", "tone": "cyan", "delta": 3})
+
+    if delta5d is not None:
+        if delta5d >= 1.5:
+            delta += 4
+            tags.append({"key": "ccass_accum", "label": f"📈 5日籌碼增倉 (+{delta5d:.2f}%)", "tone": "bull", "delta": 4})
+        elif delta5d <= -2.0:
+            delta -= 4
+            tags.append({"key": "ccass_distrib", "label": f"📉 5日籌碼派發 ({delta5d:.2f}%)", "tone": "warn", "delta": -4})
+
+    if corp_status == "DRIED_UP_LAUNCH":
+        delta += 8
+        tags.append({"key": "corp_dried_up", "label": "⭐ 籌碼鎖定／乾涸期", "tone": "bull", "delta": 8})
+    elif corp_status in _HK_DILUTION_RISK_STATUSES:
+        delta -= 15
+        tags.append({"key": "corp_dilution_risk", "label": "🚨 財技攤薄風險", "tone": "danger", "delta": -15})
+
+    if sdi_status == "INSIDER_BUYING":
+        delta += 7
+        tags.append({"key": "sdi_buying", "label": "💰 SDI 內部人增持", "tone": "bull", "delta": 7})
+    elif sdi_status == "INSIDER_SELLING":
+        delta -= 8
+        tags.append({"key": "sdi_selling", "label": "⚠️ SDI 內部人減持", "tone": "danger", "delta": -8})
+
+    composite: Optional[int] = None
+    if base_score is not None and isinstance(base_score, (int, float)) and not isinstance(base_score, bool) and math.isfinite(base_score):
+        composite = int(max(0, min(100, round(float(base_score) + delta))))
+
+    return {
+        "ccassTop5Pct": top5,
+        "ccassTop10Pct": top10,
+        "ccassTop5Delta5d": delta5d,
+        "corpActionStatus": corp_status,
+        "corpActionSummary": corp_summary,
+        "sdiStatus": sdi_status,
+        "sdiSummary": sdi_summary,
+        "chipCorpScoreDelta": delta,
+        "compositeScore": composite,
+        "chipCorpTags": tags,
+    }
+
+
+def passes_hk_smallcap_liquidity_filter(
+    avg_turnover_20d: Optional[float],
+    turnover_today: Optional[float],
+    is_smallcap: bool,
+    min_turnover_hkd: Optional[float] = HK_SMALLCAP_DEFAULT_MIN_TURNOVER_HKD,
+) -> Tuple[bool, Optional[str]]:
+    """
+    港股細價股最小成交額過濾（避免無流動性尾市／競價假量突破混入高優先榜）。
+    - 非細價股或門檻 <= 0 / None：一律放行。
+    - 缺數據（avg_turnover_20d 與 turnover_today 皆缺值或非有限數）：不誤殺，回傳 (True, 'missing_turnover_data_allowed')。
+    - 若近 20 日均額或當日成交額明確低於門檻：過濾並回傳原因碼。
+    """
+    if not is_smallcap:
+        return True, None
+    if min_turnover_hkd is None or isinstance(min_turnover_hkd, bool):
+        return True, None
+    try:
+        floor = float(min_turnover_hkd)
+    except (TypeError, ValueError):
+        return True, None
+    if not math.isfinite(floor) or floor <= 0.0:
+        return True, None
+
+    avg_ok = (
+        avg_turnover_20d is not None
+        and isinstance(avg_turnover_20d, (int, float))
+        and not isinstance(avg_turnover_20d, bool)
+        and math.isfinite(avg_turnover_20d)
+        and avg_turnover_20d >= 0.0
+    )
+    today_ok = (
+        turnover_today is not None
+        and isinstance(turnover_today, (int, float))
+        and not isinstance(turnover_today, bool)
+        and math.isfinite(turnover_today)
+        and turnover_today >= 0.0
+    )
+
+    if not avg_ok and not today_ok:
+        return True, "missing_turnover_data_allowed"
+
+    if avg_ok and float(avg_turnover_20d) < floor:
+        return False, "below_smallcap_min_turnover_20d"
+    if today_ok and float(turnover_today) < floor:
+        return False, "below_smallcap_min_turnover_today"
+    return True, None
 
 
 def get_hk_universe(extra_universe_path: Optional[str] = None) -> Dict[str, Tuple[str, str]]:
@@ -2819,6 +3335,23 @@ def _latest_prices_from_data_map(data_map: Dict[str, pd.DataFrame]) -> Dict[str,
     return out
 
 
+def _extract_trading_dates_from_data_map(data_map: Optional[Dict[str, pd.DataFrame]]) -> List[date]:
+    if not data_map:
+        return []
+    dates_set: Set[date] = set()
+    bench = data_map.get("2800.HK")
+    dfs = [bench] if (bench is not None and not bench.empty) else list(data_map.values())[:10]
+    for df in dfs:
+        if df is None or df.empty:
+            continue
+        for idx in df.index:
+            try:
+                dates_set.add(pd.Timestamp(idx).date())
+            except Exception:
+                continue
+    return sorted(dates_set)
+
+
 def export_hk_dashboard_snapshot(
     trade_date: str,
     scanned_count: int,
@@ -2830,11 +3363,28 @@ def export_hk_dashboard_snapshot(
     output_dir: Optional[str] = None,
     bear_candidates: Optional[List[HKBearCandidate]] = None,
     bear_backtest: Optional[Dict[str, object]] = None,
+    extra_universe_path: Optional[str] = None,
+    extra_universe_status: Optional[Dict[str, object]] = None,
+    smallcap_min_turnover_hkd: Optional[float] = None,
 ) -> Dict[str, object]:
     """輸出港股五維突破與歷史戰績靜態數據檔（docs/data/hk_breakouts_data.json & .js）。"""
     prev = _load_existing_snapshot("hk_breakouts_data.json")
     latest_prices = _latest_prices_from_data_map(data_map)
     threshold = float(min_avg_turnover_20d) if (min_avg_turnover_20d is not None and min_avg_turnover_20d > 0) else None
+    smallcap_floor = (
+        float(smallcap_min_turnover_hkd)
+        if (smallcap_min_turnover_hkd is not None and math.isfinite(float(smallcap_min_turnover_hkd)) and float(smallcap_min_turnover_hkd) > 0)
+        else None
+    )
+    extra_meta_map = _load_local_hk_extra_metadata(extra_universe_path) if extra_universe_path is not None else {}
+
+    if extra_universe_status is None:
+        trading_dates = _extract_trading_dates_from_data_map(data_map)
+        extra_universe_status = evaluate_hk_extra_universe_freshness(
+            extra_universe_path=extra_universe_path,
+            latest_trade_date=trade_date,
+            trading_dates=trading_dates,
+        )
 
     exported_candidates: List[Dict[str, object]] = []
     filtered_candidates: List[StockCandidate] = []
@@ -2873,6 +3423,55 @@ def export_hk_dashboard_snapshot(
         if threshold is not None and not passes_liquidity:
             continue
 
+        is_smallcap = bool(s.from_extra_pool or (cand_ticker not in HK_MAJOR_STOCKS and cand_ticker in extra_meta_map))
+        if smallcap_floor is not None:
+            sc_pass, _ = passes_hk_smallcap_liquidity_filter(
+                avg_turnover_20d=avg_turnover_20d if isinstance(avg_turnover_20d, (int, float)) else None,
+                turnover_today=turnover_today if isinstance(turnover_today, (int, float)) else None,
+                is_smallcap=is_smallcap,
+                min_turnover_hkd=smallcap_floor,
+            )
+            if not sc_pass:
+                continue
+
+        base_score = (
+            s.base_score
+            if s.base_score is not None
+            else compute_hk_five_dim_base_score(s.vol_ratio, s.close_pos, s.rs_63d_pct, s.is_overextended)
+        )
+        stock_extra_meta = extra_meta_map.get(cand_ticker)
+        has_inline_chip_data = any(
+            v is not None
+            for v in (
+                s.ccass_top5_pct,
+                s.ccass_top10_pct,
+                s.ccass_top5_delta_5d,
+                s.corp_action_status,
+                s.sdi_status,
+            )
+        ) or bool(s.chip_corp_tags)
+        if has_inline_chip_data:
+            chip_eval = evaluate_hk_chip_and_corp_signals(
+                {
+                    "ccassTop5Pct": s.ccass_top5_pct,
+                    "ccassTop10Pct": s.ccass_top10_pct,
+                    "ccassTop5Delta5d": s.ccass_top5_delta_5d,
+                    "corpActionStatus": s.corp_action_status,
+                    "corpActionSummary": s.corp_action_summary,
+                    "sdiStatus": s.sdi_status,
+                    "sdiSummary": s.sdi_summary,
+                },
+                base_score=base_score,
+            )
+            if s.chip_corp_tags:
+                chip_eval["chipCorpTags"] = list(s.chip_corp_tags)
+            if s.composite_score is not None:
+                chip_eval["compositeScore"] = s.composite_score
+            if s.chip_corp_score_delta:
+                chip_eval["chipCorpScoreDelta"] = s.chip_corp_score_delta
+        else:
+            chip_eval = evaluate_hk_chip_and_corp_signals(stock_extra_meta, base_score=base_score)
+
         filtered_candidates.append(s)
         stop_loss_pct = _compute_hk_stop_loss_pct(s.close, s.stop_loss, direction="LONG")
         safe_stop_loss = _safe_hk_round(s.stop_loss, 2) if stop_loss_pct is not None else None
@@ -2897,7 +3496,20 @@ def export_hk_dashboard_snapshot(
                 "liquidityTier": liquidity_tier,
                 "liquidityLabelZh": liquidity_label_zh,
                 "passesLiquidity": passes_liquidity,
+                "baseScore": base_score,
+                "chipCorpScoreDelta": chip_eval["chipCorpScoreDelta"],
+                "compositeScore": chip_eval["compositeScore"],
+                "ccassTop5Pct": chip_eval["ccassTop5Pct"],
+                "ccassTop10Pct": chip_eval["ccassTop10Pct"],
+                "ccassTop5Delta5d": chip_eval["ccassTop5Delta5d"],
+                "corpActionStatus": chip_eval["corpActionStatus"],
+                "corpActionSummary": chip_eval["corpActionSummary"],
+                "sdiStatus": chip_eval["sdiStatus"],
+                "sdiSummary": chip_eval["sdiSummary"],
+                "chipCorpTags": chip_eval["chipCorpTags"],
                 "tvUrl": s.tv_url,
+                "hkexNewsUrl": build_hkex_news_url(cand_ticker),
+                "hkexQuoteUrl": build_hkex_quote_url(cand_ticker),
                 "hkOptionGuide": asdict(s.hk_option_guide) if s.hk_option_guide else None,
             }
         )
@@ -2955,6 +3567,8 @@ def export_hk_dashboard_snapshot(
                 "stopLoss": b_safe_sl,
                 "stopLossPct": b_sl_pct,
                 "tvUrl": b.tv_url,
+                "hkexNewsUrl": build_hkex_news_url(b_ticker),
+                "hkexQuoteUrl": build_hkex_quote_url(b_ticker),
             }
         )
 
@@ -2968,7 +3582,11 @@ def export_hk_dashboard_snapshot(
                 "hitCount": len(exported_candidates),
                 "bearHitCount": len(exported_bear_candidates),
                 "minAvgTurnover20d": threshold,
+                "smallcapMinTurnoverHkd": smallcap_floor,
+                "extraUniverseDate": extra_universe_status.get("sourceScanDate") if isinstance(extra_universe_status, dict) else None,
+                "extraUniverseStale": bool(extra_universe_status.get("isStale")) if isinstance(extra_universe_status, dict) else False,
             },
+            "extraUniverseStatus": extra_universe_status,
             "marketRegime": market_regime,
             "backtest": backtest_summary,
             "bearBacktest": bear_backtest,
@@ -3660,6 +4278,7 @@ def run_screen(
     delay: float = 1.2,
     hk_min_turnover: Optional[float] = None,
     hk_extra_universe_path: Optional[str] = None,
+    hk_smallcap_min_turnover: Optional[float] = None,
 ) -> Tuple[
     List[StockCandidate],
     int,
@@ -3687,6 +4306,25 @@ def run_screen(
             except ValueError:
                 logger.warning("略過無效的 HK_MIN_AVG_TURNOVER 環境變數值：%s", env_min_to)
 
+    effective_hk_smallcap_min_turnover: Optional[float] = None
+    if market == "HK":
+        if hk_smallcap_min_turnover is not None:
+            effective_hk_smallcap_min_turnover = (
+                float(hk_smallcap_min_turnover) if float(hk_smallcap_min_turnover) > 0 else None
+            )
+        else:
+            env_sc_to = os.environ.get("HK_SMALLCAP_MIN_TURNOVER", "").strip()
+            if env_sc_to:
+                try:
+                    parsed_sc_to = float(env_sc_to)
+                    effective_hk_smallcap_min_turnover = parsed_sc_to if parsed_sc_to > 0 else None
+                except ValueError:
+                    logger.warning("略過無效的 HK_SMALLCAP_MIN_TURNOVER 環境變數值：%s", env_sc_to)
+                    effective_hk_smallcap_min_turnover = HK_SMALLCAP_DEFAULT_MIN_TURNOVER_HKD
+            else:
+                effective_hk_smallcap_min_turnover = HK_SMALLCAP_DEFAULT_MIN_TURNOVER_HKD
+
+    hk_extra_meta = _load_local_hk_extra_metadata(hk_extra_universe_path) if market == "HK" else {}
     universe = get_hk_universe(extra_universe_path=hk_extra_universe_path) if market == "HK" else get_us_universe()
     tickers = list(universe.keys())
     if market == "US":
@@ -3760,6 +4398,23 @@ def run_screen(
             if market == "HK"
             else None
         )
+        is_hk_smallcap = (market == "HK") and (ticker in hk_extra_meta) and (ticker not in HK_MAJOR_STOCKS)
+        if market == "HK" and is_hk_smallcap:
+            sc_pass, sc_reason = passes_hk_smallcap_liquidity_filter(
+                avg_turnover_20d=hk_liq["avgTurnover20d"] if hk_liq else None,
+                turnover_today=hk_liq["turnoverToday"] if hk_liq else None,
+                is_smallcap=True,
+                min_turnover_hkd=effective_hk_smallcap_min_turnover,
+            )
+            if not sc_pass:
+                logger.info("略過低流動性港股細價股 %s（原因：%s）", ticker, sc_reason)
+                continue
+
+        hk_base_score: Optional[int] = None
+        hk_chip_eval: Optional[Dict[str, object]] = None
+        if market == "HK":
+            hk_base_score = compute_hk_five_dim_base_score(vol_ratio, close_pos, rs_63d, is_overextended)
+            hk_chip_eval = evaluate_hk_chip_and_corp_signals(hk_extra_meta.get(ticker), base_score=hk_base_score)
 
         display_code = ticker.replace(".HK", "") if market == "HK" else ticker.replace("-", ".")
         hk_guide = build_hk_option_guidance(ticker, close_t, ref_date) if market == "HK" else None
@@ -3786,11 +4441,26 @@ def run_screen(
                 liquidity_tier=hk_liq["liquidityTier"] if hk_liq else None,
                 liquidity_label_zh=hk_liq["liquidityLabelZh"] if hk_liq else None,
                 passes_liquidity=bool(hk_liq["passesLiquidity"]) if hk_liq else True,
+                from_extra_pool=is_hk_smallcap,
+                base_score=hk_base_score,
+                chip_corp_score_delta=int(hk_chip_eval["chipCorpScoreDelta"]) if hk_chip_eval else 0,
+                composite_score=hk_chip_eval["compositeScore"] if hk_chip_eval else None,
+                ccass_top5_pct=hk_chip_eval["ccassTop5Pct"] if hk_chip_eval else None,
+                ccass_top10_pct=hk_chip_eval["ccassTop10Pct"] if hk_chip_eval else None,
+                ccass_top5_delta_5d=hk_chip_eval["ccassTop5Delta5d"] if hk_chip_eval else None,
+                corp_action_status=hk_chip_eval["corpActionStatus"] if hk_chip_eval else None,
+                corp_action_summary=hk_chip_eval["corpActionSummary"] if hk_chip_eval else None,
+                sdi_status=hk_chip_eval["sdiStatus"] if hk_chip_eval else None,
+                sdi_summary=hk_chip_eval["sdiSummary"] if hk_chip_eval else None,
+                chip_corp_tags=list(hk_chip_eval["chipCorpTags"]) if hk_chip_eval else [],
             )
         )
 
-    # 按量比倍數由高至低排序，優先展示機構放量最顯著的突破股
-    matches.sort(key=lambda item: item.vol_ratio, reverse=True)
+    # 港股依綜合共振＋籌碼財技評分優先排序（同分以量比決勝）；美股按量比倍數排序
+    if market == "HK":
+        matches.sort(key=lambda item: (item.composite_score if item.composite_score is not None else 0, item.vol_ratio), reverse=True)
+    else:
+        matches.sort(key=lambda item: item.vol_ratio, reverse=True)
     logger.info("五維篩選完成：共掃描 %d 隻有效股票，命中 %d 隻符合五維共振。", len(data_map), len(matches))
 
     # 港股模式：另外執行「做淡破位」影子掃描（不發 Telegram、不混入做多統計），並輸出港股戰情室靜態數據檔
@@ -3864,6 +4534,8 @@ def run_screen(
                 min_avg_turnover_20d=effective_hk_min_turnover,
                 bear_candidates=bear_candidates,
                 bear_backtest=bear_backtest,
+                extra_universe_path=hk_extra_universe_path,
+                smallcap_min_turnover_hkd=effective_hk_smallcap_min_turnover,
             )
         except Exception as exc:
             logger.warning("輸出港股戰情室數據檔時發生非致命錯誤：%s", exc)
@@ -3968,6 +4640,11 @@ def build_telegram_messages(
                 hk_extra = "   💡 <i>期權流動性一般，建議以正股操作為主</i>\n"
             if g.settlement_warning:
                 hk_extra += f"   🗓️ <i>⚠️ {html.escape(g.settlement_warning)}</i>\n"
+        if market == "HK" and stock.chip_corp_tags:
+            tag_labels = " ｜ ".join(html.escape(str(t.get("label", ""))) for t in stock.chip_corp_tags if t.get("label"))
+            if tag_labels:
+                delta_str = f"（{stock.chip_corp_score_delta:+d}分）" if stock.chip_corp_score_delta else ""
+                hk_extra += f"   🏷️ <b>籌碼／財技{delta_str}：</b>{tag_labels}\n"
 
         risk_bits: List[str] = []
         dist_pct = _compute_hk_stop_loss_pct(stock.close, stock.stop_loss, direction="LONG")
@@ -4108,6 +4785,11 @@ def format_plain_report(
                     entry += "\n    提示：期權流動性一般，建議以正股操作為主"
                 if g.settlement_warning:
                     entry += f"\n    結算警示：{g.settlement_warning}"
+            if market == "HK" and stock.chip_corp_tags:
+                tag_labels = " | ".join(str(t.get("label", "")) for t in stock.chip_corp_tags if t.get("label"))
+                if tag_labels:
+                    delta_str = f" ({stock.chip_corp_score_delta:+d}分)" if stock.chip_corp_score_delta else ""
+                    entry += f"\n    籌碼／財技{delta_str}：{tag_labels}"
             lines.append(entry)
     lines.append("=" * 68)
     return "\n".join(lines)
@@ -4442,6 +5124,12 @@ def parse_args() -> argparse.Namespace:
         help="港股 20 日均額可選門檻（港元，例如 20000000 代表 2,000 萬港元）；未設則僅顯示不阻擋",
     )
     parser.add_argument(
+        "--hk-smallcap-min-turnover",
+        type=float,
+        default=None,
+        help=f"港股細價副池最小成交額門檻（港元，保守預設 {int(HK_SMALLCAP_DEFAULT_MIN_TURNOVER_HKD)}；設 0 停用；缺數據不誤殺）",
+    )
+    parser.add_argument(
         "--hk-extra-universe",
         type=str,
         default=None,
@@ -4477,6 +5165,7 @@ def main() -> int:
         delay=args.delay,
         hk_min_turnover=args.hk_min_turnover,
         hk_extra_universe_path=args.hk_extra_universe,
+        hk_smallcap_min_turnover=args.hk_smallcap_min_turnover,
     )
 
     if args.market == "HK":
