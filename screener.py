@@ -2994,6 +2994,49 @@ def export_hk_dashboard_snapshot(
     return payload
 
 
+US_SIGNAL_HISTORY_MAX_DATES: int = 30
+US_SIGNAL_HISTORY_MAX_DATES_CAP: int = 90
+
+
+def _resolve_us_signal_history_max_dates(override: Optional[int] = None) -> int:
+    """Resolve rolling trade-date retention limit for US signalHistory (default 30, capped [1, 90])."""
+    raw = override
+    if raw is None:
+        env_raw = os.getenv("US_SIGNAL_HISTORY_MAX_DATES", "").strip()
+        if env_raw:
+            try:
+                raw = int(env_raw)
+            except ValueError:
+                raw = US_SIGNAL_HISTORY_MAX_DATES
+        else:
+            raw = US_SIGNAL_HISTORY_MAX_DATES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = US_SIGNAL_HISTORY_MAX_DATES
+    return max(1, min(US_SIGNAL_HISTORY_MAX_DATES_CAP, val))
+
+
+def _extract_us_signal_context(
+    ticker: str,
+    contract_iv_hv: object,
+    ticker_profiles: Dict[str, Dict[str, object]],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Safely extract (ivHvRatio, callFlowPct) for a signalHistory entry without fabricating values."""
+    prof = ticker_profiles.get(ticker) or ticker_profiles.get(ticker.replace(".", "-")) or {}
+    iv_hv: Optional[float] = None
+    for cand in (contract_iv_hv, prof.get("ivHvRatio") if isinstance(prof, dict) else None):
+        if _is_finite_positive(cand):
+            iv_hv = round(float(cand), 2)
+            break
+
+    call_flow: Optional[float] = None
+    raw_cf = prof.get("callFlowPct") if isinstance(prof, dict) else None
+    if _is_finite_nonneg(raw_cf) and float(raw_cf) <= 100.0:
+        call_flow = round(float(raw_cf), 1)
+    return iv_hv, call_flow
+
+
 def export_us_dashboard_snapshot(
     trade_date: str,
     scanned_count: int,
@@ -3006,77 +3049,158 @@ def export_us_dashboard_snapshot(
     backtest_summary: Optional[Dict[str, object]] = None,
     data_map: Optional[Dict[str, pd.DataFrame]] = None,
     output_dir: Optional[str] = None,
+    max_history_dates: Optional[int] = None,
 ) -> Dict[str, object]:
-    """輸出美股戰情室靜態網站數據檔（含大市燈號、2 年回測與近 15 日訊號追蹤）。"""
+    """輸出美股戰情室靜態網站數據檔（含大市燈號、2 年回測與近 N 日訊號追蹤）。"""
     prev = _load_existing_snapshot("us_options_data.json")
     latest_prices = _latest_prices_from_data_map(data_map or {})
     for sym, prof in ticker_profiles.items():
         if _is_finite_positive(prof.get("close")):
             latest_prices[sym] = float(prof["close"])
 
+    # 先整理 Put 機構大單異動榜（Top 10），同步供網站切頁與 signalHistory 持久化追蹤
+    put_blocks_board: List[Dict[str, object]] = []
+    for prof in ticker_profiles.values():
+        if not isinstance(prof, dict):
+            continue
+        u_puts = prof.get("unusualPuts") or []
+        if not isinstance(u_puts, list) or not u_puts:
+            continue
+        top_p = u_puts[0]
+        if not isinstance(top_p, dict):
+            continue
+        put_blocks_board.append(
+            {
+                "ticker": prof.get("ticker"),
+                "name": prof.get("name"),
+                "close": prof.get("close"),
+                "pctChange": prof.get("pctChange"),
+                "burstScore": prof.get("burstScore"),
+                "tvUrl": prof.get("tvUrl"),
+                "contract": top_p,
+            }
+        )
+    put_blocks_board.sort(
+        key=lambda x: (
+            float(x["contract"].get("estNotional"))
+            if isinstance(x.get("contract"), dict) and _is_finite_nonneg(x["contract"].get("estNotional"))
+            else -1.0
+        ),
+        reverse=True,
+    )
+    put_radar_top = put_blocks_board[:10]
+
     new_hist_entries: List[Dict[str, object]] = []
     for s in part1_candidates:
+        if not _is_finite_positive(s.close):
+            continue
+        c_iv_hv = (
+            s.unusual_call.iv_hv_ratio
+            if s.unusual_call is not None
+            else (s.swing_call.iv_hv_ratio if s.swing_call is not None else None)
+        )
+        iv_hv_val, call_flow_val = _extract_us_signal_context(s.display_code, c_iv_hv, ticker_profiles)
+        vol_str = f"{s.vol_ratio:.2f}x" if _is_finite_nonneg(s.vol_ratio) else "N/A"
+        pct_str = (
+            f"{float(s.pct_change):+.1f}%"
+            if (not isinstance(s.pct_change, bool) and isinstance(s.pct_change, (int, float)) and math.isfinite(float(s.pct_change)))
+            else "N/A"
+        )
         new_hist_entries.append(
             {
                 "ticker": s.display_code,
                 "name": s.name,
                 "source": "雷達一·五維共振",
-                "entryClose": round(s.close, 2),
-                "detail": f"量比 {s.vol_ratio:.2f}x｜漲 +{s.pct_change:.1f}%",
+                "direction": "LONG",
+                "side": "CALL",
+                "entryClose": round(float(s.close), 2),
+                "ivHvRatio": iv_hv_val,
+                "callFlowPct": call_flow_val,
+                "detail": f"量比 {vol_str}｜漲 {pct_str}",
                 "tvUrl": s.tv_url,
             }
         )
     for item in radar2_items:
+        if not _is_finite_positive(item.close):
+            continue
         c = item.contract
+        iv_hv_val, call_flow_val = _extract_us_signal_context(
+            item.display_code, getattr(c, "iv_hv_ratio", None), ticker_profiles
+        )
+        vol_oi_str = f"{c.vol_oi_ratio:.1f}x" if _is_finite_nonneg(getattr(c, "vol_oi_ratio", None)) else "N/A"
         new_hist_entries.append(
             {
                 "ticker": item.display_code,
                 "name": item.name,
                 "source": "雷達二·機構大單",
-                "entryClose": round(item.close, 2),
-                "detail": f"{c.expiry} {_format_strike(c.strike)}C ({c.vol_oi_ratio:.1f}x)",
+                "direction": "LONG",
+                "side": "CALL",
+                "entryClose": round(float(item.close), 2),
+                "ivHvRatio": iv_hv_val,
+                "callFlowPct": call_flow_val,
+                "detail": f"{c.expiry} {_format_strike(c.strike)}C ({vol_oi_str})",
                 "tvUrl": item.tv_url,
             }
         )
     for item in radar3_items:
+        if not _is_finite_positive(item.close):
+            continue
         c = item.contract
+        iv_hv_val, call_flow_val = _extract_us_signal_context(
+            item.display_code, getattr(c, "iv_hv_ratio", None), ticker_profiles
+        )
+        px_str = f"${c.last_price:.2f}" if _is_finite_positive(getattr(c, "last_price", None)) else "N/A"
         new_hist_entries.append(
             {
                 "ticker": item.display_code,
                 "name": item.name,
                 "source": "雷達三·小資OTM",
-                "entryClose": round(item.close, 2),
-                "detail": f"{c.expiry} {_format_strike(c.strike)}C (${c.last_price:.2f})",
+                "direction": "LONG",
+                "side": "CALL",
+                "entryClose": round(float(item.close), 2),
+                "ivHvRatio": iv_hv_val,
+                "callFlowPct": call_flow_val,
+                "detail": f"{c.expiry} {_format_strike(c.strike)}C ({px_str})",
                 "tvUrl": item.tv_url,
             }
         )
+    for p_item in put_radar_top:
+        p_ticker = str(p_item.get("ticker") or "").strip()
+        p_close = p_item.get("close")
+        p_contract = p_item.get("contract")
+        if not p_ticker or not _is_finite_positive(p_close) or not isinstance(p_contract, dict):
+            continue
+        iv_hv_val, call_flow_val = _extract_us_signal_context(
+            p_ticker, p_contract.get("ivHvRatio"), ticker_profiles
+        )
+        p_exp = str(p_contract.get("expiry") or "").strip()
+        p_strike_raw = p_contract.get("strike")
+        p_strike_str = _format_strike(float(p_strike_raw)) if _is_finite_positive(p_strike_raw) else "$--"
+        p_vol_oi = p_contract.get("volOiRatio")
+        p_vol_oi_str = f"{float(p_vol_oi):.1f}x" if _is_finite_nonneg(p_vol_oi) else "N/A"
+        new_hist_entries.append(
+            {
+                "ticker": p_ticker,
+                "name": str(p_item.get("name") or p_ticker),
+                "source": "看跌異動雷達",
+                "direction": "SHORT",
+                "side": "PUT",
+                "entryClose": round(float(p_close), 2),
+                "ivHvRatio": iv_hv_val,
+                "callFlowPct": call_flow_val,
+                "detail": f"{p_exp} {p_strike_str}P ({p_vol_oi_str})".strip(),
+                "tvUrl": str(p_item.get("tvUrl") or ""),
+            }
+        )
 
+    resolved_max_dates = _resolve_us_signal_history_max_dates(max_history_dates)
     signal_history = update_signal_history(
         existing_history=prev.get("signalHistory") if isinstance(prev.get("signalHistory"), list) else [],
         trade_date=trade_date,
         new_entries=new_hist_entries,
         latest_prices=latest_prices,
-        max_dates=15,
+        max_dates=resolved_max_dates,
     )
-
-    # 整理 Put 機構大單異動榜（Top 10）供網站切頁瀏覽
-    put_blocks_board: List[Dict[str, object]] = []
-    for prof in ticker_profiles.values():
-        u_puts = prof.get("unusualPuts") or []
-        if u_puts:
-            top_p = u_puts[0]
-            put_blocks_board.append(
-                {
-                    "ticker": prof["ticker"],
-                    "name": prof["name"],
-                    "close": prof["close"],
-                    "pctChange": prof["pctChange"],
-                    "burstScore": prof["burstScore"],
-                    "tvUrl": prof["tvUrl"],
-                    "contract": top_p,
-                }
-            )
-    put_blocks_board.sort(key=lambda x: float(x["contract"]["estNotional"]), reverse=True)
 
     payload = {
         "meta": {
@@ -3086,6 +3210,7 @@ def export_us_dashboard_snapshot(
             "scannedCount": scanned_count,
             "activePrefilteredCount": prefiltered_count,
             "analyzedTickerCount": len(ticker_profiles),
+            "signalHistoryMaxDates": resolved_max_dates,
         },
         "marketRegime": market_regime,
         "backtest": backtest_summary,
@@ -3138,7 +3263,7 @@ def export_us_dashboard_snapshot(
             }
             for item in radar3_items
         ],
-        "putRadar": put_blocks_board[:10],
+        "putRadar": put_radar_top,
         "tickers": ticker_profiles,
     }
 

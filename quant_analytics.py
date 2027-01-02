@@ -870,6 +870,36 @@ def is_duplicate_trade_date(
     return str(previous_trade_date).strip() == str(current_trade_date).strip()
 
 
+def _normalize_signal_direction_side(
+    raw_direction: Any = None,
+    raw_side: Any = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Normalize optional signal direction ('LONG'/'SHORT') and option side ('CALL'/'PUT')."""
+    direction: Optional[str] = None
+    side: Optional[str] = None
+
+    if raw_direction is not None:
+        up = str(raw_direction).strip().upper()
+        if up in ("LONG", "CALL", "BULL", "BUY"):
+            direction = "LONG"
+        elif up in ("SHORT", "PUT", "BEAR", "SELL"):
+            direction = "SHORT"
+
+    if raw_side is not None:
+        up = str(raw_side).strip().upper()
+        if up in ("CALL", "LONG", "BULL"):
+            side = "CALL"
+        elif up in ("PUT", "SHORT", "BEAR"):
+            side = "PUT"
+
+    if direction is None and side is not None:
+        direction = "SHORT" if side == "PUT" else "LONG"
+    if side is None and direction is not None:
+        side = "PUT" if direction == "SHORT" else "CALL"
+
+    return direction, side
+
+
 def update_signal_history(
     existing_history: Optional[Sequence[Dict[str, Any]]],
     trade_date: str,
@@ -881,6 +911,8 @@ def update_signal_history(
     merged_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
     for item in existing_history or []:
+        if not isinstance(item, Mapping):
+            continue
         dt = str(item.get("tradeDate") or "").strip()
         sym = str(item.get("ticker") or "").strip()
         src = str(item.get("source") or "").strip()
@@ -889,22 +921,54 @@ def update_signal_history(
         merged_by_key[(dt, sym, src)] = dict(item)
 
     for entry in new_entries:
+        if not isinstance(entry, Mapping):
+            continue
         sym = str(entry.get("ticker") or "").strip()
         src = str(entry.get("source") or "").strip()
         if not sym:
             continue
-        merged_by_key[(trade_date, sym, src)] = {
+        entry_close_raw = _to_finite_float(entry.get("entryClose"))
+        entry_close_clean = entry_close_raw if (entry_close_raw is not None and entry_close_raw > 0.0) else None
+        rec_new: Dict[str, Any] = {
             "tradeDate": trade_date,
             "ticker": sym,
             "name": str(entry.get("name") or sym),
             "source": src,
-            "entryClose": round(float(entry.get("entryClose") or 0.0), 2),
+            "entryClose": round(entry_close_clean, 2) if entry_close_clean is not None else 0.0,
             "detail": str(entry.get("detail") or ""),
             "tvUrl": str(entry.get("tvUrl") or ""),
         }
 
-    # Keep only the most recent `max_dates` distinct trade dates
-    unique_dates = sorted({k[0] for k in merged_by_key.keys()}, reverse=True)[:max_dates]
+        has_meta_fields = any(
+            k in entry for k in ("direction", "side", "ivHvRatio", "callFlowPct")
+        )
+        if has_meta_fields:
+            direction, side = _normalize_signal_direction_side(
+                entry.get("direction"),
+                entry.get("side"),
+            )
+            iv_hv_raw = _to_finite_float(entry.get("ivHvRatio"))
+            iv_hv_clean = round(iv_hv_raw, 2) if (iv_hv_raw is not None and iv_hv_raw > 0.0) else None
+            call_flow_raw = _to_finite_float(entry.get("callFlowPct"))
+            call_flow_clean = (
+                round(call_flow_raw, 1)
+                if (call_flow_raw is not None and 0.0 <= call_flow_raw <= 100.0)
+                else None
+            )
+            rec_new["direction"] = direction
+            rec_new["side"] = side
+            rec_new["ivHvRatio"] = iv_hv_clean
+            rec_new["callFlowPct"] = call_flow_clean
+
+        merged_by_key[(trade_date, sym, src)] = rec_new
+
+    try:
+        safe_max_dates = max(1, int(max_dates))
+    except (TypeError, ValueError):
+        safe_max_dates = 15
+
+    # Keep only the most recent `safe_max_dates` distinct trade dates
+    unique_dates = sorted({k[0] for k in merged_by_key.keys()}, reverse=True)[:safe_max_dates]
     allowed_dates = set(unique_dates)
 
     ref_dt = _parse_iso_date(trade_date)
@@ -912,19 +976,32 @@ def update_signal_history(
     for (dt, sym, _), rec in merged_by_key.items():
         if dt not in allowed_dates:
             continue
-        entry_c = float(rec.get("entryClose") or 0.0)
-        cur_c = latest_prices.get(sym)
-        if cur_c is None and sym.endswith(".HK"):
-            cur_c = latest_prices.get(sym.replace(".HK", ""))
-        if cur_c is None:
-            cur_c = latest_prices.get(sym.replace(".", "-"))
-        if cur_c is None and entry_c > 0:
+        entry_c_raw = _to_finite_float(rec.get("entryClose"))
+        entry_c = entry_c_raw if (entry_c_raw is not None and entry_c_raw > 0.0) else 0.0
+        cur_c_lookup = latest_prices.get(sym)
+        if cur_c_lookup is None and sym.endswith(".HK"):
+            cur_c_lookup = latest_prices.get(sym.replace(".HK", ""))
+        if cur_c_lookup is None:
+            cur_c_lookup = latest_prices.get(sym.replace(".", "-"))
+        cur_c_raw = _to_finite_float(cur_c_lookup)
+        cur_c = cur_c_raw if (cur_c_raw is not None and cur_c_raw > 0.0) else None
+        if cur_c is None and entry_c > 0.0:
             cur_c = entry_c
 
-        ret_pct = round(((float(cur_c) / entry_c) - 1.0) * 100.0, 2) if (entry_c > 0 and cur_c) else 0.0
+        rec_dir, rec_side = _normalize_signal_direction_side(
+            rec.get("direction"),
+            rec.get("side"),
+        )
+        is_short = (rec_dir == "SHORT") or (rec_side == "PUT")
+        if entry_c > 0.0 and cur_c is not None and cur_c > 0.0:
+            raw_ret = ((entry_c - cur_c) / entry_c) * 100.0 if is_short else ((cur_c / entry_c) - 1.0) * 100.0
+            ret_pct = round(raw_ret, 2) if math.isfinite(raw_ret) else 0.0
+        else:
+            ret_pct = 0.0
+
         rec_dt = _parse_iso_date(dt)
         days_held = max(0, (ref_dt - rec_dt).days) if (ref_dt and rec_dt) else 0
-        rec["latestClose"] = round(float(cur_c), 2) if cur_c else entry_c
+        rec["latestClose"] = round(cur_c, 2) if cur_c is not None else round(entry_c, 2)
         rec["returnPct"] = ret_pct
         rec["daysHeld"] = days_held
         out.append(rec)
